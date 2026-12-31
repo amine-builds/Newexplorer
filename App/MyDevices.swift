@@ -131,9 +131,13 @@ final class MyDevices: ObservableObject {
         // The link knows better than a folder that was opened a while ago.
         if case .failed = bridge.wifiLinkState, let server = SavedWebDAVServers.shared.all.first(where: { $0.id == USBSettings.shared.wifiLinkServerID }),
            let pc = PCRow.fingerprint(of: server) { open.remove(pc) }
+        var link = bridge.wifiOutboundReady ? USBSettings.shared.wifiLinkServerID : nil
+        #if DEBUG
+        if let made = DebugScreens.hereInTest { link = made }
+        #endif
         return PCRow.list(servers: SavedWebDAVServers.shared.all, records: TrustedPCs.shared.records,
                    cable: bridge.usbOutboundReady ? bridge.connectedPeer.map { ($0.fingerprint, $0.pcName) } : nil,
-                   link: bridge.wifiOutboundReady ? USBSettings.shared.wifiLinkServerID : nil,
+                   link: link,
                    panes: open, pages: PCPages.shared.pages, wantsWiFi: { ChosenWay.shared.wantsWiFi($0) })
     }
 

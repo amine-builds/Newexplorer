@@ -324,6 +324,15 @@ struct MyDevicesPanel: View {
     }
 }
 
+/// A pane listens for what is chosen for it on My devices.
+struct HearsMyDevices: ViewModifier {
+    let pane: String
+    let opens: (MyDevices.Opening.What) -> Void
+    func body(content: Content) -> some View {
+        content.onReceive(MyDevices.shared.openings) { if $0.pane == pane { opens($0.what) } }
+    }
+}
+
 /// "Open in pane A" and "Open in pane B".
 private struct OpenInPane: View {
     let open: (String) -> Void

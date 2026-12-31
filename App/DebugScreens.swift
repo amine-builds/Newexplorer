@@ -238,6 +238,11 @@ enum DebugScreens {
         foundInTest.first { $0.name == server.name }?.address
     }
 
+    /// The saved PC with this name counts as here, over Wi-Fi: NX_HERE = "its name". Works without NX_SCREEN, too.
+    static var hereInTest: String? {
+        ProcessInfo.processInfo.environment["NX_HERE"].flatMap { name in SavedWebDAVServers.shared.all.first { $0.title == name }?.id }
+    }
+
     /// Devices the search on this Wi-Fi would find.
     static var devices: [FoundDevice]? {
         if !foundInTest.isEmpty {

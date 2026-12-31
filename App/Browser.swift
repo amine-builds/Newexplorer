@@ -3306,6 +3306,7 @@ struct PaneView: View {
                 open(.webdav(session, "/"))
             }
         }
+        .modifier(HearsMyDevices(pane: label, opens: opens))
     }
     private func toggle(_ id: String) {
         if !pane.marked.insert(id).inserted { pane.marked.remove(id) }

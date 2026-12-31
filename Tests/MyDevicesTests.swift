@@ -119,6 +119,37 @@ final class MyDevicesTests: XCTestCase {
     }
 
     #if os(iOS)
+    private struct Panes: View {
+        let a: Pane, b: Pane
+        let transfers = TransferCenter()
+        var body: some View { VStack(spacing: 0) { pane(a, "B85A", b); pane(b, "B85B", a) } }
+        private func pane(_ one: Pane, _ label: String, _ other: Pane) -> some View {
+            PaneView(pane: one, other: other, targets: [], transfers: transfers, label: label, off: false, canPaste: false, renameAlias: { _ in },
+                     pick: { _ in }, copy: { _ in }, paste: {}, scan: {}, comparePanes: {}, batchRename: { _ in }, send: { _, _ in }, receive: { _, _ in },
+                     archive: { _, _, _ in }, compress: { _, _ in }, createFile: { _ in }, editText: { _, _ in }, exportSCAD: { _, _ in },
+                     action: { _ in }, confirmDelete: { _ in })
+        }
+    }
+
+    /// Both real panes listen, and only the one that was chosen opens something. Nothing answers at the address, so that pane says it.
+    @MainActor
+    func testB85TheChosenPaneOpensWhatWasChosen() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene), a = Pane(label: "B85A"), b = Pane(label: "B85B")
+        window.rootViewController = UIHostingController(rootView: Panes(a: a, b: b))
+        window.isHidden = false
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let nobody = SavedWebDAVServer(urlString: "http://127.0.0.1:9", authKind: .none, username: "", displayName: "Fixture")
+        MyDevices.shared.open(.webdav(nobody), in: "B85B")
+        for _ in 0..<200 where b.info == nil { try await Task.sleep(nanoseconds: 100_000_000) }
+        XCTAssertTrue(b.info?.hasPrefix("Couldn’t connect to Fixture.") == true, "the pane didn't listen: \(b.info ?? "nothing")")
+        XCTAssertNil(a.info)
+    }
+
     private final class Open: ObservableObject { @Published var isOpen = false }
     private struct Page: View {
         @ObservedObject var open: Open
