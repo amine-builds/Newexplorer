@@ -490,9 +490,10 @@ fn b86_the_end_cuts_everybody_within_two_seconds() {
             dies(&mut at_the_door);
             assert!(t.elapsed() < SOON, "{what}: at the door");
             until("closed", || h.away.left() == 0 || n == 5);
-            until("the port answers nobody", || TcpStream::connect((Ipv4Addr::LOCALHOST, h.port)).is_err());
+            until("another program may have the port", || TcpListener::bind((Ipv4Addr::LOCALHOST, h.port)).is_ok());
             assert!(t.elapsed() < SOON, "{what}: the port after {:?}", t.elapsed());
-            drop(TcpListener::bind((Ipv4Addr::LOCALHOST, h.port)).expect("and another program may have it"));
+            // Not timed: on Windows a call to a port that nobody has is tried again for 2 seconds before it fails.
+            assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, h.port)).is_err(), "{what}: the port answers nobody");
         }
         assert!(!h.gets_in(&mine, &grant), "{what}");
         until("no half file stays under a real name", || !h.root.join("whole.bin").exists() && !h.root.join("pieces.bin").exists());
