@@ -4588,7 +4588,13 @@ struct WebDAVConnectionSheet: View {
                                 }
                             }
                             .swipeActions {
-                                Button("Forget", role: .destructive) { saved.forget(item) }
+                                // Build 85: trust is ended on the PC's page first. Without its entry here nobody could do that.
+                                if PCRow(server: item, title: item.title, record: TrustedPCs.shared.record(for: item)).ending == .remove {
+                                    Button("Forget", role: .destructive) {
+                                        TrustedPCs.shared.forget(item)
+                                        saved.forget(item)
+                                    }
+                                }
                             }
                         }
                     }

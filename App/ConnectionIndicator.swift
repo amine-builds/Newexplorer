@@ -163,7 +163,8 @@ enum ConnectionIndicator {
     /// transfer (origin, destination, or PC-initiated transfer), or live PC browsing counts as in use.
     /// When nothing uses the PC and nothing else is in use, marks the route the next PC copy will take:
     /// cable first, else Wi-Fi.
-    /// Build 85: `wantsWiFi`, Wi-Fi was chosen by hand while the cable is in, so the next copy takes it.
+    /// Build 85: `wantsWiFi`, Wi-Fi was chosen by hand while the cable is in, so the next copy takes it. What still runs over the cable
+    /// keeps its mark until it has ended.
     static func activeRoutes(routes: [ConnectionRoute], visiblePaneRoutes: [ConnectionRoute?],
                              transferRoutes: [ConnectionRoute] = [], pcBrowsing: Bool = false, wantsWiFi: Bool = false) -> Set<ConnectionRoute> {
         let connected = Set(routes)
@@ -177,15 +178,25 @@ enum ConnectionIndicator {
         if pcBrowsing, let route = browsingRoute(connected: connected) {
             active.insert(route)
         }
-        if wantsWiFi, connected.contains(.companionWiFi) { active.insert(.companionWiFi) }
         if active.isEmpty {
-            if connected.contains(.usb) {
+            if wantsWiFi, connected.contains(.companionWiFi) {
+                active.insert(.companionWiFi)
+            } else if connected.contains(.usb) {
                 active.insert(.usb)
             } else if connected.contains(.companionWiFi) {
                 active.insert(.companionWiFi)
             }
         }
         return active
+    }
+
+    /// Build 85: the way that a tap on its sign changes over to, when the same PC is there both ways. After a choice by hand it is always the
+    /// way back, also while something still uses it.
+    static func otherWay(routes: [ConnectionRoute], active: Set<ConnectionRoute>, wantsWiFi: Bool) -> ConnectionRoute? {
+        guard routes.contains(.usb), routes.contains(.companionWiFi) else { return nil }
+        if wantsWiFi { return .usb }
+        let unused = [ConnectionRoute.usb, .companionWiFi].filter { !active.contains($0) }
+        return unused.count == 1 ? unused[0] : .companionWiFi
     }
 
     /// Build 83 (section 4, rule 2): exact pill geometry from ICON-connections.png.
@@ -480,9 +491,8 @@ struct ConnectionIndicatorButton: View {
     private var shown: [ConnectionRoute] { Array(Set(routes).union(marks.keys)).sorted() }
     /// The way that a tap would change over to.
     private var other: ConnectionRoute? {
-        guard bothWays != nil, ways.trying == nil else { return nil }
-        let unused = [ConnectionRoute.usb, .companionWiFi].filter { routes.contains($0) && !activeRoutes.contains($0) }
-        return unused.count == 1 ? unused[0] : nil
+        guard let bothWays, ways.trying == nil else { return nil }
+        return ConnectionIndicator.otherWay(routes: routes, active: activeRoutes, wantsWiFi: ChosenWay.shared.wantsWiFi(bothWays))
     }
 
     var body: some View {

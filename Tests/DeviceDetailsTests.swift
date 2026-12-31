@@ -138,6 +138,22 @@ final class DeviceDetailsTests: XCTestCase {
         XCTAssertNotNil(PassedText.words(status: 500, error: nil, pc: "PC"))
     }
 
+    /// While a text is on its way nothing is written over it. After a failed try the same text keeps its number, another one gets its own.
+    func testB85ATextOnItsWayCannotBeChanged() {
+        var draft = TextDraft()
+        XCTAssertTrue(draft.write("first"))
+        let number = draft.number
+        XCTAssertFalse(draft.write("first"))
+        XCTAssertEqual(draft.number, number, "a second try")
+        draft.isOnItsWay = true
+        XCTAssertFalse(draft.write("a newer one"))
+        XCTAssertEqual(draft.text, "first")
+        XCTAssertEqual(draft.number, number)
+        draft.isOnItsWay = false
+        XCTAssertTrue(draft.write("a newer one"))
+        XCTAssertNotEqual(draft.number, number)
+    }
+
     func testATextFromAPCComesOnceAndEnds() {
         let texts = TextsFromPCs(), start = Date(timeIntervalSince1970: 1_800_000_000)
         XCTAssertTrue(texts.receive("0123456789abcdef", text: "one", from: "A", now: start))

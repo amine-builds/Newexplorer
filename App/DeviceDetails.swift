@@ -168,7 +168,6 @@ final class PCPages: ObservableObject {
 
     private let defaults: UserDefaults
     @Published private(set) var pages: [String: Page]
-    private var savedAt: Date = .distantPast
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults

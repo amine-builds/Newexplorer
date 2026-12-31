@@ -45,16 +45,56 @@ struct NXPaneFacts {
     }
 }
 
+/// What the screen showed at the tap on "Looks wrong", with its time. The report can go much later, and the screen shows something else
+/// then. Fixed words and numbers only, so it can be kept until then.
+struct NXReportScreen: Codable, Equatable {
+    struct Shown: Codable, Equatable {
+        let place: String
+        let way: String?
+        let icon: String
+    }
+    /// Milliseconds since 1970.
+    let at: Int64
+    let panes: [Shown]
+    let samePC: Bool?
+    let routes: [String]
+    let copies: Int
+
+    init(panes: [NXPaneFacts], routes: [ConnectionRoute], copies: Int, at: Date = Date()) {
+        self.at = Int64(at.timeIntervalSince1970 * 1000)
+        self.panes = panes.prefix(2).map { Shown(place: $0.place.kind.rawValue, way: $0.place.way?.rawValue, icon: NXProblem.word($0.icon)) }
+        samePC = panes.count > 1 ? panes[0].pc.map { $0 == panes[1].pc } : nil
+        self.routes = routes.map(NXConnectionFacts.name)
+        self.copies = copies
+    }
+
+    var fields: [String: Any] {
+        var out: [String: Any] = ["screen_utc_ms": at, "screen_routes": routes, "running_copies": copies]
+        for (letter, pane) in zip(["a", "b"], panes) {
+            out["pane_\(letter)_place"] = pane.place
+            if let way = pane.way { out["pane_\(letter)_way"] = way }
+            out["pane_\(letter)_icon"] = pane.icon
+        }
+        if let samePC { out["same_pc"] = samePC }
+        return out
+    }
+
+    /// How many copies run: the one of this iPhone and those that a PC runs with it. One that is paused or over doesn't count.
+    static func copies(own: Bool, pc: [USBPCTransferSnapshot]) -> Int {
+        (own ? 1 : 0) + Set(pc.filter(\.active).map(\.id)).count
+    }
+}
+
 // MARK: - The body
 
 extension NXDiagnosticsReport {
-    /// The most bytes of one report body: the summary and the newest records that fit.
+    /// The most bytes of one report body: the summary, the last problems and the newest of the other records that fit.
     static let reportLimit = 900_000
 
     /// The summary on the first line of a report body, field by field from `NXDeviceFacts`, `NXConnectionFacts` and the
     /// Advanced switch. The PC rebuilds it with the same list and drops anything else.
     static func reportSummary(device: NXDeviceFacts, connections: NXConnectionFacts, advanced: Bool, savedSettings: Int,
-                              crashReports: Int, about: NXReportAbout? = nil, panes: [NXPaneFacts] = [], runningCopies: Int = 0,
+                              crashReports: Int, about: NXReportAbout? = nil, screen: NXReportScreen? = nil,
                               now: Date = Date(), offsetSeconds: Int = TimeZone.current.secondsFromGMT()) -> [String: Any] {
         var summary: [String: Any] = [
             "kind": "nx_report_summary", "schema": 80, "created_utc_ms": Int64(now.timeIntervalSince1970 * 1000),
@@ -70,20 +110,14 @@ extension NXDiagnosticsReport {
             "utc_offset_min": offsetSeconds / 60,
         ]
         if let about, about != .nothing { summary["sent_for"] = about.rawValue }
-        if about == .looksWrong {
-            for (letter, pane) in zip(["a", "b"], panes) {
-                summary["pane_\(letter)_place"] = pane.place.kind.rawValue
-                if let way = pane.place.way { summary["pane_\(letter)_way"] = way.rawValue }
-                summary["pane_\(letter)_icon"] = NXProblem.word(pane.icon)
-            }
-            if panes.count > 1, let pc = panes[0].pc { summary["same_pc"] = pc == panes[1].pc }
-            summary["running_copies"] = runningCopies
-        }
+        // Without the screen of the tap the report says so. It never takes the one of another moment.
+        if about == .looksWrong { summary.merge(screen?.fields ?? ["screen_missing": true]) { kept, _ in kept } }
         return summary
     }
 
     /// One JSON object on each line: the summary first, then the newest records that fit in `limit` bytes, oldest of those
-    /// first. The summary says how many records came and how many older ones were left out.
+    /// first. The summary says how many records came and how many older ones were left out. Build 85: the last problems get
+    /// their room before the others, so that a long copy never pushes them out.
     static func body(summary: [String: Any], records: Data, limit: Int = reportLimit) -> Data {
         let lines = records.split(separator: 10).filter { !$0.isEmpty }
         func head(_ kept: Int) -> Data {
@@ -96,17 +130,19 @@ extension NXDiagnosticsReport {
         }
         // The counts change the summary's length by a few digits at most.
         let room = limit - head(lines.count).count - 16
-        var used = 0
-        var first = lines.count
-        while first > 0 {
-            let next = lines[first - 1].count + 1
-            guard used + next <= room else { break }
-            used += next
-            first -= 1
+        var problems = Set(NXDiagnostics.keptProblems(NXDiagnostics.problems(in: lines))), taken = Set<Int>(), used = 0
+        for at in lines.indices.reversed() where problems.remove(Data(lines[at])) != nil && used + lines[at].count + 1 <= room {
+            used += lines[at].count + 1
+            taken.insert(at)
         }
-        var out = head(lines.count - first)
-        for line in lines[first...] {
-            out.append(contentsOf: line)
+        for at in lines.indices.reversed() where !taken.contains(at) {
+            guard used + lines[at].count + 1 <= room else { break }
+            used += lines[at].count + 1
+            taken.insert(at)
+        }
+        var out = head(taken.count)
+        for at in taken.sorted() {
+            out.append(contentsOf: lines[at])
             out.append(10)
         }
         return out
@@ -120,16 +156,16 @@ extension NXDiagnosticsReport {
 final class NXReportSource: @unchecked Sendable {
     static let shared = NXReportSource()
     private let lock = NSLock()
-    private var maker: (@MainActor (NXReportAbout?) async -> Data)?
+    private var maker: (@MainActor (NXReportAbout?, NXReportScreen?) async -> Data)?
 
-    func set(_ make: @escaping @MainActor (NXReportAbout?) async -> Data) {
+    func set(_ make: @escaping @MainActor (NXReportAbout?, NXReportScreen?) async -> Data) {
         lock.withLock { maker = make }
     }
 
     /// `about`: nil when the PC asks for it.
-    func body(about: NXReportAbout? = nil) async -> Data? {
+    func body(about: NXReportAbout? = nil, screen: NXReportScreen? = nil) async -> Data? {
         guard let make = lock.withLock({ maker }) else { return nil }
-        return await make(about)
+        return await make(about, screen)
     }
 }
 
@@ -174,11 +210,12 @@ enum NXSendReport {
     /// A mark older than this is removed without sending.
     static let markLife: TimeInterval = 7 * 24 * 3600
 
-    private static let markAboutKey = "reportWhenConnected.about"
+    private static let markAboutKey = "reportWhenConnected.about", markScreenKey = "reportWhenConnected.screen"
 
-    static func setMark(_ defaults: UserDefaults = .standard, about: NXReportAbout = .nothing, now: Date = Date()) {
+    static func setMark(_ defaults: UserDefaults = .standard, about: NXReportAbout = .nothing, screen: NXReportScreen? = nil, now: Date = Date()) {
         defaults.set(now.timeIntervalSince1970, forKey: markKey)
         defaults.set(about.rawValue, forKey: markAboutKey)
+        defaults.set(screen.flatMap { try? JSONEncoder().encode($0) }, forKey: markScreenKey)
     }
 
     /// Build 85: what the waiting report is about.
@@ -186,9 +223,15 @@ enum NXSendReport {
         defaults.string(forKey: markAboutKey).flatMap(NXReportAbout.init) ?? .nothing
     }
 
+    /// What the screen showed when the waiting report was asked for.
+    static func markScreen(_ defaults: UserDefaults = .standard) -> NXReportScreen? {
+        defaults.data(forKey: markScreenKey).flatMap { try? JSONDecoder().decode(NXReportScreen.self, from: $0) }
+    }
+
     static func clearMark(_ defaults: UserDefaults = .standard) {
         defaults.removeObject(forKey: markKey)
         defaults.removeObject(forKey: markAboutKey)
+        defaults.removeObject(forKey: markScreenKey)
     }
 
     /// Whether a mark waits. One older than 7 days is removed here.
@@ -249,13 +292,17 @@ final class NXReportSender: ObservableObject {
     /// Build 85: "What is it about?" is asked at the button that was tapped.
     @Published var asking = false
     private var about = NXReportAbout.nothing
+    /// With "Looks wrong": the screen at the tap.
+    private var shown: NXReportScreen?
     /// One line of status while a mark waits.
     @Published private(set) var waiting = false
 
     /// `true`: a new session only, the cable first, then the Wi-Fi link (R1-06).
     private var findPC: (@MainActor (Bool) async -> NXReportTarget?)?
     /// How the report's body is made; the app's by default, replaced in tests.
-    var makeBody: @MainActor (NXReportAbout) async -> Data? = { await NXReportSource.shared.body(about: $0) }
+    var makeBody: @MainActor (NXReportAbout, NXReportScreen?) async -> Data? = { await NXReportSource.shared.body(about: $0, screen: $1) }
+    /// What the screen shows now; set by the app.
+    var screen: @MainActor () -> NXReportScreen? = { nil }
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
@@ -285,12 +332,13 @@ final class NXReportSender: ObservableObject {
         sending = true
         self.place = place
         self.about = about
+        shown = about == .looksWrong ? screen() : nil
         Task { await run(marked: false) }
     }
 
-    /// "Send when the PC connects": only a dated mark.
+    /// "Send when the PC connects": a dated mark, and with "Looks wrong" what the screen showed.
     func sendLater() {
-        NXSendReport.setMark(defaults, about: about)
+        NXSendReport.setMark(defaults, about: about, screen: shown)
         waiting = true
         notice = "The report will be sent once when the PC connects."
     }
@@ -302,6 +350,7 @@ final class NXReportSender: ObservableObject {
         sending = true
         place = .menu
         about = NXSendReport.markAbout(defaults)
+        shown = NXSendReport.markScreen(defaults)
         Task { await run(marked: true) }
     }
 
@@ -318,7 +367,7 @@ final class NXReportSender: ObservableObject {
             if !marked { notice = NXSendReport.Outcome.olderCompanion.text }
             return
         }
-        guard let body = await makeBody(about) else { return }
+        guard let body = await makeBody(about, shown) else { return }
         let outcome: NXSendReport.Outcome
         do {
             outcome = try await found.send(body)

@@ -405,12 +405,7 @@ struct DevicePage: View {
                 }
             }
             .listRowBackground(Color.clear).listRowInsets(EdgeInsets()).listRowSeparator(.hidden)
-            if bridge.pcTransfer != nil || !bridge.pcSaves.isEmpty, row.here {
-                Section("PC transfer") {
-                    if let snapshot = bridge.pcTransfer { USBPCTransferBar(snapshot: snapshot) }
-                    ForEach(bridge.pcSaves) { USBPCTransferBar(snapshot: $0.snapshot, save: $0) }
-                }
-            }
+            transfers(row)
             if row.server != nil { connection(row) }
             details(row)
             if row.cable { update }
@@ -428,6 +423,19 @@ struct DevicePage: View {
         .background(Seaglass.canvas.ignoresSafeArea())
         .sheet(isPresented: $writes) { SendTextSheet(row: row).accentOnEveryPage() }
         .task(id: "\(row.here) \(row.open) \(row.inUse?.rawValue ?? "") \(scenePhase == .active)") { await keepAsking(row) }
+    }
+
+    /// Only what this PC copies.
+    @ViewBuilder private func transfers(_ row: PCRow) -> some View {
+        let rows = devices.rows(bridge: bridge)
+        let one = bridge.pcTransfer.flatMap { row.has(copyOf: $0.pc, among: rows) ? $0 : nil }
+        let saves = bridge.pcSaves.filter { row.has(copyOf: $0.snapshot.pc, among: rows) }
+        if one != nil || !saves.isEmpty {
+            Section("PC transfer") {
+                if let one { USBPCTransferBar(snapshot: one) }
+                ForEach(saves) { USBPCTransferBar(snapshot: $0.snapshot, save: $0) }
+            }
+        }
     }
 
     private func header(_ row: PCRow) -> some View {
@@ -470,7 +478,7 @@ struct DevicePage: View {
                 }
             }
             .buttonStyle(.plain)
-        } else if row.trusted {
+        } else if row.canConnect {
             Button { connect(row) } label: {
                 BigButton(title: connecting ? "Connecting…" : "Connect", symbol: "power", filled: true)
             }
@@ -484,7 +492,7 @@ struct DevicePage: View {
     private func isMissing(_ row: PCRow) -> Bool { !row.here && row.server != nil && row.open }
 
     private func notFound(_ row: PCRow) -> some View {
-        Text("Not found on the cable or in this Wi-Fi. Is the PC on, and is the Companion open?")
+        Text(row.waits ? LinkTurn.words(busy: bridge.wifiLinkPCName) : WaySwitch.isItOn)
             .font(.footnote)
             .foregroundStyle(ways.no?.of.pc == row.fingerprint ? Seaglass.red : .secondary)
             .accessibilityIdentifier("device-not-found")
@@ -541,7 +549,7 @@ struct DevicePage: View {
 
     private func caption(_ row: PCRow, _ server: SavedWebDAVServer) -> String {
         PCTrustCaption.text(record: row.record, pcName: server.title, onWiFi: WiFiStatus.shared.isOnWiFi,
-                            linkPC: bridge.wifiLinkActive && settings.wifiLinkServerID == server.id, linkState: bridge.inboundWiFiState)
+                            linkPC: bridge.wifiLinkActive && bridge.linkedServerID == server.id, linkState: bridge.inboundWiFiState)
     }
 
     private func ask(_ server: SavedWebDAVServer) {
@@ -582,7 +590,7 @@ struct DevicePage: View {
 
     /// Why the Wi-Fi link to this PC doesn't come about, when the app knows it.
     private func linkProblem(_ row: PCRow) -> String? {
-        guard row.open, !row.wifi, let server = row.server, settings.wifiLinkServerID == server.id, case let .failed(words) = bridge.wifiLinkState else { return nil }
+        guard row.open, !row.wifi, let server = row.server, bridge.linkedServerID == server.id, case let .failed(words) = bridge.wifiLinkState else { return nil }
         return words
     }
 
@@ -615,9 +623,12 @@ struct DevicePage: View {
     // MARK: Storage and details
 
     @ViewBuilder private func details(_ row: PCRow) -> some View {
+        // An older Companion gives none, so what is known of this PC stays as old as it is.
+        if row.here, row.open, answer == .older {
+            Section { Text("Update NewExplorer Companion on this PC to see its storage and battery here.").font(.footnote).foregroundStyle(.secondary) }
+        }
         if let details = row.last.details, row.trusted {
-            // Without a word they are of now.
-            let then = row.last.at.flatMap { row.here && Date().timeIntervalSince($0) < 120 ? nil : " · " + DeviceWords.time($0) } ?? ""
+            let then = row.detailsFrom()
             if !details.drives.isEmpty {
                 Section("Storage" + then) {
                     ForEach(details.drives) { drive in
@@ -638,8 +649,6 @@ struct DevicePage: View {
                 fact("System", details.windowsWords, "macwindow")
                 fact("Companion", details.companion, "rectangle.split.2x1")
             }
-        } else if row.here, row.open, answer == .older {
-            Section { Text("Update NewExplorer Companion on this PC to see its storage and battery here.").font(.footnote).foregroundStyle(.secondary) }
         }
     }
 
@@ -699,38 +708,36 @@ struct DevicePage: View {
 
     @ViewBuilder private func ending(_ row: PCRow) -> some View {
         if let server = row.server {
-            if row.trusted && row.here {
+            switch row.ending {
+            case .revoke:
                 Button(role: .destructive) { asksToRevoke = true } label: { Text("Revoke trust").redWord().frame(maxWidth: .infinity) }
                     .accessibilityIdentifier("pc-trust-revoke")
                     // At the button, because since iOS 26 a question points to the view it belongs to.
                     .confirmationDialog("Revoke trust for \(server.title)?", isPresented: $asksToRevoke, titleVisibility: .visible) {
                         Button("Revoke trust", role: .destructive) { bridge.revokeTrust(server) }.accessibilityIdentifier("pc-trust-revoke-confirm")
                         Button("Cancel", role: .cancel) {}
-                    } message: { Text(revokeWords(server, forgets: false)) }
-            } else if row.record?.state != .pending {
+                    } message: { Text(revokeWords(server)) }
+            case .remove:
                 Button(role: .destructive) { asksToRemove = true } label: { Text("Remove this PC").redWord().frame(maxWidth: .infinity) }
                     .accessibilityIdentifier("pc-trust-forget")
                     .confirmationDialog("Remove \(server.title)?", isPresented: $asksToRemove, titleVisibility: .visible) {
                         Button("Remove", role: .destructive) { remove(server) }.accessibilityIdentifier("pc-trust-forget-confirm")
                         Button("Cancel", role: .cancel) {}
-                    } message: { Text(row.trusted ? revokeWords(server, forgets: true) : "To add it again, scan its QR code.") }
+                    } message: { Text(row.removeWords) }
+            case .nothing: EmptyView()
             }
         }
     }
 
-    private func revokeWords(_ server: SavedWebDAVServer, forgets: Bool) -> String {
+    private func revokeWords(_ server: SavedWebDAVServer) -> String {
         var text = "\(server.title) can no longer reach this iPhone without the PIN, and the Wi-Fi link to it stops. The PC is told as soon as it can be reached."
         if bridge.holdsWakeToken { text += " A transfer is running now: if the PC is copying to or from this iPhone, it stops." }
-        return text + (forgets ? " To add it again, scan its QR code." : " The PC's shared folder stays saved here until you remove the PC.")
+        return text + " The PC's shared folder stays saved here until you remove the PC."
     }
 
     private func remove(_ server: SavedWebDAVServer) {
-        if trust.isTrusted(server) { bridge.revokeTrust(server) }
         trust.forget(server)
-        if settings.wifiLinkServerID == server.id, settings.wifiLink {
-            settings.wifiLink = false
-            bridge.refreshWiFiLink()
-        }
+        bridge.leaveLink(to: server)
         servers.forget(server)
         pages.keep(Set(servers.all.compactMap(PCRow.fingerprint(of:))))
         dismiss()
@@ -818,9 +825,7 @@ struct TextFromPCBar: View {
 struct SendTextSheet: View {
     let row: PCRow
     @Environment(\.dismiss) private var dismiss
-    @State private var text = ""
-    @State private var number = PassedText.newNumber()
-    @State private var sending = false
+    @State private var draft = TextDraft()
     @State private var problem: String?
     @State private var sent = 0
     @FocusState private var writes: Bool
@@ -829,14 +834,15 @@ struct SendTextSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("Text or a link", text: $text, axis: .vertical)
+                    TextField("Text or a link", text: Binding(get: { draft.text }, set: { write($0) }), axis: .vertical)
                         .lineLimit(4...12)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .focused($writes)
                         .accessibilityIdentifier("send-text-field")
+                        .disabled(draft.isOnItsWay)
                     PasteButton(supportedContentTypes: [.utf8PlainText, .plainText, .url]) { providers in
-                        Task { @MainActor in if let pasted = await Self.words(of: providers) { text = pasted } }
+                        Task { @MainActor in if let pasted = await Self.words(of: providers) { write(pasted) } }
                     }
                 } footer: {
                     Text("It shows on \(row.title) with a Copy button, for ten minutes at most. Up to 100,000 characters.")
@@ -848,30 +854,33 @@ struct SendTextSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    if sending { ProgressView() } else {
+                    if draft.isOnItsWay { ProgressView() } else {
                         Button("Send") { send() }
-                            .disabled(PassedText.check(text) == .empty)
+                            .disabled(PassedText.check(draft.text) == .empty)
                             .accessibilityIdentifier("send-text-send")
                     }
                 }
             }
-            .onChange(of: text) { _, _ in number = PassedText.newNumber(); problem = nil }
         }
         .presentationDetents([.medium, .large])
         .sensoryFeedback(.success, trigger: sent)
     }
 
+    private func write(_ text: String) {
+        if draft.write(text) { problem = nil }
+    }
+
     private func send() {
-        guard !sending else { return }
-        if PassedText.check(text) == .tooLong {
+        guard !draft.isOnItsWay else { return }
+        if PassedText.check(draft.text) == .tooLong {
             problem = NXProblem.hint(PassedText.words(status: 413, error: nil, pc: row.title) ?? "", doing: .clipboard, at: .pc(row.inUse), why: .tooLarge)
             return
         }
-        sending = true
         problem = nil
-        let (words, number) = (text, number)
+        draft.isOnItsWay = true
+        let (words, number) = (draft.text, draft.number)
         NXDiagnostics.asOne { Task {
-            defer { sending = false }
+            defer { draft.isOnItsWay = false }
             let place = NXPlace.pc(row.inUse)
             guard let session = await USBBridgeService.shared.detailsSession(row) else {
                 problem = NXProblem.hint("\(row.title) can’t be reached now. Try again.", doing: .clipboard, at: place, why: .cantConnect)

@@ -14,6 +14,7 @@ Development build. Paired device testing is pending. Both the iPhone app and the
 - **My devices** is new in both apps. It shows every PC and every iPhone that is paired, connected or not, with its model, space and battery, and what can be done with it. In the app it opens with the icon at the top left, and Settings and **Send report to PC** are behind the three dashes at the top right.
 - With the cable and Wi-Fi both there, a tap on the sign changes from one to the other. The one in use stays until the other has answered.
 - Text can be sent from the iPhone to the PC and back. It is off until you allow it on the PC.
+- While one PC copies to or from the iPhone over Wi-Fi, a second one waits for its turn and is connected afterwards.
 - After a change of the Wi-Fi the app finds the PC again by itself, and faster.
 - The word that a search in a text has found is marked. **Refresh** keeps its place. A file that doesn't fit on the iPhone isn't begun.
 - A running copy keeps the PC awake, on battery too. When it has ended or stands still, the PC sleeps as usual.

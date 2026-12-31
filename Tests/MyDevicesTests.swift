@@ -52,6 +52,37 @@ final class MyDevicesTests: XCTestCase {
         XCTAssertNil(PCRow.lastHere(list([pc("Living-room PC", a)])), "one that isn't trusted isn't waited for")
     }
 
+    /// The free space of yesterday isn't shown as if it were of now, also while the PC is here.
+    func testB85OldDetailsHaveTheirTime() throws {
+        let details = try XCTUnwrap(PCDetails(Data(#"{"drives":[{"letter":"C","free":212000000000,"total":500000000000,"windows":true}]}"#.utf8)))
+        let free = DeviceWords.size(212_000_000_000) + " free"
+        func row(_ age: TimeInterval, link: Bool = true) -> PCRow {
+            let server = pc("Living-room PC", a)
+            return list([server], records: [trusted(a)], link: link ? server.id : nil, pages: [a: .init(seen: Date(), way: "wifi", details: details, at: Date().addingTimeInterval(-age))])[0]
+        }
+        XCTAssertEqual(row(20).detailsFrom(), "")
+        XCTAssertEqual(row(20).free, free)
+        XCTAssertTrue(row(86_400).detailsFrom().hasPrefix(" · yesterday, "), row(86_400).detailsFrom())
+        XCTAssertTrue(row(86_400).free?.hasPrefix(free + " · yesterday, ") == true, row(86_400).free ?? "nothing")
+        XCTAssertTrue(row(20, link: false).detailsFrom().hasPrefix(" · "), "it is away")
+        XCTAssertNil(row(20, link: false).free)
+        XCTAssertEqual(list([pc("Living-room PC", a)], records: [trusted(a)])[0].detailsFrom(), "")
+    }
+
+    /// Connect stands there only when it can do something. A PC that has disconnected this iPhone itself has to connect it again.
+    func testB85ConnectIsOnlyThereWhenItCanHelp() {
+        let server = pc("Living-room PC", a)
+        XCTAssertTrue(list([server], records: [trusted(a)])[0].canConnect)
+        XCTAssertTrue(list([server], records: [trusted(a, disconnected: true)])[0].canConnect)
+        XCTAssertFalse(list([server], records: [trusted(a)], cable: (a, "PC"))[0].canConnect, "it is here")
+        XCTAssertFalse(list([server])[0].canConnect, "not trusted")
+        var paused = trusted(a)
+        paused.pcPaused = true
+        XCTAssertFalse(list([server], records: [paused])[0].canConnect)
+        paused.disconnected = true
+        XCTAssertTrue(list([server], records: [paused])[0].canConnect, "it ends the own Disconnect")
+    }
+
     func testTrustIsSaidInTheList() {
         let server = pc("Living-room PC", a)
         XCTAssertEqual(list([server])[0].line(now: now), "Not trusted")
@@ -94,6 +125,73 @@ final class MyDevicesTests: XCTestCase {
     func testOtherServersAreNoDevices() {
         let web = SavedWebDAVServer(urlString: "https://files.example.com", authKind: .basic, username: "reader", displayName: "Files")
         XCTAssertEqual(list([web, pc("Living-room PC", a)]).map(\.title), ["Living-room PC"])
+    }
+
+    /// Trust can always be ended, also while the PC is away, and it is ended before the PC is removed: with its entry goes the key that
+    /// the PC is told with.
+    func testB85TrustIsEndedFirstAndThenThePCIsRemoved() {
+        let server = pc("Living-room PC", a)
+        XCTAssertEqual(list([server], records: [trusted(a)], cable: (a, "PC"))[0].ending, .revoke)
+        XCTAssertEqual(list([server], records: [trusted(a)])[0].ending, .revoke, "it is away")
+        XCTAssertEqual(list([server], records: [trusted(a, disconnected: true)])[0].ending, .revoke, "after Disconnect")
+        XCTAssertEqual(list([server], records: [trusted(a, state: .pending)])[0].ending, .nothing, "Cancel request is there")
+        for state in [PCTrustState.revoked, .declined, .legacy] {
+            let row = list([server], records: [trusted(a, state: state)])[0]
+            XCTAssertEqual(row.ending, .remove)
+            XCTAssertEqual(row.removeWords, "To add it again, scan its QR code.")
+        }
+        XCTAssertEqual(list([server])[0].ending, .remove, "never trusted")
+        XCTAssertEqual(list([], cable: (a, "New PC"))[0].ending, .nothing, "not saved")
+        // Revoked here, and the PC doesn't know it yet: nothing is promised that can't be kept.
+        var untold = trusted(a, state: .revokedHere)
+        untold.revokedBy = "phone"
+        let row = list([server], records: [untold])[0]
+        XCTAssertEqual(row.ending, .remove)
+        XCTAssertTrue(row.removeWords.hasPrefix("Living-room PC hasn't been told yet that you revoked its trust."), row.removeWords)
+        XCTAssertFalse(row.removeWords.contains("as soon as"), row.removeWords)
+        untold.revokedBy = "request"
+        XCTAssertEqual(list([server], records: [untold])[0].removeWords, "To add it again, scan its QR code.")
+    }
+
+    /// One PC copies over the Wi-Fi link, and another one is chosen: the link goes there when the copy has ended.
+    func testB85TheLinkStaysWhileItsPCCopies() {
+        XCTAssertTrue(LinkTurn.waits(now: a, next: b, copies: [a], ended: false))
+        XCTAssertTrue(LinkTurn.waits(now: a, next: b, copies: [c, nil], ended: false), "a PC that came with the PIN isn't known, so it may be this one")
+        XCTAssertFalse(LinkTurn.waits(now: a, next: b, copies: [], ended: false))
+        XCTAssertFalse(LinkTurn.waits(now: a, next: b, copies: [c], ended: false), "the copy of the PC on the cable")
+        XCTAssertFalse(LinkTurn.waits(now: a, next: a, copies: [a], ended: false), "the same PC at a new address")
+        XCTAssertFalse(LinkTurn.waits(now: a, next: nil, copies: [a], ended: false), "the link was switched off")
+        XCTAssertFalse(LinkTurn.waits(now: nil, next: b, copies: [a], ended: false))
+        XCTAssertFalse(LinkTurn.waits(now: a, next: b, copies: [a], ended: true), "revoked or disconnected here")
+        XCTAssertTrue(LinkTurn.isEnded(trusted(a, disconnected: true)))
+        XCTAssertTrue(LinkTurn.isEnded(trusted(a, state: .revokedHere)))
+        XCTAssertFalse(LinkTurn.isEnded(trusted(a)))
+        XCTAssertFalse(LinkTurn.isEnded(nil))
+    }
+
+    func testB85APCThatWaitsForTheLinkSaysSo() {
+        let one = pc("Living-room PC", a), two = pc("Office laptop", b, host: "192.0.2.11")
+        func rows(link: String?, cable: (fingerprint: String?, name: String)? = nil) -> [PCRow] {
+            PCRow.list(servers: [one, two], records: [a: trusted(a), b: trusted(b)], cable: cable, link: link, panes: [], pages: [:], waiting: two.id,
+                       wantsWiFi: { _ in false })
+        }
+        XCTAssertEqual(rows(link: one.id).map(\.waits), [false, true])
+        XCTAssertEqual(rows(link: one.id)[1].line(now: now), "Waits for another PC's copy")
+        XCTAssertEqual(rows(link: one.id, cable: (b, "Office laptop"))[1].line(now: now), "Cable", "over the cable it is here")
+        XCTAssertEqual(LinkTurn.words(busy: "Living-room PC"),
+                       "Living-room PC is copying to or from this iPhone, and the Wi-Fi link goes to one PC at a time. This PC is connected as soon as that copy has ended.")
+    }
+
+    /// A copy and its Cancel stand on the page of the PC that it belongs to.
+    func testB85ACopyStandsOnThePageOfItsPC() {
+        let one = pc("Living-room PC", a), two = pc("Office laptop", b, host: "192.0.2.11")
+        let both = list([one, two], records: [trusted(a), trusted(b)], cable: (b, "Office laptop"), link: one.id)
+        XCTAssertEqual(both.map { $0.has(copyOf: a, among: both) }, [true, false])
+        XCTAssertEqual(both.map { $0.has(copyOf: b, among: both) }, [false, true])
+        XCTAssertEqual(both.map { $0.has(copyOf: nil, among: both) }, [false, false], "a PC that came with the PIN: it can be either")
+        XCTAssertEqual(both.map { $0.has(copyOf: c, among: both) }, [false, false])
+        let alone = list([one, two], records: [trusted(a), trusted(b)], link: one.id)
+        XCTAssertEqual(alone.map { $0.has(copyOf: nil, among: alone) }, [true, false], "only one is here, so it is that one")
     }
 
     func testWhatPCsMaySeeInAFewWords() {

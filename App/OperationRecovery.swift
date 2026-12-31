@@ -184,6 +184,11 @@ struct OperationScope: Codable, Hashable {
         kind == folder.kind && host == folder.host && port == folder.port && user == folder.user
             && (path == folder.path || path.hasPrefix(folder.path + "/"))
     }
+    /// The same server, account and, on SMB, shared folder: only then two paths can be the same place.
+    func isOnServer(of other: OperationScope) -> Bool {
+        func share(_ path: String) -> Substring? { path.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first }
+        return kind == other.kind && host == other.host && port == other.port && user == other.user && (kind != "smb" || share(path) == share(other.path))
+    }
     /// The same place after the folder `from` has got the name of `to`. Nil when it isn't in there.
     func moved(_ from: OperationScope, to: OperationScope) -> OperationScope? {
         guard isInside(from) else { return nil }

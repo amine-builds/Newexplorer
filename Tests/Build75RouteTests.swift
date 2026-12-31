@@ -674,6 +674,21 @@ final class Build75RouteTests: XCTestCase {
         XCTAssertEqual(WaySwitch.tryingWords(.init(pc: peer, link: .usb)), "Connecting over the cable…")
     }
 
+    /// Build 85: Connect without a cable is no choice for Wi-Fi. The cable that is plugged in afterwards is used by itself, as before.
+    @MainActor
+    func testB85ConnectWithoutACableDoesNotKeepWiFi() async {
+        let chosen = ChosenWay(), ways = WaySwitch(chosen: chosen, showsNo: 0.05, reach: { _ in true })
+        let connected = await ways.choose(.init(pc: peer, link: .wifi))
+        XCTAssertTrue(connected)
+        XCTAssertFalse(chosen.wantsWiFi(peer), "nobody chose Wi-Fi over a cable")
+        let switched = await ways.choose(.init(pc: peer, link: .wifi, otherStays: true))
+        XCTAssertTrue(switched)
+        XCTAssertTrue(chosen.wantsWiFi(peer), "with the cable in it is a choice")
+        let back = await ways.choose(.init(pc: peer, link: .usb, otherStays: true))
+        XCTAssertTrue(back)
+        XCTAssertFalse(chosen.wantsWiFi(peer))
+    }
+
     func testLookingForTheCableIsLimited() async {
         let router = quickRouter()
         let first = await router.mayLookForCable(now: 100)

@@ -227,8 +227,25 @@ final class ConnectionIndicatorTests: XCTestCase {
         XCTAssertEqual(ConnectionIndicator.activeRoutes(routes: both, visiblePaneRoutes: [nil, nil], wantsWiFi: true), [.companionWiFi])
         XCTAssertEqual(ConnectionIndicator.activeRoutes(routes: both, visiblePaneRoutes: [nil, nil]), [.usb])
         XCTAssertEqual(ConnectionIndicator.activeRoutes(routes: [.usb], visiblePaneRoutes: [nil, nil], wantsWiFi: true), [.usb], "without Wi-Fi the cable is used")
-        XCTAssertEqual(ConnectionIndicator.activeRoutes(routes: both, visiblePaneRoutes: [nil], transferRoutes: [.usb], wantsWiFi: true), Set(both),
+        // What still runs over the cable keeps its mark, and Wi-Fi gets none before something uses it.
+        XCTAssertEqual(ConnectionIndicator.activeRoutes(routes: both, visiblePaneRoutes: [nil], transferRoutes: [.usb], wantsWiFi: true), [.usb],
                        "a copy that is still on the cable")
+        XCTAssertEqual(ConnectionIndicator.activeRoutes(routes: both, visiblePaneRoutes: [nil], pcBrowsing: true, wantsWiFi: true), [.usb])
+        XCTAssertEqual(ConnectionIndicator.activeRoutes(routes: both + [.smb], visiblePaneRoutes: [.smb], wantsWiFi: true), [.smb])
+        XCTAssertEqual(ConnectionIndicator.activeRoutes(routes: both, visiblePaneRoutes: [.companionWiFi], transferRoutes: [.usb], wantsWiFi: true), Set(both),
+                       "both really are in use")
+    }
+
+    /// Build 85: after a change to Wi-Fi the way back is always there, also while something still uses the cable or both ways.
+    func testB85TheWayBackIsAlwaysThere() {
+        let both: [ConnectionRoute] = [.usb, .companionWiFi]
+        for active in [[.companionWiFi], [.usb], both, [.smb], []] as [[ConnectionRoute]] {
+            XCTAssertEqual(ConnectionIndicator.otherWay(routes: both + [.smb], active: Set(active), wantsWiFi: true), .usb, "\(active)")
+        }
+        XCTAssertEqual(ConnectionIndicator.otherWay(routes: both, active: [.usb], wantsWiFi: false), .companionWiFi)
+        XCTAssertEqual(ConnectionIndicator.otherWay(routes: both, active: [.companionWiFi], wantsWiFi: false), .usb)
+        XCTAssertEqual(ConnectionIndicator.otherWay(routes: both + [.smb], active: [.smb], wantsWiFi: false), .companionWiFi, "the cable is next anyway")
+        XCTAssertNil(ConnectionIndicator.otherWay(routes: [.usb, .smb], active: [.usb], wantsWiFi: true))
     }
 
     /// Build 85: the bubble under the sign has a few words: the device, the way in use, and what else is ready.

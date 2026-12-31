@@ -242,10 +242,19 @@ final class NXDiagnostics: @unchecked Sendable {
         (1...32).contains(text.utf8.count) && text.utf8.allSatisfy { (97...122).contains($0) || (65...90).contains($0) || (48...57).contains($0) || $0 == 95 }
     }
 
+    /// The lines among these that stand in the file of the problems too, see `problem` and `launch`.
+    static func problems(in lines: [Data.SubSequence]) -> [Data.SubSequence] {
+        let marks = ["problem", "crash", "stuck"].map { Data("\"stage\":\"\($0)\"".utf8) }
+        let launch = Data("\"stage\":\"launch\"".utf8), front = Data("\"state\":\"\(NXDoing.front.rawValue)\"".utf8)
+        return lines.filter { line in
+            marks.contains { line.range(of: $0) != nil } || (line.range(of: launch) != nil && line.range(of: front) != nil)
+        }
+    }
+
     /// The newest problems that stay, oldest first: 200, and of one kind 40.
-    private static func keptProblems(_ data: Data) -> [Data] {
+    static func keptProblems(_ lines: [Data.SubSequence]) -> [Data] {
         var seen: [String: Int] = [:], kept: [Data] = []
-        for line in data.split(separator: 10).reversed() {
+        for line in lines.reversed() {
             guard let row = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any] else { continue }
             let key = ["stage", "doing", "place", "error", "code", "status", "reason", "src_file", "src_line", "msg_line"]
                 .map { row[$0].map { "\($0)" } ?? "" }.joined(separator: "|")
@@ -266,7 +275,7 @@ final class NXDiagnostics: @unchecked Sendable {
         try file.close()
         guard ((try? fm.attributesOfItem(atPath: problemsURL.path)[.size] as? NSNumber)?.intValue ?? 0) > Self.problemFileBytes else { return }
         var out = Data()
-        for line in Self.keptProblems(try Data(contentsOf: problemsURL)) { out.append(line); out.append(10) }
+        for line in Self.keptProblems(try Data(contentsOf: problemsURL).split(separator: 10)) { out.append(line); out.append(10) }
         try out.write(to: problemsURL, options: .atomic)
     }
 
@@ -318,7 +327,7 @@ final class NXDiagnostics: @unchecked Sendable {
                     if let own = try? Data(contentsOf: problemsURL) {
                         var there = Set<Data>()
                         for url in [previous, active] { if let data = try? Data(contentsOf: url) { there.formUnion(data.split(separator: 10).map { Data($0) }) } }
-                        for line in Self.keptProblems(own) where !there.contains(line) { output.append(line); output.append(10) }
+                        for line in Self.keptProblems(own.split(separator: 10)) where !there.contains(line) { output.append(line); output.append(10) }
                     }
                     for url in [previous, active, incidentsURL] where FileManager.default.fileExists(atPath: url.path) {
                         let data = try Data(contentsOf: url)

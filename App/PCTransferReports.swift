@@ -25,6 +25,9 @@ struct USBPCTransferSnapshot: Sendable, Equatable {
     let reason: String
     /// The id of this iPhone's Cancel, given back by the PC once it has it.
     let cancelID: String
+    /// Build 85: the certificate of the PC it is from. The report doesn't say it, the key that it came with does. Nil for a PC that
+    /// came with the PIN.
+    var pc: String?
 
     nonisolated static let runningStates: Set<String> = ["preparing", "copying", "reconnecting", "verifying",
                                                          // Build 79 (NX079-02, 06)

@@ -170,6 +170,40 @@ final class ProblemTests: XCTestCase {
         XCTAssertTrue(left.isEmpty, "Delete diagnostic records deletes them too")
     }
 
+    /// The same for the report that goes to the PC. It has less room than the log can hold.
+    func testB85ALongCopyDoesNotPushTheProblemsOutOfTheReport() async throws {
+        log = NXDiagnostics(directory: folder, limit: 60_000)
+        _ = NXProblem.text(ExplorerError("first"), doing: .rename, log: log)
+        log.problem("crash", fields: ["code": 11], id: "")
+        for n in 0..<60 {
+            _ = NXProblem.text(ExplorerError("same"), doing: .delete, log: log)
+            if n % 30 == 0 { _ = try await log.records() }
+        }
+        for n in 0..<600 {
+            log.event("progress", bytes: Int64(n))
+            if n % 50 == 0 { _ = try await log.records() }
+        }
+        _ = NXProblem.text(ExplorerError("last"), doing: .save, log: log)
+        let records = try await log.records()
+        for limit in [30_000, 60_000, 900_000] {
+            let lines = NXDiagnosticsReport.body(summary: [:], records: records, limit: limit).split(separator: 10)
+                .compactMap { (try? JSONSerialization.jsonObject(with: Data($0))) as? [String: Any] }
+            XCTAssertLessThanOrEqual(NXDiagnosticsReport.body(summary: [:], records: records, limit: limit).count, limit)
+            let found = lines.filter { $0["stage"] as? String == "problem" }
+            XCTAssertEqual(found.first?["doing"] as? String, "rename", "\(limit)")
+            XCTAssertEqual(found.last?["doing"] as? String, "save", "\(limit)")
+            XCTAssertEqual(lines.filter { $0["stage"] as? String == "crash" }.count, 1, "\(limit)")
+            XCTAssertEqual(Set(found.map { $0["seq"] as? Int }).count, found.count, "each once")
+            // The rest of the room is for the newest of the others, in their order.
+            let bytes = lines.filter { $0["stage"] as? String == "progress" }.compactMap { $0["bytes"] as? Int }
+            XCTAssertEqual(bytes.last, 599, "\(limit)")
+            XCTAssertEqual(bytes, bytes.sorted())
+            XCTAssertGreaterThan(bytes.count, 20)
+            XCTAssertEqual(lines.first?["records"] as? Int, lines.count - 1)
+            XCTAssertEqual(lines.first?["records_left_out"] as? Int, records.split(separator: 10).count - (lines.count - 1))
+        }
+    }
+
     func testAnErrorOfTheLogNeverReachesTheScreen() async {
         // A folder that can't be written to.
         let log = NXDiagnostics(directory: URL(fileURLWithPath: "/dev/null/nowhere", isDirectory: true))

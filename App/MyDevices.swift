@@ -18,6 +18,8 @@ struct PCRow: Identifiable, Equatable {
     var wifi = false
     /// Wi-Fi was chosen by hand while the cable is in.
     var wantsWiFi = false
+    /// Connect was pressed, and the Wi-Fi link is still at another PC (`LinkTurn`).
+    var waits = false
     var record: PCTrustRecord?
     var last = PCPages.Page()
 
@@ -47,17 +49,44 @@ struct PCRow: Identifiable, Equatable {
             if record?.disconnected == true { return "Disconnected here" }
             if record?.pcPaused == true { return "Disconnected on the PC" }
             if here { return way }
+            if waits { return "Waits for another PC's copy" }
             return last.seen.map { "Last seen " + DeviceWords.time($0, now: now) } ?? "Not seen yet"
         default: return here ? way + " · not trusted" : "Not trusted"
         }
     }
-    /// "212 GB free", for one that is here.
-    var free: String? { here && open ? last.details?.mainDrive.map { DeviceWords.size($0.free) + " free" } : nil }
+    /// "212 GB free", for one that is here. With its time when it isn't of now.
+    var free: String? { here && open ? last.details?.mainDrive.map { DeviceWords.size($0.free) + " free" + detailsFrom() } : nil }
+    /// " · today, 18:40", when the storage and the battery aren't of now. A PC whose page is open is asked every 30 seconds.
+    func detailsFrom(now: Date = Date()) -> String {
+        last.at.flatMap { here && now.timeIntervalSince($0) < 120 ? nil : " · " + DeviceWords.time($0, now: now) } ?? ""
+    }
+    /// Connect is there for one that is away. One that has disconnected this iPhone itself is connected again there, and its page says so.
+    var canConnect: Bool { !here && server != nil && trusted && (record?.pcPaused != true || record?.disconnected == true) }
+
+    enum Ending: Equatable { case revoke, remove, nothing }
+    /// What stands at the end of its page. Trust is ended first, also while the PC is away: the record stays until the PC was told.
+    /// Only a PC that isn't trusted is removed, because with it goes everything that is needed to tell it something.
+    var ending: Ending {
+        if server == nil || record?.state == .pending { return .nothing }
+        return trusted ? .revoke : .remove
+    }
+    /// The question before a PC is removed. Trust that was ended here, and the PC doesn't know it yet: then that is said.
+    var removeWords: String {
+        guard record?.state == .revokedHere, record?.cancelledRequest != true else { return "To add it again, scan its QR code." }
+        return "\(title) hasn't been told yet that you revoked its trust. It can't reach this iPhone without the PIN, but this iPhone stays in its list. To have it told, keep it here until it is in reach. To add it again, scan its QR code."
+    }
+
+    /// Whether a copy that a PC runs with this iPhone belongs on this PC's page, where it can be cancelled. The one of a PC that came with the
+    /// PIN isn't known: then only when no other PC is here. On the app's own screen every copy has its bar.
+    func has(copyOf pc: String?, among rows: [PCRow]) -> Bool {
+        guard here else { return false }
+        return pc.map { CompanionPeer.same($0, pinned: fingerprint) } ?? (rows.filter(\.here).map(\.id) == [id])
+    }
 
     /// All of them. `cable`: the PC on the cable now. `link`: the saved PC that the Wi-Fi link goes to, while it is up. `panes`: the
     /// PCs that a pane has open over Wi-Fi.
     static func list(servers: [SavedWebDAVServer], records: [String: PCTrustRecord], cable: (fingerprint: String?, name: String)?, link: String?,
-                     panes: Set<String>, pages: [String: PCPages.Page], wantsWiFi: (String?) -> Bool) -> [PCRow] {
+                     panes: Set<String>, pages: [String: PCPages.Page], waiting: String? = nil, wantsWiFi: (String?) -> Bool) -> [PCRow] {
         var rows: [PCRow] = []
         // An older Companion doesn't say on the cable which PC it is.
         let unnamed = cable.flatMap { one in
@@ -71,6 +100,7 @@ struct PCRow: Identifiable, Equatable {
             row.cable = cable.map { CompanionPeer.same($0.fingerprint, pinned: fp) || (unnamed != nil && unnamed == server.id) } ?? false
             row.wifi = link == server.id || (fp.map(panes.contains) ?? false)
             row.wantsWiFi = wantsWiFi(fp)
+            row.waits = waiting == server.id && !row.here
             row.record = fp.flatMap { records[$0] }
             row.last = fp.flatMap { pages[$0] } ?? PCPages.Page()
             // The same PC, saved for two folders: one row.
@@ -92,6 +122,27 @@ struct PCRow: Identifiable, Equatable {
     }
 
     static func fingerprint(of server: SavedWebDAVServer) -> String? { CompanionPeer.normalized(server.pinnedCertSHA256) }
+}
+
+/// Build 85: the Wi-Fi link goes to one PC at a time, and everything a PC copies to or from this iPhone over Wi-Fi runs in it. So it doesn't
+/// go to another PC before the copy of its own one has ended.
+enum LinkTurn {
+    /// `now` and `next` are certificates. `copies`: whose copies aren't over, nil for a PC that came with the PIN and isn't known.
+    /// `ended`: this PC was revoked or disconnected here, so nothing keeps the link.
+    static func waits(now: String?, next: String?, copies: [String?], ended: Bool) -> Bool {
+        guard let now, let next, now != next, !ended else { return false }
+        return copies.contains { $0 == nil || $0 == now }
+    }
+
+    /// The PC may not have the link any more: revoked on either side, declined, or disconnected here.
+    static func isEnded(_ record: PCTrustRecord?) -> Bool {
+        guard let record else { return false }
+        return ([.revokedHere, .revoked, .declined] as [PCTrustState]).contains(record.state) || (record.state == .trusted && record.disconnected)
+    }
+
+    static func words(busy: String?) -> String {
+        "\(busy ?? "Another PC") is copying to or from this iPhone, and the Wi-Fi link goes to one PC at a time. This PC is connected as soon as that copy has ended."
+    }
 }
 
 /// What is open of My devices, and what a pane is asked to open.
@@ -129,16 +180,16 @@ final class MyDevices: ObservableObject {
     func rows(bridge: USBBridgeService = .shared) -> [PCRow] {
         var open = panes()
         // The link knows better than a folder that was opened a while ago.
-        if case .failed = bridge.wifiLinkState, let server = SavedWebDAVServers.shared.all.first(where: { $0.id == USBSettings.shared.wifiLinkServerID }),
+        if case .failed = bridge.wifiLinkState, let server = SavedWebDAVServers.shared.all.first(where: { $0.id == bridge.linkedServerID }),
            let pc = PCRow.fingerprint(of: server) { open.remove(pc) }
-        var link = bridge.wifiOutboundReady ? USBSettings.shared.wifiLinkServerID : nil
+        var link = bridge.wifiOutboundReady ? bridge.linkedServerID : nil
         #if DEBUG
         if let made = DebugScreens.hereInTest { link = made }
         #endif
         return PCRow.list(servers: SavedWebDAVServers.shared.all, records: TrustedPCs.shared.records,
                    cable: bridge.usbOutboundReady ? bridge.connectedPeer.map { ($0.fingerprint, $0.pcName) } : nil,
                    link: link,
-                   panes: open, pages: PCPages.shared.pages, wantsWiFi: { ChosenWay.shared.wantsWiFi($0) })
+                   panes: open, pages: PCPages.shared.pages, waiting: bridge.linkWaitsFor, wantsWiFi: { ChosenWay.shared.wantsWiFi($0) })
     }
 
     /// Writes down who is here. Called when something about the connections changes, and every 15 seconds while the app is in front.

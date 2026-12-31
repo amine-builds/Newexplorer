@@ -102,9 +102,10 @@ final class Build80AppTests: XCTestCase {
     func testTheReportSaysWhatItIsAboutAndWhatThePanesShow() {
         let none = NXConnectionFacts(routes: [], usbCable: false, wifiLink: false, pcBrowsing: false, companionVersions: [])
         let panes = [NXPaneFacts(place: .pc(.usb), icon: "usb", pc: "AA:11"), NXPaneFacts(place: .pc(.wifi), icon: "companion_wifi", pc: "AA:11")]
-        func summary(_ about: NXReportAbout?) -> [String: Any] {
+        let tap = NXReportScreen(panes: panes, routes: [.usb, .companionWiFi], copies: 1, at: Date(timeIntervalSince1970: 1_798_700_000))
+        func summary(_ about: NXReportAbout?, isKnown: Bool = true) -> [String: Any] {
             NXDiagnosticsReport.reportSummary(device: device(), connections: none, advanced: false, savedSettings: 0, crashReports: 0,
-                                              about: about, panes: panes, runningCopies: 1)
+                                              about: about, screen: isKnown ? tap : nil)
         }
         let wrong = summary(.looksWrong)
         XCTAssertEqual(wrong["sent_for"] as? String, "looks_wrong")
@@ -114,7 +115,14 @@ final class Build80AppTests: XCTestCase {
         XCTAssertEqual(wrong["pane_b_icon"] as? String, "companion_wifi")
         XCTAssertEqual(wrong["same_pc"] as? Bool, true)
         XCTAssertEqual(wrong["running_copies"] as? Int, 1)
+        XCTAssertEqual(wrong["screen_utc_ms"] as? Int64, 1_798_700_000_000)
+        XCTAssertEqual(wrong["screen_routes"] as? [String], ["usb", "companion_wifi"])
+        XCTAssertEqual(wrong["routes"] as? [String], [], "what is connected when it is sent")
+        XCTAssertNil(wrong["screen_missing"])
         XCTAssertFalse("\(wrong)".contains("AA:11"), "which PC it is stays here")
+        let unknown = summary(.looksWrong, isKnown: false)
+        XCTAssertEqual(unknown["screen_missing"] as? Bool, true)
+        XCTAssertNil(unknown["pane_a_place"])
         XCTAssertEqual(summary(.slow)["sent_for"] as? String, "slow")
         XCTAssertNil(summary(.slow)["pane_a_place"])
         XCTAssertNil(summary(.nothing)["sent_for"])
@@ -126,7 +134,7 @@ final class Build80AppTests: XCTestCase {
         let defaults = UserDefaults(suiteName: "B85-about-" + UUID().uuidString)!
         let sender = NXReportSender(defaults: defaults)
         var asked: [NXReportAbout] = []
-        sender.makeBody = { asked.append($0); return Data("{}".utf8) }
+        sender.makeBody = { about, _ in asked.append(about); return Data("{}".utf8) }
         sender.ask(from: .settings)
         XCTAssertTrue(sender.asking)
         XCTAssertFalse(sender.sending, "nothing goes before the answer")
@@ -142,6 +150,49 @@ final class Build80AppTests: XCTestCase {
         XCTAssertEqual(asked, [.slow])
         XCTAssertFalse(NXSendReport.markWaits(defaults))
         XCTAssertEqual(NXSendReport.markAbout(defaults), .nothing)
+    }
+
+    /// "Looks wrong" without a PC in reach: the report that goes later has the screen of the tap, also after a new start of the app.
+    @MainActor
+    func testB85AWaitingReportKeepsTheScreenOfTheTap() async {
+        let defaults = UserDefaults(suiteName: "B85-screen-" + UUID().uuidString)!
+        func screen(_ way: CompanionLink, _ copies: Int) -> NXReportScreen {
+            NXReportScreen(panes: [NXPaneFacts(place: .pc(way), icon: way.rawValue, pc: "AA:11")], routes: [], copies: copies)
+        }
+        let then = screen(.usb, 1), later = screen(.wifi, 0)
+        var now = then, sent: [NXReportScreen?] = []
+        func sender() -> NXReportSender {
+            let one = NXReportSender(defaults: defaults)
+            one.screen = { now }
+            one.makeBody = { _, screen in sent.append(screen); return Data("{}".utf8) }
+            return one
+        }
+        let first = sender()
+        first.send(from: .menu, about: .looksWrong)
+        for _ in 0..<50 where first.sending { try? await Task.sleep(nanoseconds: 20_000_000) }
+        now = later
+        first.sendLater()
+        XCTAssertEqual(NXSendReport.markScreen(defaults), then)
+        let again = sender()
+        again.configure { _ in NXReportTarget(supportsReport: true, fromPane: false, send: { _ in .sent }) }
+        again.linkReady()
+        for _ in 0..<50 where again.sending { try? await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertEqual(sent, [then], "not the screen of now")
+        XCTAssertNil(NXSendReport.markScreen(defaults))
+        // Another reason needs no screen.
+        again.send(from: .menu, about: .slow)
+        for _ in 0..<50 where again.sending { try? await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertEqual(sent, [then, nil])
+    }
+
+    func testB85TheReportCountsTheCopiesThatRun() throws {
+        func one(_ id: String, _ state: String) throws -> USBPCTransferSnapshot {
+            try XCTUnwrap(USBPCTransferSnapshot(query: ["id": id, "started": "1", "name": "film.mov", "index": "1", "count": "1", "bytes": "5", "speed": "1", "state": state]))
+        }
+        XCTAssertEqual(NXReportScreen.copies(own: false, pc: [try one("a", "copying")]), 1, "a save of the PC")
+        XCTAssertEqual(NXReportScreen.copies(own: true, pc: [try one("a", "copying"), try one("b", "verifying")]), 3)
+        XCTAssertEqual(NXReportScreen.copies(own: false, pc: [try one("a", "copying"), try one("a", "copying")]), 1, "each once")
+        XCTAssertEqual(NXReportScreen.copies(own: false, pc: [try one("a", "done"), try one("b", "failed"), try one("c", "paused")]), 0, "its bar is still there")
     }
 
     func testTheMarkLivesSevenDaysAndIsRemovedAfterSuccess() {

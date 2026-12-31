@@ -65,7 +65,8 @@ final class WaySwitch: ObservableObject {
         trying = nil
         let place = NXPlace.pc(one.link)
         if works {
-            chosen.choose(one.link, for: one.pc)
+            // Wi-Fi stays chosen only when the cable was there too. After Connect without a cable, the next cable counts first, as always.
+            chosen.choose(one.otherStays ? one.link : .usb, for: one.pc)
             switched += 1
             NXStep.ended(.switchWay, at: place, began: began)
         } else {

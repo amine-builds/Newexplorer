@@ -855,6 +855,7 @@ private final class USBIncomingUpload: @unchecked Sendable {
     private let index: Int
     private let count: Int
     private let total: Int64?
+    private let pc = USBHTTPServer.caller
     private let clock = ProcessInfo.processInfo.systemUptime
     private var bytes: Int64 = 0
     private var state = "copying"
@@ -885,12 +886,14 @@ private final class USBIncomingUpload: @unchecked Sendable {
     func snapshot() -> USBPCTransferSnapshot {
         lock.withLock {
             let elapsed = max(0.25, ProcessInfo.processInfo.systemUptime - clock)
-            return USBPCTransferSnapshot(query: [
+            var now = USBPCTransferSnapshot(query: [
                 "id": id, "started": String(started), "name": name,
                 "index": String(index), "count": String(count), "bytes": String(bytes),
                 "total": total.map { String($0) } ?? "", "speed": String(Int64(Double(bytes) / elapsed)),
                 "state": state, "direction": "PC to iPhone"
             ])!
+            now.pc = pc
+            return now
         }
     }
     func advance(_ count: Int) -> Bool {
@@ -1286,6 +1289,9 @@ private final class USBHTTPServer: @unchecked Sendable {
         NXDiagnostics.$operation.withValue(operation) { serve(fd, req: req) }
     }
 
+    /// Build 85: the certificate of the PC whose request is being answered. Nil when it came with the PIN.
+    @TaskLocal static var caller: String?
+
     private func serve(_ fd: Int32, req: ParsedHTTPRequest) {
 
         // 1. Unauthenticated minimal health probe (reveals zero user data).
@@ -1301,7 +1307,7 @@ private final class USBHTTPServer: @unchecked Sendable {
 
         // 2. Constant-time PIN authentication required for every other route. The PIN only travels in a
         // header (X-NX-Pin, Bearer, or as the password of WebDAV Basic sign-in), never in a link.
-        let isDAV = req.path == "/dav" || req.path.hasPrefix("/dav/")
+        let isDAV = Self.isDAV(req)
         guard let supplied = Self.suppliedPin(xNXPin: req.header("x-nx-pin"), authorization: req.header("authorization")),
               pinMatches(supplied) else {
             NXDiagnostics.shared.event("phone_auth_denied", code: 401)
@@ -1312,7 +1318,14 @@ private final class USBHTTPServer: @unchecked Sendable {
                       data: Data("Invalid or missing pairing PIN.".utf8), extraHeaders: challenge)
             return
         }
+        Self.$caller.withValue(TrustedPCKeys.shared.owner(of: supplied).flatMap { $0.isEmpty ? nil : $0 }) {
+            answer(fd, req: req, supplied: supplied)
+        }
+    }
 
+    private static func isDAV(_ req: ParsedHTTPRequest) -> Bool { req.path == "/dav" || req.path.hasPrefix("/dav/") }
+
+    private func answer(_ fd: Int32, req: ParsedHTTPRequest, supplied: String) {
         // Reject a stale download even before Companion's next capabilities poll.
         if let expected = req.query["server_epoch"], expected != serverEpoch {
             sendText(fd: fd, status: 409, reason: "Conflict", body: "The phone session changed. Refresh first.")
@@ -1324,7 +1337,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         if USBBrowsingActivity.counts(path: req.path) { onActivity() }
 
         // 3. WebDAV over USB (`/dav` or `/dav/...`).
-        if isDAV {
+        if Self.isDAV(req) {
             handleWebDAV(fd: fd, req: req)
             return
         }
@@ -1338,10 +1351,11 @@ private final class USBHTTPServer: @unchecked Sendable {
         // 4. Structured USB REST API (`/_nx_usb/...`).
         switch (req.method, req.path) {
         case ("POST", "/_nx_usb/transfer-status"):
-            guard let snapshot = USBPCTransferSnapshot(query: req.query) else {
+            guard var snapshot = USBPCTransferSnapshot(query: req.query) else {
                 sendText(fd: fd, status: 400, reason: "Bad Request", body: "Invalid transfer snapshot.")
                 return
             }
+            snapshot.pc = Self.caller
             if snapshot.control, snapshot.direction == "iPhone to PC" {
                 sendJSON(fd: fd, status: 200, object: onSaveReport(snapshot).json)
                 return
@@ -1377,7 +1391,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 sendJSON(fd: fd, status: 403, object: ["error": "not_trusted"])
                 return
             }
-            if req.method == "GET" { handleDevice(fd: fd) } else { handleText(fd: fd, req: req, from: pc) }
+            if req.method == "GET" { handleDevice(fd: fd) } else { handleText(fd: fd, req: req, from: pc, key: supplied) }
         case ("GET", "/_nx_usb/files/search"):
             handleFilesSearch(fd: fd, req: req)
         case ("GET", "/_nx_usb/files/download"), ("HEAD", "/_nx_usb/files/download"):
@@ -1417,7 +1431,7 @@ private final class USBHTTPServer: @unchecked Sendable {
     }
 
     /// The text goes straight to the page that shows it. Nothing of it is written down.
-    private func handleText(fd: Int32, req: ParsedHTTPRequest, from pc: String) {
+    private func handleText(fd: Int32, req: ParsedHTTPRequest, from pc: String, key: String) {
         guard let length = req.contentLength, length >= 0, !req.isChunked else {
             sendJSON(fd: fd, status: 400, object: ["error": "no_length"])
             return
@@ -1436,7 +1450,18 @@ private final class USBHTTPServer: @unchecked Sendable {
             sendJSON(fd: fd, status: wrong == .tooLong ? 413 : 400, object: ["error": wrong.rawValue])
             return
         }
-        usbRunAsyncBlocking { await MainActor.run { _ = TextsFromPCs.shared.receive(id, text: text, from: pc) } }
+        // The text can have come slowly: the PC still has to be trusted, and not disconnected here, when it has arrived.
+        let taken = usbRunAsyncBlocking {
+            await MainActor.run { () -> Bool in
+                guard TrustedPCKeys.shared.owner(of: key) == pc else { return false }
+                TextsFromPCs.shared.receive(id, text: text, from: pc)
+                return true
+            }
+        }
+        guard taken else {
+            sendJSON(fd: fd, status: 403, object: ["error": "not_trusted"])
+            return
+        }
         sendJSON(fd: fd, status: 200, object: ["ok": true])
     }
 
@@ -3290,6 +3315,7 @@ final class USBBridgeService: ObservableObject {
         didSet {
             transferWake.update(active: pcCopying)
             if !pcCopying { reconcileAutomaticStop() }
+            nextInLine()
         }
     }
     /// Build 79 (NX079-04): the saves of a PC that takes a Cancel from here, each with a bar of its own.
@@ -3297,6 +3323,7 @@ final class USBBridgeService: ObservableObject {
         didSet {
             transferWake.update(active: pcCopying)
             if !pcCopying { reconcileAutomaticStop() }
+            nextInLine()
         }
     }
     private let saves = USBPCSaves()
@@ -3309,6 +3336,10 @@ final class USBBridgeService: ObservableObject {
     @Published private(set) var wifiLinkState: PhoneWiFiLinkState = .off
     @Published private(set) var wifiLinkPCName: String?
     private var wifiLink: PhoneWiFiLink?
+    /// Build 85: the certificate of the PC that the link goes to. The chosen one (`wifiLinkServerID`) can still wait for its turn.
+    @Published private(set) var linkedPC: String?
+    /// The saved PC that waits until the copy of the other one has ended (`LinkTurn`).
+    @Published private(set) var linkWaitsFor: String?
 
     private var httpServer: USBHTTPServer?
     private var reverseTunnel: USBReverseTunnel?
@@ -3512,6 +3543,24 @@ final class USBBridgeService: ObservableObject {
         refreshWiFiLink()
     }
 
+    /// Whose copies with this iPhone aren't over. One stays for a moment after its last file, because the next file may follow. One of a PC
+    /// that isn't heard any more goes after 8 seconds, a paused save after a minute.
+    private var openCopies: [String?] {
+        (pcTransfer.map { [$0.pc] } ?? []) + pcSaves.filter { $0.awake || ($0.snapshot.state == "paused" && !$0.canHide) }.map(\.snapshot.pc)
+    }
+
+    /// A copy has ended: the PC that waited for it gets the link.
+    private func nextInLine() {
+        if linkWaitsFor != nil, !openCopies.contains(where: { $0 == nil || $0 == linkedPC }) { refreshWiFiLink() }
+    }
+
+    /// The saved PC that the link goes to now.
+    var linkedServerID: String? {
+        guard let linkedPC else { return nil }
+        let same = wifiLinkCandidates.filter { CompanionPeer.same($0.pinnedCertSHA256, pinned: linkedPC) }
+        return (same.first { $0.id == USBSettings.shared.wifiLinkServerID } ?? same.first)?.id
+    }
+
     /// The saved Companions the Wi-Fi link can go to.
     var wifiLinkCandidates: [SavedWebDAVServer] {
         SavedWebDAVServers.shared.all.filter(PhoneWiFiLinkTarget.eligible)
@@ -3532,10 +3581,19 @@ final class USBBridgeService: ObservableObject {
         if let current = wifiLink,
            Self.keepsWiFiLink(sameTarget: current.target == target, serverRunning: httpServer != nil,
                               heldByPC: current.isHeldByPC, pcPaused: server.flatMap { TrustedPCs.shared.record(for: $0) }?.pcPaused == true) {
+            linkWaitsFor = nil
             return
         }
+        // Build 85: the PC of the link copies to or from this iPhone, and the link would go to another one. It goes there afterwards.
+        if wifiLink != nil, httpServer != nil, LinkTurn.waits(now: linkedPC, next: target.flatMap { CompanionPeer.normalized($0.pinnedSHA256) },
+                                                              copies: openCopies, ended: linkedServerID == nil || LinkTurn.isEnded(linkedPC.flatMap { TrustedPCs.shared.records[$0] })) {
+            linkWaitsFor = server?.id
+            return
+        }
+        linkWaitsFor = nil
         wifiLink?.stop()
         wifiLink = nil
+        linkedPC = nil
         wifiLinkState = .off
         wifiLinkPCName = nil
         guard let target else {
@@ -3564,6 +3622,7 @@ final class USBBridgeService: ObservableObject {
             }
         }
         wifiLink = link
+        linkedPC = CompanionPeer.normalized(target.pinnedSHA256)
         wifiLinkPCName = target.pcName
         wifiLinkState = .connecting
         link.start()
@@ -3815,6 +3874,8 @@ final class USBBridgeService: ObservableObject {
     func stopAll() {
         wifiLink?.stop()
         wifiLink = nil
+        linkedPC = nil
+        linkWaitsFor = nil
         wifiLinkState = .off
         wifiLinkPCName = nil
         stop()
@@ -3850,7 +3911,7 @@ final class USBBridgeService: ObservableObject {
     func makeWiFiLinkWebDAVSession() async throws -> WebDAVSession {
         guard wifiOutboundReady else { throw ExplorerError("The Wi-Fi link to the PC is not connected.", why: .cantConnect) }
         let candidates = wifiLinkCandidates
-        guard let server = candidates.first(where: { $0.id == USBSettings.shared.wifiLinkServerID }) ?? candidates.first,
+        guard let server = candidates.first(where: { $0.id == linkedServerID }) ?? candidates.first,
               let auth = SavedWebDAVServers.shared.auth(for: server) else {
             throw ExplorerError("The PC for the Wi-Fi link is not saved on this iPhone.")
         }
@@ -4006,12 +4067,24 @@ final class USBBridgeService: ObservableObject {
     private func trustChanged() {
         let settings = USBSettings.shared
         if settings.wifiLink, let server = wifiLinkCandidates.first(where: { $0.id == settings.wifiLinkServerID }),
-           let record = TrustedPCs.shared.record(for: server),
-           ([.revokedHere, .revoked, .declined] as [PCTrustState]).contains(record.state) || (record.state == .trusted && record.disconnected) {
-            settings.wifiLink = false
+           LinkTurn.isEnded(TrustedPCs.shared.record(for: server)) {
+            leaveLink(to: server, settings: settings)
+        } else if linkWaitsFor != nil {
+            // The PC that still has the link may be the one that was ended here.
             refreshWiFiLink(settings: settings)
         }
         startTrustedLink(settings: settings)
+    }
+
+    /// The Wi-Fi link isn't for this PC any more. When it only waited for its turn, the link stays where it is.
+    func leaveLink(to server: SavedWebDAVServer, settings: USBSettings = .shared) {
+        guard settings.wifiLink, settings.wifiLinkServerID == server.id else { return }
+        if let now = linkedServerID, now != server.id, !LinkTurn.isEnded(linkedPC.flatMap { TrustedPCs.shared.records[$0] }) {
+            settings.wifiLinkServerID = now
+        } else {
+            settings.wifiLink = false
+        }
+        refreshWiFiLink(settings: settings)
     }
 
     /// A higher version or a different named build of the same version, offered only on request.
@@ -4236,6 +4309,7 @@ extension USBBridgeService {
         if let server = SavedWebDAVServers.shared.all.first(where: { $0.pinnedCertSHA256 == DebugScreens.fingerprint }) {
             USBSettings.shared.wifiLinkServerID = server.id
         }
+        linkedPC = CompanionPeer.normalized(DebugScreens.fingerprint)
         standbyStreams = 6
         peerCompanionVersion = SettingsView.version
         wifiLinkState = .ready(6)

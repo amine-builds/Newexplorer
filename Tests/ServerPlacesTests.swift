@@ -25,10 +25,10 @@ private final class MadeUpFolder: ServerFolder, @unchecked Sendable {
     private var said: [String] = []
     var onRequest: (@Sendable (String) async -> Way?)?
 
-    init(_ kind: ServerKind = .smb, _ things: [String: Thing] = [:], at path: String = "/" + UUID().uuidString) {
+    init(_ kind: ServerKind = .smb, _ things: [String: Thing] = [:], at path: String = "/" + UUID().uuidString, host: String = "server") {
         self.kind = kind
         self.things = things
-        scope = OperationScope(kind: "made-up", host: "server", port: 0, user: "", path: path)
+        scope = OperationScope(kind: "made-up", host: host, port: 0, user: "", path: path)
     }
 
     static func file(_ text: String, _ date: Double = 100) -> Thing {
@@ -1092,6 +1092,37 @@ final class ServerPlacesTests: XCTestCase {
         let now = MadeUpFolder(.webdav, ["Photos 2026": MadeUpFolder.folder("old")], at: "/Backup/Trip to the sea")
         try await recovery.recover(in: now.scope, directory: now)
         XCTAssertEqual(placesOfFiles(), ["/Backup/Trip to the sea/Photos 2026"])
+    }
+
+    /// The inner folder's new name was never confirmed on one server. Then a folder with the same path gets a new name on another server: the
+    /// record of the first one stays as it is.
+    func testB85ARenameOnAnotherServerChangesNothingHere() async throws {
+        _ = await breaksOff(in: "Trip/Photos")
+        let trip = MadeUpFolder(.webdav, ["Photos": MadeUpFolder.folder("old")], at: "/Backup/Trip")
+        trip.onRequest = { _ in .lost(done: true) }
+        try? await recovery.takeAlong(.here("Photos"), to: "Photos 2026", in: trip) {
+            guard try await trip.rename(.here("Photos"), to: "Photos 2026") == .done else { throw Broken() }
+        }
+        let before = recovery.records()
+        XCTAssertEqual(before.compactMap { $0.server?.source }, ["/Backup/Trip/Photos"])
+        let other = MadeUpFolder(.webdav, ["Trip": MadeUpFolder.folder("trip")], at: "/Backup", host: "other")
+        try await recovery.takeAlong(.here("Trip"), to: "Trip to the sea", in: other) { _ = try await other.rename(.here("Trip"), to: "Trip to the sea") }
+        XCTAssertEqual(recovery.records(), before)
+        // The folder on the first server is opened: its file is found below the new name.
+        trip.onRequest = nil
+        try await recovery.recover(in: trip.scope, directory: trip)
+        XCTAssertEqual(placesOfFiles(), ["/Backup/Trip/Photos 2026"])
+    }
+
+    func testB85OnlyTheSameServerAccountAndShareAreOnePlace() {
+        func place(_ kind: String = "smb", host: String = "nas", port: Int = 445, user: String = "me", _ path: String = "photos:2026") -> OperationScope {
+            OperationScope(kind: kind, host: host, port: port, user: user, path: path)
+        }
+        XCTAssertTrue(place("smb", "photos:2026/december").isOnServer(of: place()))
+        for other in [place(host: "pc"), place(port: 4450), place(user: "guest"), place("smb", "films:2026"), place("sftp", "photos:2026")] {
+            XCTAssertFalse(other.isOnServer(of: place()), "\(other)")
+        }
+        XCTAssertTrue(place("webdav", "/a:b").isOnServer(of: place("webdav", "/c")), "a : is part of a name there")
     }
 
     /// 4.30: the iPhone is full. Either nothing is renamed, or the next look finds the files.

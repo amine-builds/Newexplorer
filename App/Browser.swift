@@ -616,7 +616,7 @@ final class Pane: ObservableObject {
         // Build 85: a PC that is here only on the cable is opened over the cable. In this Wi-Fi it is opened there, as before, and
         // moves to the cable at once: a folder that was opened over Wi-Fi can be opened again at the next start.
         let bridge = USBBridgeService.shared
-        let overCable = saved.isCompanion && !restoring && !(bridge.wifiOutboundReady && USBSettings.shared.wifiLinkServerID == saved.id)
+        let overCable = saved.isCompanion && !restoring && !(bridge.wifiOutboundReady && bridge.linkedServerID == saved.id)
             ? await bridge.cableSession(to: PCRow.fingerprint(of: saved)) : nil
         do {
             // Build 85: a PC is looked for on this Wi-Fi at the same time, because it may have a new address. An old address can now
@@ -1104,10 +1104,8 @@ struct ExplorerView: View {
     }
 
     /// Build 80 (NX080-05): the body that Send report sends and `GET /_nx_usb/diagnostics` gives: the summary, then the
-    /// newest records that fit in 900,000 bytes. Crash reports only as a count.
-    private func makeReportBody(about: NXReportAbout?) async -> Data {
-        // What the panes show now, not what they show when the rest is collected.
-        let shown = visiblePanes().prefix(2).map { NXPaneFacts($0.location, usbConnected: usbBridge.usbOutboundReady) }
+    /// newest records that fit in 900,000 bytes. Crash reports only as a count. Build 85: `screen` is from the tap on "Looks wrong".
+    private func makeReportBody(about: NXReportAbout?, screen: NXReportScreen?) async -> Data {
         let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
         let versions: [String?] = panes.compactMap { pane in
             if case let .webdav(session, _) = pane.location, session.capabilities.isCompanion { return session.capabilities.companionName }
@@ -1120,9 +1118,15 @@ struct ExplorerView: View {
         let crashes = NXMetricCollector.shared.saved().count
         let records = (try? await NXDiagnostics.shared.records()) ?? Data()
         let summary = NXDiagnosticsReport.reportSummary(device: device, connections: connections, advanced: false,
-                                                        savedSettings: 0, crashReports: crashes, about: about, panes: shown,
-                                                        runningCopies: (transfers.running ? 1 : 0) + (usbBridge.pcTransfer == nil ? 0 : 1))
+                                                        savedSettings: 0, crashReports: crashes, about: about, screen: screen)
         return NXDiagnosticsReport.body(summary: summary, records: records)
+    }
+
+    /// Build 85: what the screen shows now, for "Looks wrong".
+    private func reportScreen() -> NXReportScreen {
+        let pcCopies = (usbBridge.pcTransfer.map { [$0] } ?? []) + usbBridge.pcSaves.map(\.snapshot)
+        return NXReportScreen(panes: visiblePanes().map { NXPaneFacts($0.location, usbConnected: usbBridge.usbOutboundReady) },
+                              routes: connectionRoutes(), copies: NXReportScreen.copies(own: transfers.running, pc: pcCopies))
     }
 
     // Build 74: every route that is open now, from the cable, the Wi-Fi link and each pane's location.
@@ -1493,7 +1497,8 @@ struct ExplorerView: View {
             usbBridge.startTrustedLinkIfPossible()
         }
         // Build 80 (NX080-05): Send report's hooks, in one modifier so that the compiler can still check this body.
-        .modifier(SendReportHooks(bridge: usbBridge, scenePhase: scenePhase, makeBody: { await makeReportBody(about: $0) },
+        .modifier(SendReportHooks(bridge: usbBridge, scenePhase: scenePhase, makeBody: { await makeReportBody(about: $0, screen: $1) },
+                                  screen: { reportScreen() },
                                   findPC: { await findReportCompanion(fresh: $0) }))
         .modifier(StepHooks(scenePhase: scenePhase, tab: activeTab, pages: openPages))
         // Build 83 (review repair 2): move open PC folders onto the cable as soon as it is ready, and back when out.
@@ -2412,7 +2417,8 @@ private struct RouteSyncHooks: ViewModifier {
 private struct SendReportHooks: ViewModifier {
     @ObservedObject var bridge: USBBridgeService
     let scenePhase: ScenePhase
-    let makeBody: @MainActor (NXReportAbout?) async -> Data
+    let makeBody: @MainActor (NXReportAbout?, NXReportScreen?) async -> Data
+    let screen: @MainActor () -> NXReportScreen
     let findPC: @MainActor (Bool) async -> NXReportTarget?
 
     func body(content: Content) -> some View {
@@ -2420,6 +2426,7 @@ private struct SendReportHooks: ViewModifier {
             .onAppear {
                 NXReportSource.shared.set(makeBody)
                 NXReportSender.shared.configure(findPC: findPC)
+                NXReportSender.shared.screen = { screen() }
             }
             .onChange(of: bridge.usbLinkReady) { _, ready in if ready, scenePhase == .active { NXReportSender.shared.linkReady() } }
             .onChange(of: bridge.wifiLinkReady) { _, ready in if ready, scenePhase == .active { NXReportSender.shared.linkReady() } }

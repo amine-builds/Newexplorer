@@ -40,6 +40,23 @@ enum PassedText {
     }
 }
 
+/// What is written on the page Send text. While a text is on its way it can't be changed: the page closes when it has arrived, and a newer
+/// text would be gone with it.
+struct TextDraft: Equatable {
+    private(set) var text = ""
+    /// A second try of the same text keeps it, so the PC shows it only once.
+    private(set) var number = PassedText.newNumber()
+    var isOnItsWay = false
+
+    /// False when nothing was changed.
+    mutating func write(_ new: String) -> Bool {
+        guard !isOnItsWay, new != text else { return false }
+        text = new
+        number = PassedText.newNumber()
+        return true
+    }
+}
+
 /// The text that a PC sent, until it is copied, ten minutes have passed or the trust ends.
 @MainActor
 final class TextsFromPCs: ObservableObject {

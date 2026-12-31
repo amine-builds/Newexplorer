@@ -369,9 +369,10 @@ extension OperationRecovery {
         return change { one in
             var now = one
             if let scope = one.scope.moved(old, to: new) { now.scope = scope }
-            // Only further down: the record of the move of `from` itself keeps saying where it came from.
+            // Only further down: the record of the move of `from` itself keeps saying where it came from. And only a record of this server:
+            // another one can have the same path.
             let parts = one.server?.source?.split(separator: "/").map(String.init) ?? [], above = before.split(separator: "/").count
-            if let source = one.server?.source, parts.count > above, folder.scope(of: .path(source)).isInside(old) {
+            if let source = one.server?.source, one.scope.isOnServer(of: folder.scope), parts.count > above, folder.scope(of: .path(source)).isInside(old) {
                 now.server?.source = ([after] + parts.dropFirst(above)).joined(separator: "/")
             }
             return now == one ? nil : (record: now, alone: now.server != one.server)

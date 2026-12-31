@@ -73,4 +73,127 @@ final class DeviceServerTests: XCTestCase {
         XCTAssertEqual(codes, [400, 400, 400, 413])
         XCTAssertNil(TextsFromPCs.shared.items[pc])
     }
+
+    /// A text that comes in slowly: the PC is revoked or disconnected here before it is whole. Then nothing of it is shown.
+    func testB85ATextIsTurnedDownWhenTheTrustEndedMeanwhile() async throws {
+        let bridge = USBBridgeService.shared
+        bridge.stop()
+        try bridge.start(iphonePort: 0, reversePort: 0)
+        defer { bridge.stop() }
+        let port = bridge.iphonePort, key = self.key
+        for ends in [false, true] {
+            TrustedPCKeys.shared.set(owned: [(key, pc)])
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            XCTAssertGreaterThanOrEqual(fd, 0)
+            defer { Darwin.close(fd) }
+            var address = sockaddr_in()
+            address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            address.sin_family = sa_family_t(AF_INET)
+            address.sin_port = port.bigEndian
+            address.sin_addr.s_addr = inet_addr("127.0.0.1")
+            let connected = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+            }
+            XCTAssertEqual(connected, 0)
+            var wait = timeval(tv_sec: 10, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout<timeval>.size))
+            func put(_ text: String) { XCTAssertEqual(Darwin.send(fd, text, text.utf8.count, 0), text.utf8.count) }
+            put("POST /_nx_usb/clipboard HTTP/1.1\r\nHost: 127.0.0.1\r\nX-NX-Pin: \(key)\r\n\(PassedText.header): 00112233445566778\(ends ? 1 : 0)\r\nContent-Length: 10\r\nConnection: close\r\n\r\nfirst")
+            try await Task.sleep(nanoseconds: 400_000_000)
+            if ends { TrustedPCKeys.shared.set(owned: []) }
+            put(" half")
+            let answer = await Task.detached { () -> String in
+                var buffer = [UInt8](repeating: 0, count: 512)
+                let count = Darwin.recv(fd, &buffer, buffer.count, 0)
+                return String(decoding: buffer.prefix(max(count, 0)), as: UTF8.self)
+            }.value
+            XCTAssertTrue(answer.hasPrefix(ends ? "HTTP/1.1 403" : "HTTP/1.1 200"), answer)
+            XCTAssertEqual(TextsFromPCs.shared.items[pc]?.text, ends ? nil : "first half")
+            TextsFromPCs.shared.keep([])
+        }
+    }
+
+    /// The report of a copy says nothing about its PC. The key that it came with does, and with the PIN it stays unknown.
+    func testB85ACopyIsKnownByThePCItCameFrom() async throws {
+        let bridge = USBBridgeService.shared
+        bridge.stop()
+        try bridge.start(iphonePort: 0, reversePort: 0)
+        defer { bridge.stop() }
+        let port = bridge.iphonePort, pin = bridge.pairingPin
+        TrustedPCKeys.shared.set(owned: [(key, pc)])
+        let client = URLSession(configuration: .ephemeral)
+        defer { client.invalidateAndCancel() }
+        func report(_ id: String, secret: String, save: Bool, state: String = "copying") async throws {
+            let words = ["id": id, "started": "1", "name": "film.mov", "index": "1", "count": "1", "bytes": "5", "total": "10", "speed": "1", "state": state,
+                         "direction": save ? "iPhone to PC" : "PC to iPhone", "report": state == "copying" ? "1" : "2", "attempt": "0"]
+                .merging(save ? ["control": "1", "saved": "0"] : [:]) { $1 }
+            var url = URLComponents(string: "http://127.0.0.1:\(port)/_nx_usb/transfer-status")!
+            url.queryItems = words.map { URLQueryItem(name: $0.key, value: $0.value) }
+            var request = URLRequest(url: try XCTUnwrap(url.url))
+            request.httpMethod = "POST"
+            request.setValue(secret, forHTTPHeaderField: "X-NX-Pin")
+            let (_, answer) = try await client.data(for: request)
+            XCTAssertEqual((answer as? HTTPURLResponse)?.statusCode, 200)
+        }
+        let save = String(repeating: "5", count: 32), other = String(repeating: "6", count: 32), copy = String(repeating: "7", count: 32)
+        try await report(save, secret: key, save: true)
+        try await report(other, secret: pin, save: true)
+        try await report(copy, secret: key, save: false)
+        for _ in 0..<50 where bridge.pcSaves.count < 2 || bridge.pcTransfer == nil { try await Task.sleep(nanoseconds: 100_000_000) }
+        XCTAssertEqual(bridge.pcSaves.first { $0.id == save }?.snapshot.pc, pc)
+        let unknown = try XCTUnwrap(bridge.pcSaves.first { $0.id == other })
+        XCTAssertNil(unknown.snapshot.pc)
+        XCTAssertEqual(bridge.pcTransfer?.pc, pc)
+        try await report(save, secret: key, save: true, state: "done")
+        try await report(other, secret: pin, save: true, state: "done")
+        bridge.receiveTransferStatusForTests(nil)
+    }
+
+    /// Two saved PCs, and nobody answers at their addresses. While the first one copies, the link stays with it. Then it goes to the second one.
+    func testB85TheLinkGoesToTheSecondPCAfterTheCopy() throws {
+        let bridge = USBBridgeService.shared, settings = USBSettings.shared, saved = SavedWebDAVServers.shared
+        let before = (settings.wifiLink, settings.wifiLinkServerID)
+        bridge.stopAll()
+        func made(_ name: String, _ pin: String, _ port: Int) -> SavedWebDAVServer {
+            SavedWebDAVServer(urlString: "https://127.0.0.1:\(port)", authKind: .token, username: "", displayName: name, pinnedCertSHA256: pin, isCompanion: true)
+        }
+        let first = made("Fixture one", pc, 9), second = made("Fixture two", String(repeating: "CD", count: 32), 19)
+        defer {
+            bridge.receiveTransferStatusForTests(nil)
+            bridge.stopAll()
+            for one in [first, second] { saved.forget(one) }
+            (settings.wifiLink, settings.wifiLinkServerID) = before
+        }
+        for one in [first, second] { XCTAssertTrue(saved.remember(one, auth: .token("fixture-token-0123456789"))) }
+        settings.wifiLinkServerID = first.id
+        settings.wifiLink = true
+        bridge.refreshWiFiLink()
+        XCTAssertEqual(bridge.linkedServerID, first.id)
+
+        var copy = try XCTUnwrap(USBPCTransferSnapshot(query: ["id": "job1", "started": "1", "name": "film.mov", "index": "1", "count": "1", "bytes": "5",
+                                                               "total": "10", "speed": "1", "state": "copying", "direction": "PC to iPhone"]))
+        copy.pc = pc
+        bridge.receiveTransferStatusForTests(copy)
+        settings.wifiLinkServerID = second.id
+        bridge.refreshWiFiLink()
+        XCTAssertEqual(bridge.linkedServerID, first.id, "its copy goes on")
+        XCTAssertEqual(bridge.linkWaitsFor, second.id)
+        let rows = MyDevices().rows(bridge: bridge)
+        XCTAssertEqual(rows.first { $0.server?.id == first.id }?.waits, false)
+        XCTAssertEqual(rows.first { $0.server?.id == second.id }?.waits, true)
+
+        // The second one is given up again: the link stays, and nobody waits.
+        bridge.leaveLink(to: second)
+        XCTAssertEqual(settings.wifiLinkServerID, first.id)
+        XCTAssertTrue(settings.wifiLink)
+        XCTAssertNil(bridge.linkWaitsFor)
+        XCTAssertEqual(bridge.linkedServerID, first.id)
+
+        settings.wifiLinkServerID = second.id
+        bridge.refreshWiFiLink()
+        XCTAssertEqual(bridge.linkWaitsFor, second.id)
+        bridge.receiveTransferStatusForTests(nil)
+        XCTAssertEqual(bridge.linkedServerID, second.id, "the copy has ended")
+        XCTAssertNil(bridge.linkWaitsFor)
+    }
 }
