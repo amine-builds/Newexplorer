@@ -2538,7 +2538,7 @@ function dvLine(d) {
 function dvRow(d, all, sel) {
   const here = dvHere(d), l = d.last || {}, more = [];
   if (here && l.free) more.push(dvGB(l.free) + " free"); if (here && l.battery != null) more.push(l.battery + " %");
-  const then = more.length ? dvThen(d) : ""; if (then) more.push(more.pop() + " · " + then);
+  const then = more.length ? dvThen(d, DV.asked?.[d.pairing_id]?.said) : ""; if (then) more.push(more.pop() + " · " + then);
   // Build 76 review (B76-17): two phones with the same name each show their ID, which the phone shows too.
   const twin = d.short_id && all.filter(x => dvName(x).toLowerCase() === dvName(d).toLowerCase()).length > 1;
   return `<button type="button" class="dvrow${d.pairing_id === sel ? " on" : ""}" data-pid="${esc(d.pairing_id)}"${d.pairing_id === sel ? ' aria-current="true"' : ""}><span class="dvpic${here || d.state === "pending" ? "" : " off"}">${phoneSvg(d.shape, 32, !here && d.state !== "pending")}</span><span class="dvtx"><b>${esc(dvName(d))}${twin ? ` <span class="tid">· ID ${esc(d.short_id)}</span>` : ""}</b><small><i class="dvdot${here ? " here" : ""}"></i>${esc(dvLine(d))}</small>${more.length ? `<small>${esc(more.join(", "))}</small>` : ""}</span>${d.text ? '<span class="dvnew" title="A text waits here"></span>' : ""}</button>`;
@@ -2596,7 +2596,7 @@ function dvParts(d, asked, write) {
   } else if (d.paused) parts.push(["buttons", `<p class="dvp">It stays trusted, but it can't reach this PC until you choose Connect.</p><div class="dvbtns">${dvBtn("connect", "Connect", "blue")}</div>`]);
   else parts.push(["buttons", `<p class="dvp">Open NewExplorer on this ${kind}, then it connects by itself.</p>`]);
   if (d.text) parts.push(["text", `<div class="dvbox"><span class="dvi">${dvIcon("text")}</span><div class="dvgrow"><b>Text from your ${kind}</b><small class="dvcut">${esc(d.text.begins)}${d.text.chars > d.text.begins.length ? "…" : ""}</small></div><button type="button" class="dvlink" data-act="copy" data-id="${esc(d.text.id)}">Copy</button></div>`]);
-  const sw = (act, label) => `<button type="button" class="dvlink" data-act="${act}">${label}</button>`;
+  const sw = (act, label) => DV.way ? "Switching…" : `<button type="button" class="dvlink" data-act="${act}">${label}</button>`;
   const cable = d.way === "usb" ? ["In use", "ok"] : d.cable ? [sw("way-usb", "Switch"), ""] : ["Not plugged in", ""];
   const wifi = d.way === "wifi" ? ["In use", "ok"] : d.wifi ? [sw("way-wifi", "Switch"), ""] : ["Not ready", ""];
   const ways = here ? `<div><h3>Connection</h3>${dvLn(d.way === "usb" ? "<b>Cable</b>" : "Cable", ...cable, CONN_ICON.usb)}${dvLn(d.way === "wifi" ? "<b>Wi-Fi</b>" : "Wi-Fi", ...wifi, CONN_ICON.wifi)}${dvLn("Away", "Build 86", "", dvIcon("away"))}</div>` : "";
@@ -2726,10 +2726,14 @@ async function dvSend(d) {
   catch (e) { fail(e, "Couldn't send the text"); }
   finally { if (b) b.disabled = false; }
 }
-/* The other way. The old one stays in use until the new one works. */
+/* The other way. The old one stays in use until the new one works. The phone is asked over Wi-Fi first, and when Wi-Fi is about to go that
+   takes some seconds: so the tap is seen at once, and a second one does nothing. */
 async function dvSwitch(way) {
-  try { await api("/_nx_ui/way", { method: "POST", json: { way } }); toast("warn", way === "wifi" ? "Connecting over Wi-Fi…" : "Going back to the cable…"); setTimeout(() => { pollStatus(); trustLoad(); }, 1500); }
-  catch (e) { fail(e); }
+  if (DV.way) return;
+  const words = way === "wifi" ? "Connecting over Wi-Fi…" : "Going back to the cable…", over = () => { DV.way = ""; dvDraw(); };
+  DV.way = way; dvDraw(); toast("warn", words); clearTimeout(toastT);
+  try { await api("/_nx_ui/way", { method: "POST", json: { way } }); toast("warn", words); setTimeout(() => { over(); pollStatus(); trustLoad(); }, 1500); }
+  catch (e) { over(); fail(e); }
 }
 
 /* Home: the card of the phone in use shows its details, and every other one that is here gets a small card. */

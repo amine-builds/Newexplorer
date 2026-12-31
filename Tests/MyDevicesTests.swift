@@ -186,12 +186,13 @@ final class MyDevicesTests: XCTestCase {
     func testB85ACopyStandsOnThePageOfItsPC() {
         let one = pc("Living-room PC", a), two = pc("Office laptop", b, host: "192.0.2.11")
         let both = list([one, two], records: [trusted(a), trusted(b)], cable: (b, "Office laptop"), link: one.id)
-        XCTAssertEqual(both.map { $0.has(copyOf: a, among: both) }, [true, false])
-        XCTAssertEqual(both.map { $0.has(copyOf: b, among: both) }, [false, true])
-        XCTAssertEqual(both.map { $0.has(copyOf: nil, among: both) }, [false, false], "a PC that came with the PIN: it can be either")
-        XCTAssertEqual(both.map { $0.has(copyOf: c, among: both) }, [false, false])
+        XCTAssertEqual(both.map { $0.has(copyOf: a) }, [true, false])
+        XCTAssertEqual(both.map { $0.has(copyOf: b) }, [false, true])
+        XCTAssertEqual(both.map { $0.has(copyOf: nil) }, [false, false], "a PC that came with the PIN: it can be either")
+        XCTAssertEqual(both.map { $0.has(copyOf: c) }, [false, false])
         let alone = list([one, two], records: [trusted(a), trusted(b)], link: one.id)
-        XCTAssertEqual(alone.map { $0.has(copyOf: nil, among: alone) }, [true, false], "only one is here, so it is that one")
+        XCTAssertEqual(alone.map { $0.has(copyOf: a) }, [true, false])
+        XCTAssertEqual(alone.map { $0.has(copyOf: nil) }, [false, false], "only one is here now, and the other one may have started it before it went")
     }
 
     func testWhatPCsMaySeeInAFewWords() {

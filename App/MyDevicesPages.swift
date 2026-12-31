@@ -428,9 +428,8 @@ struct DevicePage: View {
 
     /// Only what this PC copies.
     @ViewBuilder private func transfers(_ row: PCRow) -> some View {
-        let rows = devices.rows(bridge: bridge)
-        let one = bridge.pcTransfer.flatMap { row.has(copyOf: $0.pc, among: rows) ? $0 : nil }
-        let saves = bridge.pcSaves.filter { row.has(copyOf: $0.snapshot.pc, among: rows) }
+        let one = bridge.pcTransfer.flatMap { row.has(copyOf: $0.pc) ? $0 : nil }
+        let saves = bridge.pcSaves.filter { row.has(copyOf: $0.snapshot.pc) }
         if one != nil || !saves.isEmpty {
             Section("PC transfer") {
                 if let one { USBPCTransferBar(snapshot: one) }

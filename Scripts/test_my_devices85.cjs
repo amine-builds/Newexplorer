@@ -10,11 +10,11 @@ function part(first, next) {
  assert.ok(a>=0 && b>a,first); return source.slice(a,b);
 }
 const said=[], asked=[], answers={}, copied=[];
-const box={value:'',focus(){}};
+const box={value:'',focus(){}}; let later=null;
 const context=vm.createContext({console,Date,Math,JSON,crypto:globalThis.crypto,Uint8Array,
  CONN_ICON:{usb:'<usb>',wifi:'<wifi>'}, navigator:{clipboard:{writeText:async t=>{ if(answers.noClipboard) throw new Error('no'); copied.push(t); }}},
  api:async(path,init)=>{ asked.push([path,init&&init.json]); const a=answers[path]; if(a instanceof Error) throw a; return a||{}; },
- toast:(kind,text)=>said.push(kind+': '+text), sfx:()=>{}, fail:(e,what)=>said.push('red: '+what), trustLoad:()=>{}, pollStatus:()=>{}, setTimeout:()=>0,
+ toast:(kind,text)=>said.push(kind+': '+text), sfx:()=>{}, fail:(e,what)=>said.push('red: '+what), trustLoad:()=>{}, pollStatus:()=>{}, setTimeout:f=>{ later=f; return 0; }, toastT:7, clearTimeout:t=>said.push('stays '+t),
  dvPage:{querySelector:()=>null}, $:()=>box, dvDraw:()=>{}, DV:{write:'x'},
 });
 const run=code=>vm.runInContext(code,context);
@@ -78,6 +78,9 @@ const page=(d,asked='ok',write=false)=>call('dvParts',d,asked,write).map(p=>p[1]
   const home=text(call('homeFacts',old,asked)); assert.ok(home.includes('Storage · '+of)&&home.includes('Battery · '+of),home);
  }
  assert.ok(text(call('dvListHtml',[old],'p1','')).includes('112 GB free, 76 % · '+of));
+ // A minute-old answer, and the last question had none: the list says the time too, as the page and Home do.
+ for(const [asked,has] of [['ok',false],['not_here',true],['older',true]]) { context.DV.asked={p1:{said:asked}}; assert.equal(text(call('dvListHtml',[phone()],'p1','')).includes('76 % · today, '),has,asked); }
+ delete context.DV.asked;
  const failed=text(page(phone(),'not_here')); assert.ok(failed.includes("didn't answer")&&failed.includes('Storage · today, '),'the last question had no answer');
  for(const h of [page(phone()),page(phone(),undefined),call('homeFacts',phone(),'ok'),call('dvListHtml',[phone()],'p1','')]) assert.ok(!/ · (today|yesterday)|Asking/.test(text(h)),text(h));
 }
@@ -119,6 +122,14 @@ const page=(d,asked='ok',write=false)=>call('dvParts',d,asked,write).map(p=>p[1]
  lost=false; const listed=[phone({text:{id:'aaaabbbbccccdddd',begins:'once',chars:4}}),phone({pairing_id:'p2',text:{id:'eeeeffff00001111',begins:'new',chars:3}})];
  context.trustNote={}; context.navs=[{dataset:{nav:'devices'},classList:{toggle:(name,on)=>context.dot=on}}]; context.cur='home'; context.homeDevices=()=>{}; context.DV.told=new Set();
  call('trustRender',{devices:listed}); assert.deepEqual([listed[0].text,listed[1].text.id,paths().at(-1),copied.length],[null,'eeeeffff00001111','taken',1]);
+ // 8d. Switch: something is seen at once, also while nobody answers yet. A second tap does nothing. After a no, the button is there again.
+ {
+  let go, stop; asked.length=said.length=0; context.api=(path,init)=>{ asked.push([path,init.json]); return new Promise((ok,no)=>{ go=ok; stop=no; }); };
+  const cable=()=>page(phone()).includes('data-act="way-wifi"'); assert.ok(cable());
+  const first=call('dvSwitch','wifi'); assert.deepEqual(said,['warn: Connecting over Wi-Fi…','stays 7']); assert.ok(!cable()&&text(page(phone())).includes('Wi-Fi|Switching…'));
+  await call('dvSwitch','wifi'); assert.equal(asked.length,1,'one question'); go({}); await first; assert.ok(!cable(),'until the new way is known'); later(); assert.ok(cable());
+  const second=call('dvSwitch','wifi'); stop(new Error('no')); await second; assert.ok(cable()); assert.match(said.at(-1),/^red/); assert.equal(asked.length,2);
+ }
  // 9. The page has every element that the code asks for, and the old list is gone.
  for(const id of ['dvList','dvPage','trustNote','devName','devNote','devChip','devFacts','homeOthers']) assert.equal(html.split(`id="${id}"`).length,2,id);
  assert.ok(!/trustCard|trustList|btnTrust/.test(html+source)); const order=JSON.parse(/const ORDER = (\[.*?\]);/.exec(source)[1]);

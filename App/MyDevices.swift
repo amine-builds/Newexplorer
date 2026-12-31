@@ -76,12 +76,9 @@ struct PCRow: Identifiable, Equatable {
         return "\(title) hasn't been told yet that you revoked its trust. It can't reach this iPhone without the PIN, but this iPhone stays in its list. To have it told, keep it here until it is in reach. To add it again, scan its QR code."
     }
 
-    /// Whether a copy that a PC runs with this iPhone belongs on this PC's page, where it can be cancelled. The one of a PC that came with the
-    /// PIN isn't known: then only when no other PC is here. On the app's own screen every copy has its bar.
-    func has(copyOf pc: String?, among rows: [PCRow]) -> Bool {
-        guard here else { return false }
-        return pc.map { CompanionPeer.same($0, pinned: fingerprint) } ?? (rows.filter(\.here).map(\.id) == [id])
-    }
+    /// Whether a copy that a PC runs with this iPhone belongs on this PC's page, where it can be cancelled. Of one that came with the PIN it
+    /// isn't known which PC it is, also when only one is here now. It has its bar on the app's own screen, as every copy has.
+    func has(copyOf pc: String?) -> Bool { here && pc != nil && CompanionPeer.same(pc, pinned: fingerprint) }
 
     /// All of them. `cable`: the PC on the cable now. `link`: the saved PC that the Wi-Fi link goes to, while it is up. `panes`: the
     /// PCs that a pane has open over Wi-Fi.
