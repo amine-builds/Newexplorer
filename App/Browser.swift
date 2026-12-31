@@ -1126,7 +1126,7 @@ struct ExplorerView: View {
     private func reportScreen() -> NXReportScreen {
         NXReportScreen(panes: visiblePanes().map { NXPaneFacts($0.location, usbConnected: usbBridge.usbOutboundReady) },
                        routes: connectionRoutes(),
-                       copies: NXReportScreen.copies(own: transfers.running, pc: usbBridge.pcCopies, saves: usbBridge.pcSaves.map(\.snapshot)))
+                       copies: NXReportScreen.copies(own: transfers.running, pc: usbBridge.pcCopies, saves: usbBridge.pcSaves))
     }
 
     // Build 74: every route that is open now, from the cable, the Wi-Fi link and each pane's location.
@@ -1594,6 +1594,7 @@ struct ExplorerView: View {
         .sheet(item: $folderAliasSession, onDismiss: { presentFolderAliases() }) { FolderAliasSheet(session: $0) }
         .onAppear {
             logs.connect(blocker: { testBlocker() })
+            usbBridge.isBusy = { transfers.moving || working }
             usbBridge.registerPaneProvider { [first, second] in
                 var out: [USBPaneFolderSnapshot] = []
                 for (id, label, pane) in [("pane_a", "Pane A", first), ("pane_b", "Pane B", second)] {

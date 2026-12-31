@@ -34,6 +34,25 @@ final class Build79PCSaveTests: XCTestCase {
         XCTAssertEqual(old.cancelID + old.reason, "")
     }
 
+    /// The PC went away, and Cancel got no answer. Nothing runs any more, so the report counts nothing, before Hide and after it. The bar goes on warning.
+    func testB85ASaveThatIsNotHeardAnyMoreIsNotCounted() throws {
+        let saves = USBPCSaves()
+        func count(_ now: TimeInterval) -> Int { NXReportScreen.copies(own: false, pc: [], saves: saves.rows(at: now)) }
+        _ = saves.receive(try report(1, "copying"), at: 10)
+        XCTAssertEqual(count(17), 1)
+        XCTAssertEqual(count(19), 0, "nothing was heard for 8 seconds")
+        XCTAssertTrue(saves.cancel(job))
+        for later in [19.0, 80, 3600] {
+            XCTAssertEqual(count(later), 0)
+            XCTAssertEqual(saves.rows(at: later).first?.line, "Cancel not confirmed · the PC isn't answering")
+        }
+        saves.hide(job)
+        XCTAssertTrue(saves.rows(at: 3601).isEmpty)
+        XCTAssertEqual(count(3601), 0, "the same after Hide")
+        _ = saves.receive(try report(2, "copying"), at: 3602)
+        XCTAssertEqual(count(3602), 1, "it is heard again")
+    }
+
     // MARK: Build 85: every copy that runs, beside the one bar
 
     /// What a PC sends here. Each file has a start of its own on this iPhone's clock.

@@ -3355,6 +3355,8 @@ final class USBBridgeService: ObservableObject {
     private var generation: UInt64 = 0
     private var httpGeneration: UInt64 = 0
     private var paneProvider: @MainActor () -> [USBPaneFolderSnapshot] = { [] }
+    /// Build 85: this iPhone copies or works by itself. The main screen knows it.
+    var isBusy: @MainActor () -> Bool = { false }
 
     /// Build 75 (NX075-08): tests pass their own wake lock, so the real screen is never touched.
     init(wakeLock: ScreenWakeLock? = nil) {
@@ -3584,9 +3586,11 @@ final class USBBridgeService: ObservableObject {
         pcCopies.map(\.pc) + pcSaves.filter { $0.awake || ($0.snapshot.state == "paused" && !$0.canHide) }.map(\.snapshot.pc)
     }
 
-    /// A copy has ended: the PC that waited for it gets the link.
+    /// A copy has ended: the PC that waited for it gets the link. In the background the link pauses after the last one, as it does when the app goes
+    /// there with nothing to do. One that has ended stays in the lists for a moment, so its PC gets the last answer first.
     private func nextInLine() {
         if linkWaitsFor != nil, !openCopies.contains(where: { $0 == nil || $0 == linkedPC }) { refreshWiFiLink() }
+        if inBackground, openCopies.isEmpty, pcSaves.allSatisfy(\.snapshot.open), !isBusy() { wifiLink?.pause() }
     }
 
     /// The saved PC that the link goes to now.
@@ -3720,6 +3724,8 @@ final class USBBridgeService: ObservableObject {
 
     /// Build 75 (NX075-08): for tests, the number of wake tokens this service holds.
     var holdsWakeToken: Bool { transferWake.isHolding }
+    /// Build 85: for tests.
+    var isWiFiLinkPaused: Bool { wifiLink?.isPaused() == true }
 
     /// Build 58: when a trusted PC is saved, the link to it starts by itself (app start, back to
     /// the app, trust turned on), only while this iPhone is on Wi-Fi. A PC that isn't trusted

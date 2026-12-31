@@ -267,12 +267,114 @@ final class DeviceServerTests: XCTestCase {
                 XCTAssertTrue(bridge.pcCopying && bridge.holdsWakeToken, "step \(step) of round \(round)")
                 XCTAssertEqual(bridge.linkedServerID, servers[0].id, "step \(step) of round \(round)")
             }
-            XCTAssertEqual(NXReportScreen.copies(own: false, pc: bridge.pcCopies, saves: bridge.pcSaves.map(\.snapshot)), 1)
+            XCTAssertEqual(NXReportScreen.copies(own: false, pc: bridge.pcCopies, saves: bridge.pcSaves), 1)
             try await call("PUT", long + "?offset=12", 200, piece: bytes.dropFirst(12))
             try await call("POST", long + "/commit", 201)
             try await until("nothing runs any more") { !bridge.pcCopying }
             try await until("the PC that waited has the link") { bridge.linkedServerID == servers[1].id }
             XCTAssertNil(bridge.linkWaitsFor)
         }
+    }
+
+    /// The app went to the background while a PC was copying, so the link stayed. After the last copy it pauses there, as it does when the app goes there
+    /// with nothing to do. No other PC waits for it. A copy of this iPhone keeps it.
+    func testB85TheLinkPausesInTheBackgroundAfterTheLastCopy() async throws {
+        let bridge = USBBridgeService.shared, settings = USBSettings.shared, saved = SavedWebDAVServers.shared
+        let before = (settings.wifiLink, settings.wifiLinkServerID), isBusy = bridge.isBusy
+        let server = SavedWebDAVServer(urlString: "https://127.0.0.1:9", authKind: .token, username: "", displayName: "Fixture one", pinnedCertSHA256: pc, isCompanion: true)
+        bridge.stopAll()
+        defer {
+            bridge.isBusy = isBusy
+            bridge.enterForeground()
+            bridge.receiveTransferStatusForTests(nil)
+            bridge.stopAll()
+            saved.forget(server)
+            (settings.wifiLink, settings.wifiLinkServerID) = before
+        }
+        XCTAssertTrue(saved.remember(server, auth: .token("fixture-token-0123456789")))
+        settings.wifiLinkServerID = server.id
+        settings.wifiLink = true
+        bridge.refreshWiFiLink()
+        TrustedPCKeys.shared.set(owned: [(key, pc)])
+        var own = false
+        bridge.isBusy = { own }
+
+        func words(_ id: String, _ started: Int, _ state: String, save: Bool = false) -> [String: String] {
+            ["id": id, "started": String(started), "name": id, "index": "1", "count": "1", "bytes": state == "done" ? "10" : "5", "total": "10", "speed": "1", "state": state,
+             "attempt": "0", "report": save ? (state == "done" ? "2" : "1") : "0", "control": save ? "1" : "0", "direction": save ? "iPhone to PC" : "PC to iPhone"]
+        }
+        func send(_ id: String, _ started: Int, _ state: String) throws {
+            var snapshot = try XCTUnwrap(USBPCTransferSnapshot(query: words(id, started, state)))
+            snapshot.pc = pc
+            bridge.receiveTransferStatusForTests(snapshot)
+        }
+        func leave() {
+            bridge.enterBackground(busy: own)
+            XCTAssertFalse(bridge.isWiFiLinkPaused, "something runs")
+        }
+        func wait(_ seconds: Double) async throws { try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
+        func pauses(within seconds: Double, _ what: String) async throws {
+            for _ in 0..<Int(seconds * 10) where !bridge.isWiFiLinkPaused { try await wait(0.1) }
+            XCTAssertTrue(bridge.isWiFiLinkPaused, what)
+            bridge.enterForeground()
+            XCTAssertFalse(bridge.isWiFiLinkPaused)
+        }
+
+        // Two sends, whichever ends last.
+        let starts = ["film": 1, "photo": 2]
+        for (first, last) in [("film", "photo"), ("photo", "film")] {
+            bridge.receiveTransferStatusForTests(nil)
+            for id in ["film", "photo"] { try send(id, starts[id]!, "copying") }
+            leave()
+            try send(first, starts[first]!, "done")
+            try await wait(3.5)
+            XCTAssertFalse(bridge.isWiFiLinkPaused, "the \(last) still runs")
+            try send(last, starts[last]!, "done")
+            try await wait(1)
+            XCTAssertFalse(bridge.isWiFiLinkPaused, "the last answer goes first")
+            try await pauses(within: 6, "the \(last) was the last one")
+        }
+
+        // The PC goes away.
+        bridge.receiveTransferStatusForTests(nil)
+        try send("film", 1, "copying")
+        leave()
+        try await wait(6)
+        XCTAssertFalse(bridge.isWiFiLinkPaused, "it may be heard again")
+        try await pauses(within: 8, "nothing was heard for 8 seconds")
+
+        // A save to the PC, through this iPhone's own server.
+        let client = URLSession(configuration: .ephemeral), save = NXDiagnostics.newID()
+        defer { client.invalidateAndCancel() }
+        func report(_ state: String) async throws {
+            var url = try XCTUnwrap(URLComponents(string: "http://127.0.0.1:\(bridge.iphonePort)/_nx_usb/transfer-status"))
+            url.queryItems = words(save, 3, state, save: true).map { URLQueryItem(name: $0.key, value: $0.value) }
+            var request = URLRequest(url: try XCTUnwrap(url.url))
+            request.httpMethod = "POST"
+            request.setValue(key, forHTTPHeaderField: "X-NX-Pin")
+            let (_, answer) = try await client.data(for: request)
+            XCTAssertEqual((answer as? HTTPURLResponse)?.statusCode, 200)
+        }
+        try await report("copying")
+        for _ in 0..<50 where !bridge.pcCopying { try await wait(0.1) }
+        leave()
+        try await report("done")
+        try await wait(1)
+        XCTAssertFalse(bridge.pcCopying)
+        XCTAssertFalse(bridge.isWiFiLinkPaused, "the last answer goes first")
+        try await pauses(within: 6, "the save was the last one")
+
+        // This iPhone copies too. Its own end asks again, as the main screen does.
+        own = true
+        bridge.receiveTransferStatusForTests(nil)
+        try send("film", 1, "copying")
+        leave()
+        try send("film", 1, "done")
+        try await wait(4.5)
+        XCTAssertTrue(bridge.pcCopies.isEmpty)
+        XCTAssertFalse(bridge.isWiFiLinkPaused, "this iPhone's own copy still runs")
+        own = false
+        bridge.enterBackground(busy: false)
+        try await pauses(within: 1, "now nothing runs")
     }
 }
