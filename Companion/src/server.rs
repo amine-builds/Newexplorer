@@ -426,7 +426,7 @@ impl CompanionServer {
         self.addr
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Build 86: what stands behind this server, for the door from outside. So both have the same uploads and copies.
     pub fn rooms(&self) -> Rooms {
         Rooms { config: self.config.clone(), uploads: self.uploads.clone(), copies: self.copies.clone() }
     }

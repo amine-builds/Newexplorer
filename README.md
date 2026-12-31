@@ -10,7 +10,7 @@
 
 | Version | What changed |
 | --- | --- |
-| [2.0.86](CHANGELOG.md#2086-build-86) | Development build, not finished. Away is being prepared and can't be turned on yet. |
+| [2.0.86](CHANGELOG.md#2086-build-86) | Development build, paired device testing pending. Away: open the files of your PC when you aren't at home. |
 | [2.0.85](CHANGELOG.md#2085-build-85) | Development build. **My devices** shows every paired PC and iPhone, a tap changes between cable and Wi-Fi, and the report begins with what went wrong, and why. |
 | [2.0.84](CHANGELOG.md#2084-build-84) | Development build. A replaced folder stays beside the new one, files on network drives are replaced only after a second look, and Delete in the Windows Companion says what is in the Recycle Bin and what has stayed. |
 | [2.0.83](CHANGELOG.md#2083-build-83) | Development build. Steady slow-Wi-Fi transfers, PC-side folder copies, SHA-256 verified Companion downloads, cable time estimates, clearer first-page reports, side-by-side connection icons, and automatic transfer sizing without the old Testing screen. |

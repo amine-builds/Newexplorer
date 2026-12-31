@@ -16,7 +16,7 @@ const context=vm.createContext({console,Date,Math,JSON,crypto:globalThis.crypto,
  api:async(path,init)=>{ asked.push([path,init&&init.json]); const a=answers[path]; if(a instanceof Error) throw a; return a||{}; },
  toast:(kind,text)=>said.push(kind+': '+text), sfx:()=>{}, fail:(e,what)=>said.push('red: '+what), trustLoad:()=>{}, pollStatus:()=>{}, setTimeout:f=>{ later=f; return 0; }, toastT:7, clearTimeout:t=>said.push('stays '+t),
  dvPage:{querySelector:()=>null}, $:()=>box, dvDraw:()=>{}, DV:{write:'x'},
- // Build 86: this version can't open Away. `test_away86.cjs` has the rest.
+ // Build 86: a Companion without a way in from outside. `test_away86.cjs` has the rest.
  ST:{away:{built:false}}, awDraw:()=>{},
 });
 const run=code=>vm.runInContext(code,context);

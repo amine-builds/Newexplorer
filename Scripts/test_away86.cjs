@@ -40,7 +40,7 @@ const press=async(b,act,more={})=>{ assert.ok(b.innerHTML.includes(`data-aw="${a
 const words=(b,...all)=>{ const t=text(b.innerHTML); for(const w of all) assert.ok(t.includes(w),`${w} in ${t}`); return t; };
 
 (async()=>{
- // 1. This version can't open Away: no card, no switch, and the page of a phone says "Build 86", as before.
+ // 1. A Companion without a way in: no card, no switch, and the page of a phone says "Build 86".
  {
   state({built:false}); assert.deepEqual([awTop.innerHTML,awHome.innerHTML],['','']);
   const p=call('dvParts',phone(),'ok',false).map(x=>x[1]).join(''); assert.ok(text(p).includes('Away|Build 86') && !p.includes('data-word="away"'));

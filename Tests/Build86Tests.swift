@@ -2,17 +2,17 @@ import XCTest
 @testable import Newexplorer
 
 /// Build 86, Away: what the app remembers of a PC's Away, what it says, and the question of a copy that began at home.
-/// This version has no way in from outside, so all of it is tested with `built: true` or with ways that are made up.
+/// The ways are made up here. The key is in Build86KeyTests.swift, the way in in Build86WayTests.swift.
 final class Build86Tests: XCTestCase {
     private let start = Date(timeIntervalSince1970: 1_800_000_000)
     private func heard(_ field: [String: Any]?, at now: Date? = nil) -> PCAway? { PCAway(field, now: now ?? start) }
     private let open: [String: Any] = ["allowed": true, "open": true, "left": 43_200, "port": 28_431, "address": "203.0.113.7"]
 
-    // MARK: This version
+    // MARK: The switch
 
-    func testB86ThisVersionCantGoOutside() async {
-        XCTAssertFalse(Away.isBuilt)
-        XCTAssertEqual(AwayRow(heard(open), inUse: false, now: start), .comes, "whatever a later Companion says")
+    func testB86AwayIsSwitchedOnAndAPCThatNobodyKnowsIsntOpenFromOutside() async {
+        XCTAssertTrue(Away.isBuilt)
+        XCTAssertEqual(AwayRow(heard(open), inUse: false, built: false, now: start), .comes, "switched off, whatever the PC says")
         XCTAssertEqual(AwayRow.comes.words(), "Comes with Build 86")
         XCTAssertNil(AwayRow.comes.word)
         let source = USBCompanionRouteSource(cableStandbyLive: { false }), peer = String(repeating: "AB", count: 32)

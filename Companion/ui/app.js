@@ -2769,8 +2769,8 @@ trustLoad().then(dvAsk);
 
 /* ================= AWAY ================= */
 /* Build 86: the way in from outside is one for all phones, so it stands once: a card across the top of My devices, and one on Home.
-   Which phone may come in stands on the page of that phone. The engine says `built: false` as long as this version has no way in.
-   Then none of this is shown, and the page of a phone says "Build 86", as before. */
+   Which phone may come in stands on the page of that phone. The engine says `built: false` when it has no way in,
+   as a Companion that was started with a command. Then none of this is shown, and the page of a phone says "Build 86". */
 const awTop = $("#awTop", pages.devices), awHome = $("#awHome", homeMain), awScrim = $("#awScrim", ws), awAsk = $("#awAsk", ws);
 const AW = { ask: "", asked: 0, hours: 12, until: 0, dlg: "", back: false, by: "name", port: false, busy: false, from: null };
 const AW_SHARED = "Your provider shares one address between many homes. Calls from outside can't come in.";

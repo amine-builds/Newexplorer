@@ -1,24 +1,32 @@
 # NewExplorer engineering handover
 
-Updated 31 December 2026. Read [project rules](AGENTS.md) and [verification steps](CONTRIBUTING.md) before editing. See [version history](CHANGELOG.md) for user-visible changes.
+Updated 1 January 2027. Read [project rules](AGENTS.md) and [verification steps](CONTRIBUTING.md) before editing. See [version history](CHANGELOG.md) for user-visible changes.
 
 ## Build 86, local development, not finished
 
-Branch `dev/build86`, on top of `a590203` (Build 85). Version 2.0.86 in both apps. **Away** opens the files of a PC from outside its home network. First comes only what doesn't depend on the door: **this version has no way in from outside.** Nothing listens for calls, nobody can open Away, the window says "Build 86" and the app "Comes with Build 86", as before.
+Branch `dev/build86`, on top of `a590203` (Build 85). Version 2.0.86 in both apps. **Away** opens the files of a PC from outside its home network. The Companion has a door of its own for it, and an iPhone gets a key for this door at home. Away is switched on in both apps. It hasn't been tried with a real iPhone yet, only the door of a small test app.
 
 **Problem.** The app reaches a PC only over the cable or in the same network. Away from home nothing of it can be opened.
 
 | Part | Where | What to know before changing it |
 | --- | --- | --- |
 | The state of Away | `Companion/src/away.rs` | 12 hours or 7 days, never longer. While the Companion runs, a running clock counts and not the date. The end and the present time go into `away.json` once a minute, and after a restart the rest is worked out from both. A date more than 5 minutes before the saved one, or a file that can't be read, keeps it closed. `config.json` doesn't change: an older Companion would throw all of it away. Unknown fields stay, so what the door saves later survives. |
-| The way in | `away.rs`, trait `WayIn` (`open`, `close`) and `Away::use_way` | A part of its own. The program never calls `use_way`, and a test looks for that. So `built()` is false: `open` refuses, the window gets `{"built":false}` and shows no card and no switch, and an iPhone hears nothing. The door goes in here after the small test, and a second way later in the same place. |
+| The way in | `away.rs`, trait `WayIn` (`open`, `close`) and `Away::use_way` | A part of its own. `main.rs` gives Away its door in one place, before `away.json` is read. A Companion that was started with a command gets none: then `built()` is false, `open` refuses, the window gets `{"built":false}` and shows no card and no switch, and an iPhone hears nothing. A second way goes in at the same place later. |
+| The door | `Companion/src/away/door.rs` | A port of its own, open only while Away is open. TLS 1.3 only, and the lock is in the greeting: the certificate has to stand on this PC's list and its key has to sign. Before that no line reads a request. No tickets, no early data. Limits: 64 may wait before the lock and 16 of them from one address, the longest waiting goes first, 10 seconds for the greeting, 24 inside, 30 seconds of silence. They are counted apart from home. |
+| The cut | `door.rs` (`cut`, `LEAVES_WITHIN`) | **Close now**, the end of the time, the end of the trust and the word taken away cut everybody within 2 seconds, copies inside the PC and unfinished uploads too. On Windows `shutdown` doesn't wake a thread that waits in a read, so `CancelIoEx` follows it. |
+| The key | `Companion/src/away/keys.rs`, saved in `trust.rs` | The iPhone sends the public half at home, with its own grant. The window asks each time, and only **Allow** makes a certificate. It has no end date: the list on this PC decides, not the date. The door's own certificate names nobody, holds 800 days and is renewed only while Away is closed. |
+| What is allowed from outside | `Companion/src/road.rs` (`Road::Away`), `server.rs` (`only_looks_and_copies`, `replaces`) | The PC decides, whatever the app shows. Looking and copying, a new folder, a new file. Refused: delete, move, rename, replace, the clipboard, the report, pairing, an update, the phone link and the shared password. Only a copy's own unfinished file (`.NX-put-`) may get its name or go. Whether more is allowed is to be decided. |
 | Closed is closed | `away.rs` (`end_now`, `save_closed`) | First nobody counts as let in any more, then the way in is closed, then it is saved. When nothing can be written any more, the file gets another name, so a restart doesn't open it again. |
 | The name at Dynu | `Companion/src/away/dynu.rs` | Asked only while Away is open: at the opening, after a change of the network, every 10 minutes. "911" and "dnserr" mean 10 minutes of waiting, whatever happens. After "badauth" and the like it isn't asked again until something is typed. Windows' own HTTPS (WinHTTP), no redirects, no proxy, and a certificate that Windows doesn't trust ends the call before the question. The call goes to an IPv4 address of Dynu, because Dynu notes the address that the call comes from. Only the SHA-256 of the password is kept, protected for this Windows account. |
 | The PC stays awake | `Companion/src/awake.rs` (`Kept`) | A lasting request, only with the charger in, made by the thread that watches the time. It ends with this thread. |
 | The window | `Companion/ui/app.js`, section AWAY | One card for all phones on **My devices** and one on **Home**, the switch on the page of each phone, the help for the router, the window for the address. The engine opens the router's page and dynu.com, the window can't name an address. No router and no provider stands anywhere in the code. An address that a provider shares between many homes is said while it is typed; `awShared` in the window and `shared` in the engine have the same list, and a test compares them. |
 | What an iPhone hears | `Companion/src/device.rs`, `/_nx/v1/device` | `away` is left out by a Companion without a way in. Without the word `away` it says only `allowed: false`. With it: open, the seconds that are left, port, address or name. |
 | The report | `Companion/src/report.rs` (`away_text`) | One line of the table, only where Away was used: since when it is open, or why it is closed, and what Dynu said last. Never an address or a name. |
-| **iPhone:** not in this version | `App/Away.swift` (`Away.isBuilt`) | False: the row says "Comes with Build 86", `isOpenFromOutside` is always false, so no copy asks, and `USBCompanionRouteSource` has no session for `.away`. It becomes true together with the key and the way in, never before. |
+| **iPhone:** the switch | `App/Away.swift` (`Away.isBuilt`) | True. False would take all of it out of the app again: the row says "Comes with Build 86", no copy asks, and there is no session for `.away`. |
+| The key on the iPhone, **Set up**, **Turn off** | `App/AwayKey.swift`, `App/AwayWay.swift` (`AwayKeychain`) | Made in the Secure Enclave, it stays on this iPhone and isn't in a backup. Both sides go through three steps with one number, so an answer that got lost does no harm. The old key goes only when the PC has seen the new one. **Turn off** works at once and tells the PC the next time at home. |
+| Face ID | `AwayKey.swift` (`AwayLock`) | Asked once for each opening from outside. It holds while the app is in front and 15 minutes behind. A copy or a film that began meanwhile may end. A no counts until the next tap or until the app was really behind. |
+| The way in | `AwayWay.swift` (`AwayPass`, `open`), `App/WebDAVBackend.swift` | A name is turned into its IPv4 address first. The key is shown only to the certificate that the PC named at home, and behind the door the PC has to say that it is the PC of this pairing. `WebDAVSession.ensureWayIsOpen` is asked before every request: is the door still there, may this be sent, is the lock open. |
+| "http://" to a public address | `App/PlainHTTP.swift`, `App/Info.plist` | See below. |
 | What the app remembers of a PC's Away | `PCAway` in `App/Away.swift`, kept in `PCTrustRecord.away` | Optional: with a field that has to be there, the list of an earlier version couldn't be read and every PC would be forgotten. It goes with the trust. The PC says the seconds that are left, so two clocks that differ do no harm. It isn't kept with the details of the PC (`PCDetails`, `CodingKeys`). Outside it can be old, because nobody tells the iPhone that Away was closed. |
 | The row Away | `AwayRow`, `AwayLine` in `App/MyDevicesPages.swift` | One list of states with their words. It looks at the clock each minute and says "Closed" by itself. |
 | A copy that began at home | `AwayChoice`, `reroute` in `App/CompanionRouter.swift`, `lookOutside` in `App/TransferCenter.swift` | It never goes on from outside without a yes. It asks after 10 seconds without an answer, only when the iPhone has left the network in which the copy began and Away was open when the PC was heard last. Meanwhile no time runs out, the screen may lock, and iOS isn't asked for time. A folder that waits beside it gives up after 60 seconds as before. With two copies both have to say yes. Closing the question means waiting. When the PC answers at home the copy goes on by itself. |
@@ -27,11 +35,38 @@ Branch `dev/build86`, on top of `a590203` (Build 85). Version 2.0.86 in both app
 | The sign, the bar, the report | `ConnectionRoute.away`, `TransferWay.away`, `NXConnectionFacts.away` | The word is "Away". The report has one word for its state, never an address. |
 | Small pictures, size of the pieces | `Away.loadsPictures`, `NXPieceMemory.key` | Over Away on mobile data and in Low Data Mode no small picture is loaded by itself. The size of the pieces is remembered apart from Wi-Fi. |
 
-**After the small test for the door.** On the PC: the door itself, the question of a phone with the exchange of its key, its rights from outside with the cut within 2 seconds, and attacks as tests. On the iPhone: the key with its certificate, Set up and Turn off, opening with Face ID, a change of the network outside. Then `use_way` and `Away.isBuilt`. Places that wait for it: `routeTarget` and `samePC` ask for the trust only over Wi-Fi, `PCRow.inUse` knows only cable and Wi-Fi, and `PCAway.unanswered` is read but nothing writes it.
+### Unencrypted addresses
 
-**For the review.** Is there any way to a listening port or to an open Away in this version? Can a copy go on from outside without a yes, also with two copies, or when a folder began to wait first? Can Away stay open too long: another date, a restart, a disk that is full? Can the window or an iPhone put something into the question to Dynu that doesn't belong there?
+**Problem.** iOS takes a PC's own certificate at a public address only when `Info.plist` names this address. This setting counts for the whole app and also opens "http://" to it. Until now only iOS had said no there.
 
-**Not tried yet.** All of it ran in tests and with made-up answers. Nobody has asked the real Dynu, no router was changed, and whether a PC stays awake has to be seen on one. The parts of the app that need no iOS ran on Linux with their tests (`Tests/Build86Tests.swift`). The question, the bar and the row haven't been seen on an iPhone.
+**Repair.** `App/PlainHTTP.swift`: before a connection begins and at each redirect the app refuses "http://" to everything that isn't at home, for every kind of login and without one too. What counts as home is what iOS itself counts as local, and an odd way to write an address counts as public. `Info.plist` names 51 ranges, the public ones only, so for servers at home nothing changes. Tests: `testB86NothingGoesUnencryptedIntoTheInternet` and `testB86AServerCantSendTheAppOnWithoutEncryption`.
+
+**Places where only iOS had said no.** 1. "http://" to a public address: a password would have gone out, and so would files without a login. The PC's own token was held back by the app already. 2. A redirect of a server to such an address. 3. A certificate that a server at a public IP address has made itself: iOS refused it, now the app's question with the fingerprint decides, as at home. Left like that. iOS still asks for TLS 1.2 and forward secrecy there. Looked at and in order: pages of a text file, films, the search for a PC, the phone link, SMB and SFTP.
+
+### What was found on the way
+
+| Problem | Cause | Repair |
+| --- | --- | --- |
+| The door closed after 2.03 seconds instead of 2 on Windows. | A read that has begun goes on waiting after `shutdown`. | `door.rs` (`cut`): `CancelIoEx` too. |
+| A test for the closed port took 2.07 seconds on Windows. | Most likely Windows tries a refused call again for about 2 seconds. Not proven. | The test measures when another program can have the port. |
+| An iPhone whose key counts no more could hear only that the line broke. | A connection that is closed over unread bytes can lose what was said last. | `door.rs` (`hears_the_no`): the no is sent, and for one second at most the rest is taken and thrown away. On Linux the old way passes the test too. |
+| A no to Face ID was forgotten at once. | iOS's own window for Face ID makes the app inactive and active again. | `AwayLock.cameBack`: only when the app was really behind. |
+
+### Decided while writing
+
+- The question in the window comes each time, also when the switch for this iPhone is already on. A click in its first 0.6 seconds doesn't count, Esc means no, and it waits 10 minutes.
+- **Set up** gives up after about 30 seconds without an answer from the PC. An iPhone without a code can't open a PC from outside.
+- A **Replace** that began at home can't end from outside. Moving files away from the PC is refused before anything is copied.
+- After a restart a port that is still taken is tried again for 8 seconds.
+- **Open files** from outside opens the PC in the first pane. A folder that was opened from outside goes over to the home network by itself.
+- When the line breaks right after the key was shown, it is tried once more. Then the page says that the PC doesn't let this iPhone in, and **Connect** stays.
+- 100.64.0.0/10 is decided by iOS as before.
+
+**For the review.** Can anybody without a key reach a line that reads a request, or shut out others at the door? Is there a request from outside that changes or takes away something that is there? Can the iPhone show its key, its grant or a file's name to another door than the PC's? Does everything end within 2 seconds, on every way: **Close now**, the time, the trust, the word, a restart? Can **Set up** leave both sides with different keys? Can a copy go on from outside without a yes? Is there still a way to send something with "http://" to a public address?
+
+**Tried.** Companion: its tests on Linux and on Windows, among them attacks on the door. On Linux also the program itself with a made-up iPhone, start to end: pairing, **Set up**, **Allow**, open, look, copy both ways, a line that breaks in the middle of a piece, everything that is refused, a restart while open, **Close now**, **Turn off**. App: the parts that need no iOS ran on Linux with their tests, the rest is compiled.
+
+**Not tried yet.** This app on an iPhone: the Secure Enclave, Face ID, the pages, the way in through a real router, the 51 ranges of `Info.plist` (the small test had named all addresses), a change between mobile data and Wi-Fi, and a long copy. The app's new tests have only been compiled. Nobody has asked the real Dynu, and whether a PC stays awake has to be seen on one.
 
 ## Build 85, local development
 

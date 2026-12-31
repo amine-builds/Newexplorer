@@ -98,7 +98,7 @@ fn until(what: &str, ok: impl Fn() -> bool) {
 }
 
 #[test]
-fn b86_this_version_has_no_way_in_so_nobody_can_open_away() {
+fn b86_without_a_way_in_nobody_can_open_away() {
     let dir = folder("none");
     let pc = Pc::new();
     let away = Arc::new(Away::with(Box::new(pc.clone())));
@@ -116,10 +116,13 @@ fn b86_this_version_has_no_way_in_so_nobody_can_open_away() {
     away.use_dir(&dir);
     assert_eq!(away.left(), 0);
     assert_eq!((&saved(&dir)["end"], &saved(&dir)["port"], &saved(&dir)["door"]), (&Value::Null, &json!(28431), &json!("x")));
-    // Nothing in the program gives it one.
-    for (file, source) in [("main.rs", include_str!("../main.rs")), ("usb_bridge.rs", include_str!("../usb_bridge.rs")), ("server.rs", include_str!("../server.rs"))] {
-        let code = source.split("\nmod tests {").next().unwrap();
-        assert!(!code.contains("use_way("), "{file}");
+    // The program gives it one in one place, before it reads whether Away was open, and only to the Companion with its window.
+    let code = |source: &'static str| source.split("\nmod tests {").next().unwrap();
+    let main = code(include_str!("../main.rs"));
+    let (way, file) = (main.find("if gui_tray_mode { away.use_way(").unwrap(), main.find("away.use_dir(").unwrap());
+    assert!(way < file && main.matches("use_way(").count() == 1);
+    for (name, source) in [("usb_bridge.rs", include_str!("../usb_bridge.rs")), ("server.rs", include_str!("../server.rs"))] {
+        assert!(!code(source).contains("use_way("), "{name}");
     }
 }
 

@@ -20,8 +20,6 @@ use serde_json::{json, Map, Value};
 
 use crate::trust::Protector;
 
-// Not used yet: `main.rs` gives it to Away only when all of it is tested.
-#[cfg_attr(not(test), allow(dead_code))]
 pub mod door;
 pub mod dynu;
 pub mod keys;
@@ -109,7 +107,7 @@ pub enum AwayError {
 impl AwayError {
     pub fn message(self) -> &'static str {
         match self {
-            AwayError::NotBuilt => "Away comes with Build 86.",
+            AwayError::NotBuilt => "This Companion can’t open Away.",
             AwayError::BadTime => "Away opens for 12 hours or 7 days.",
             AwayError::IsOpen => "Away is open. Close it first.",
             AwayError::BadPort => "Choose a port from 1024 to 65535.",
@@ -293,9 +291,7 @@ impl Away {
 
     fn inner(&self) -> MutexGuard<'_, Inner> { lock(&self.inner) }
 
-    /// The way in of this version. Without one Away can't be opened. Only the tests call it today: the door comes after
-    /// the small test at home.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The way in of this version (`main.rs`). Without one Away can't be opened.
     pub fn use_way(&self, way: Arc<dyn WayIn>) { let _ = self.way.set(way); }
 
     pub fn built(&self) -> bool { self.way.get().is_some() }

@@ -8,7 +8,14 @@ The published version is [2.0.81](https://github.com/amine-builds/Newexplorer/re
 
 ### 2.0.86 (build 86)
 
-Development build. Not finished: **Away**, for opening the files of your PC away from home, is being prepared in both apps. It can't be turned on yet, and the PC accepts no connections from outside.
+Development build. Paired device testing is pending. Both the iPhone app and the Windows Companion have changes.
+
+- **Away** is new: it opens the files of your PC when you aren't at home. You open it on the PC for 12 hours or 7 days, and it closes by itself. **Close now** ends it at once.
+- Each iPhone needs its own key. **Set up** on the page of the PC makes it, at home, and the PC asks you before it lets the iPhone in. Face ID is asked before a PC is opened from outside.
+- From outside, the app looks and copies. It doesn't delete, move, rename or replace anything on the PC.
+- Away needs one rule in your router, and a line that lets calls in from outside. The Companion shows how, and says when the address of your line is one that many homes share.
+- A copy that began at home and lost the PC asks once whether it may go on from outside.
+- Addresses with **http://** work only in your home network. For a server in the internet the app asks for **https://**, before anything is sent.
 
 ### 2.0.85 (build 85)
 

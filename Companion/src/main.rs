@@ -386,7 +386,7 @@ fn main() {
     };
     let phone_transfers: server::SharedPhoneTransfers = Default::default();
     let phone_tunnels = phone_tunnel::PhoneTunnels::new();
-    // Build 86: Away has no way in from outside in this version, so it can't be opened (`Away::use_way`).
+    // Build 86: Away gets its way in from outside below, once the server at home is there.
     let away = away::SharedAway::default();
     // HTTPS for Wi-Fi, with a certificate kept beside the settings so its fingerprint stays the same.
     let tls = match tls::CompanionTls::load_or_create(&tls::default_dir(&cfg_path)) {
@@ -466,7 +466,10 @@ fn main() {
     // Build 76 (NX076-09): the trusted iPhones, approved on both sides, with their keys protected for
     // this Windows account. A Build 58-75 list is turned into entries that wait for a new pairing.
     phone_tunnels.use_trust_store(&tls::default_dir(&cfg_path), &lan_fingerprint);
-    // Build 86: `away.json` beside it. If Away was open, it goes on for the rest of its time.
+    // Build 86: the door for calls from outside. Nobody listens there before somebody opens Away in the window. A Companion that was
+    // started with a command has none.
+    if gui_tray_mode { away.use_way(Arc::new(away::door::Door::new(&away, srv.rooms()))); }
+    // `away.json` beside the settings. If Away was open, it goes on for the rest of its time.
     away.use_dir(&tls::default_dir(&cfg_path));
     // Build 83 (section 6, rules 1-2): remove any old saved transfer-tuning settings and old bench folders once.
     stages::clear_saved_tuning(&tls::default_dir(&cfg_path));

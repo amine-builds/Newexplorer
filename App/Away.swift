@@ -4,9 +4,8 @@ import Foundation
 // that began at home may go on from outside. The key is in AwayKey.swift, the way in AwayWay.swift.
 
 enum Away {
-    /// False: the page of a PC says "Comes with Build 86", no copy asks, and nothing is tried from outside. It becomes true together with
-    /// the iPhone's key and the way in.
-    static let isBuilt = false
+    /// The switch for all of it in the app. False: the page of a PC says "Comes with Build 86", no copy asks, and nothing is tried from outside.
+    static let isBuilt = true
 
     /// "today, 18:40", "tomorrow, 06:40", "6 Jan, 18:40", with the clock and the order that the iPhone uses.
     static func time(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
