@@ -479,6 +479,8 @@ fn b86_the_end_cuts_everybody_within_two_seconds() {
 
         let t = Instant::now();
         end(&h);
+        // "Close now" comes back when everybody has gone, and it doesn't have to wait for that.
+        assert!(t.elapsed() < Duration::from_secs(1), "{what} took {:?}", t.elapsed());
         for (who, line) in [("the download", &mut runs), ("the one that nobody reads", &mut stuck), ("the quiet one", &mut idle), ("the upload", &mut put), ("the piece", &mut piece)] {
             line.sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             dies(line);

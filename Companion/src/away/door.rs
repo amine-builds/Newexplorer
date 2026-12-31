@@ -270,7 +270,21 @@ impl Opening {
     }
 }
 
-fn cut(socket: &TcpStream) { let _ = socket.shutdown(Shutdown::Both); }
+/// Ends a connection, also under a thread that waits on it now. On Windows `shutdown` alone tells only the other side: a read or a write
+/// that has begun goes on waiting. So it is taken back too. Whatever begins after the `shutdown` ends by itself.
+fn cut(socket: &TcpStream) {
+    let _ = socket.shutdown(Shutdown::Both);
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CancelIoEx(file: *mut std::ffi::c_void, one: *const std::ffi::c_void) -> i32;
+        }
+        // SAFETY: the socket is open for as long as `socket` is borrowed. Without a second part it means everything that waits on it.
+        unsafe { CancelIoEx(socket.as_raw_socket() as *mut std::ffi::c_void, std::ptr::null()) };
+    }
+}
 
 /// One thread of a visitor. Counted down however it ends.
 struct Thread<'a>(&'a Opening);
