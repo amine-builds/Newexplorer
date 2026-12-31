@@ -28,6 +28,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 /// An iPhone still counts as connected this long after its last connection closed, so the
 /// dashboard doesn't flicker while it replaces one.
 const PRESENT_GRACE: Duration = Duration::from_secs(12);
+/// Build 85: the same while the cable is in too. The iPhone sends a new connection right after each one that was used, so this is plenty.
+const LINKED_GRACE: Duration = Duration::from_secs(3);
 /// Most waiting connections kept for one iPhone; extra ones are refused.
 pub(crate) const MAX_IDLE_PER_PHONE: usize = 10;
 /// When every waiting connection is in use, how long `open` waits for the iPhone to send a new
@@ -246,8 +248,7 @@ impl PhoneTunnels {
         self.trust().words_of(pairing_id, grant)
     }
 
-    /// Build 84: true while this grant and this word still count, for long work. There is none yet that needs a word.
-    #[allow(dead_code)]
+    /// Build 84: true while this grant and this word still count, for work that takes a while. Build 85: a text that comes in slowly.
     pub fn word_live(&self, pairing_id: &str, grant: &str, word: Word) -> bool {
         self.trust().word_live(pairing_id, grant, word)
     }
@@ -256,11 +257,15 @@ impl PhoneTunnels {
         self.clipboard.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Build 85: text from this pairing's iPhone. The caller has checked the word.
-    pub fn text_from_phone(&self, pairing_id: &str, id: &str, text: &str) {
-        if let Some(phone) = self.phone_of_pairing(pairing_id) {
-            self.clipboard().put(&phone, id, text, Instant::now());
-        }
+    /// Build 85: text from this pairing's iPhone. The word was checked before the text was read. It is asked for again here, because the
+    /// text can have come slowly. False: it was switched off or the trust has ended, and nothing of the text stays.
+    pub fn text_from_phone(&self, pairing_id: &str, grant: &str, id: &str, text: &str) -> bool {
+        let Some(phone) = self.phone_of_pairing(pairing_id) else { return false };
+        // With the clipboard held: whoever takes the word away now clears it right after this.
+        let mut clipboard = self.clipboard();
+        let may = self.word_live(pairing_id, grant, Word::Clipboard);
+        if may { clipboard.put(&phone, id, text, Instant::now()); }
+        may
     }
 
     /// Build 85: what the window shows of a text that waits for Copy.
@@ -382,7 +387,10 @@ impl PhoneTunnels {
             crate::nxlog::log("A key was turned down while another iPhone was on Wi-Fi; the pairing is kept");
             return;
         }
-        if self.trust().turned_down(key) {
+        let ended = self.trust().turned_down(key);
+        if ended {
+            // As after Revoke trust in the window: its links end, and no text of it waits any more.
+            self.cut_phone(&owner);
             crate::nxlog::log("A trusted iPhone turned down its key; the PIN is needed again");
         }
     }
@@ -534,10 +542,22 @@ impl PhoneTunnels {
         self.open_matching(OPEN_WAIT, Some(phone_id))
     }
 
+    /// Build 85: the same, for a tap that somebody waits for.
+    pub fn open_soon_from(&self, phone_id: &str) -> Option<TcpStream> {
+        self.open_matching(LINKED_GRACE, Some(phone_id))
+    }
+
     /// Build 75 (NX075-05): this iPhone has connections here now.
     pub fn is_present(&self, phone_id: &str) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.phones.get(phone_id).is_some_and(|p| p.idle > 0 || p.busy > 0 || p.last_seen.elapsed() < PRESENT_GRACE)
+    }
+
+    /// Build 85: this iPhone has a connection here, or had one until a moment ago. For Wi-Fi that was chosen with the cable in: when it
+    /// goes, the cable is there and isn't kept waiting.
+    pub fn is_linked(&self, phone_id: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.phones.get(phone_id).is_some_and(|p| p.idle > 0 || p.busy > 0 || p.last_seen.elapsed() < LINKED_GRACE)
     }
 
     /// Presence includes a grace interval for routing. During that interval

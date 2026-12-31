@@ -255,17 +255,17 @@ pub fn clean_phone_summary(v: &Value) -> Option<Map<String, Value>> {
         let keep = match key.as_str() {
             "kind" => true,
             "schema" | "created_utc_ms" | "free_bytes" | "total_bytes" | "memory_bytes" | "system_uptime_s" | "records"
-            | "records_left_out" | "crash_reports" | "saved_settings" | "dropped" | "running_copies" => value.is_u64() || value.is_i64(),
+            | "records_left_out" | "crash_reports" | "saved_settings" | "dropped" | "running_copies" | "screen_utc_ms" => value.is_u64() || value.is_i64(),
             "battery_percent" | "utc_offset_min" => value.is_i64(),
-            "low_power" | "usb_cable" | "wifi_link" | "pc_browsing" | "advanced" | "network_expensive" | "network_constrained" | "same_pc" => value.is_boolean(),
+            "low_power" | "usb_cable" | "wifi_link" | "pc_browsing" | "advanced" | "network_expensive" | "network_constrained" | "same_pc" | "screen_missing" => value.is_boolean(),
             "app_version" => value.as_str().is_some_and(app_text),
             "app_build" => value.as_str().is_some_and(version_text),
             "system" => value.as_str().is_some_and(system_text),
             "model" => value.as_str().is_some_and(model_text),
             "battery_state" | "thermal_state" | "network_status" => value.as_str().is_some_and(fixed_word),
-            // Build 85: why the report was sent, and with "Looks wrong" what both panes showed.
+            // Build 85: why the report was sent, and with "Looks wrong" what the screen showed at the tap, and when that was.
             "sent_for" | "pane_a_place" | "pane_a_way" | "pane_a_icon" | "pane_b_place" | "pane_b_way" | "pane_b_icon" => value.as_str().is_some_and(fixed_word),
-            "network_interfaces" | "routes" => value.as_array().is_some_and(|a| a.len() <= 8 && a.iter().all(|w| w.as_str().is_some_and(fixed_word))),
+            "network_interfaces" | "routes" | "screen_routes" => value.as_array().is_some_and(|a| a.len() <= 8 && a.iter().all(|w| w.as_str().is_some_and(fixed_word))),
             "companion_versions" => value.as_array().is_some_and(|a| a.len() <= 8 && a.iter().all(|w| w.as_str().is_some_and(app_text))),
             _ => false,
         };

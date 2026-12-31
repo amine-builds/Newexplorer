@@ -29,7 +29,7 @@ function page(answer) {
  run(part('/* ================= PROBLEMS','/* ================= ENGINE'));run(part('class ApiError extends','/* ================= SETTINGS STORE'));
  run('const toast=(kind,text)=>said.push(kind+": "+text),sfx=()=>{};');
  run(part('// words: what the screen says','/* ================= SIDEBAR'));
- return {sent,said,listeners,timers,run,pass:ms=>now+=ms};
+ return {sent,said,listeners,timers,run,context,pass:ms=>now+=ms};
 }
 const settle=()=>new Promise(r=>setImmediate(r));
 const tests={
@@ -91,6 +91,21 @@ const tests={
   }
   assert.deepEqual({...p.run('doingOf("/_nx_ui/pc/Holiday.jpg")')},{doing:'viewer',place:'pc'});
   assert.deepEqual({...p.run('doingOf("/elsewhere")')},{doing:'window',place:'window'});
+ },
+ async 'Compare folders says why it could not'(){
+  const p=page({status:404,text:'This folder is gone.'}), panel={innerHTML:'Working…',kids:[],appendChild(one){this.kids.push(one)}};
+  p.context.tlBody=panel;p.context.document={createElement:()=>({})};
+  p.run('const realPath=()=>true,paneLabel=x=>x.name,openTool=()=>{};');
+  p.run(part('async function compareFolders','async function findDuplicates'));
+  await p.run('compareFolders({name:"Pane A",path:"A"},{name:"Pane B",path:"B"})');
+  assert.deepEqual([panel.innerHTML,...panel.kids.map(k=>k.textContent)],['','This folder is gone.']);
+  assert.deepEqual([p.sent[0].doing,p.sent[0].status],['compare',404],'the answer of the PC, not an error of the window');
+ },
+ async 'nothing in the file takes the name of a function that says or writes an error'(){
+  for(const name of ['why','fail','problem','api','toast']){
+   const again=[...source.matchAll(new RegExp(`(?:\\b(?:const|let|var|function)\\s+${name}\\b|\\b(?:const|let|var)\\s[^;\\n]*?,\\s*${name}\\s*=[^=])`,'g'))].map(m=>source.slice(0,m.index).split('\n').length);
+   assert.equal(again.length,1,`${name}: ${again}`);
+  }
  },
  async 'the real file: a line that is known gives its number'(){
   const p=page({});

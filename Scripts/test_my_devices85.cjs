@@ -20,12 +20,13 @@ const context=vm.createContext({console,Date,Math,JSON,crypto:globalThis.crypto,
 const run=code=>vm.runInContext(code,context);
 run(part('/* The drawings are ours','function dvDraw() {'));
 run(part('/* Text: Copy takes it only once','/* Home: the card of the phone'));
-run(part('function homeFacts(d) {','const devName = '));
+run(part('function trustRender(j) {','// Build 76 review (B76-17): the same short ID'));
+run(part('function homeFacts(d, asked) {','const devName = '));
 run(part('function dvModel(d) {','homeMain.addEventListener'));
 run('function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", \'"\': "&quot;" }[c])); }');
 const call=(name,...args)=>{ context.args=args; return run(`${name}(...args)`); };
 const text=h=>h.replace(/<svg[\s\S]*?<\/svg>/g,'').replace(/<[^>]+>/g,'|').replace(/\|+/g,'|');
-const last={at:1_800_000_000,os:'27.2.1',model:'iPhone18,3',free:112_000_000_000,total:255_900_000_000,battery:76,charging:true,shares:['photos','app_files','on_my_iphone'],folders:0};
+const now=Math.round(Date.now()/1000), last={at:now-20,os:'27.2.1',model:'iPhone18,3',free:112_000_000_000,total:255_900_000_000,battery:76,charging:true,shares:['photos','app_files','on_my_iphone'],folders:0};
 const phone=(more={})=>({pairing_id:'p1',name:'My phone',system:'ios',kind:'phone',title:'iPhone 17',shape:'island',state:'approved',connected:true,active:true,way:'usb',cable:true,wifi:true,
  allow:[],last,box_gb:256,memory_gb:8,app:'2.0.85',seen:1_800_000_000,last_way:'usb',text:null,...more});
 const page=(d,asked='ok',write=false)=>call('dvParts',d,asked,write).map(p=>p[1]).join('\n');
@@ -68,6 +69,18 @@ const page=(d,asked='ok',write=false)=>call('dvParts',d,asked,write).map(p=>p[1]
  assert.ok(text(page(none,'older')).includes('Update NewExplorer on this iPhone')); assert.ok(text(page(none,undefined)).includes('Asking the iPhone'));
  assert.ok(!text(page(none,'older')).includes('Storage|') && !text(page(none,'older')).includes('undefined') && !text(page(none,'older')).includes('null'));
 }
+// 5b. Values of an earlier time: the phone is here, but it hasn't said new ones yet, doesn't answer, or its app is too old for it. They have
+// their time on the page, in the list and on Home, and what went wrong is said too.
+{
+ const old=phone({last:{...last,at:now-86_400}}), of=call('dvWhen',now-86_400);
+ for(const [asked,words] of [['ok','Asking the iPhone…'],[undefined,'Asking the iPhone…'],['not_here',"didn't answer"],['older','Update NewExplorer on this iPhone']]) {
+  const t=text(page(old,asked)); for(const word of [words,'Storage · '+of,'Details · '+of,'112 GB free','76 %']) assert.ok(t.includes(word),`${asked}: ${word} in ${t}`);
+  const home=text(call('homeFacts',old,asked)); assert.ok(home.includes('Storage · '+of)&&home.includes('Battery · '+of),home);
+ }
+ assert.ok(text(call('dvListHtml',[old],'p1','')).includes('112 GB free, 76 % · '+of));
+ const failed=text(page(phone(),'not_here')); assert.ok(failed.includes("didn't answer")&&failed.includes('Storage · today, '),'the last question had no answer');
+ for(const h of [page(phone()),page(phone(),undefined),call('homeFacts',phone(),'ok'),call('dvListHtml',[phone()],'p1','')]) assert.ok(!/ · (today|yesterday)|Asking/.test(text(h)),text(h));
+}
 // 6. The list: who asks comes first, then who is here. Two with one name show their ID.
 {
  const l=call('dvListHtml',[phone({pairing_id:'a',connected:false,short_id:'AAAA'}),phone({pairing_id:'b',short_id:'BBBB'}),phone({pairing_id:'c',state:'pending',name:'New one'}),phone({pairing_id:'d',state:'revoked',name:'Gone'})],'b','ABCD'), t=text(l);
@@ -93,6 +106,19 @@ const page=(d,asked='ok',write=false)=>call('dvParts',d,asked,write).map(p=>p[1]
  box.value='a link'; answers[send]=new Error('gone'); await call('dvSend',phone()); const first=asked.at(-1)[1]; assert.match(first.id,/^[0-9a-f]{32}$/); assert.equal(first.text,'a link');
  box.value='a link'; delete answers[send]; await call('dvSend',phone()); assert.equal(asked.at(-1)[1].id,first.id);
  box.value='a link'; await call('dvSend',phone()); assert.notEqual(asked.at(-1)[1].id,first.id);
+ // 8b. The answer to the first text comes while a second one is being written: the second one stays.
+ let go; const slow=new Promise(r=>go=r); context.api=async(path,init)=>{ asked.push([path,init&&init.json]); if(path===send) await slow; return {}; };
+ context.DV.write='p1'; box.value='first'; const going=call('dvSend',phone()); box.value='a newer one'; go(); await going;
+ assert.deepEqual([box.value,context.DV.write,asked.at(-1)[1].text],['a newer one','p1','first']);
+ await call('dvSend',phone()); assert.deepEqual([box.value,context.DV.write,asked.at(-1)[1].text],['','','a newer one']);
+ box.value='for one phone'; context.DV.write='p1'; const other=call('dvSend',phone()); context.DV.write='p2'; box.value='for another'; await other; assert.deepEqual([box.value,context.DV.write],['for another','p2']);
+ // 8c. Windows has the text, and the engine couldn't be told: it isn't copied or shown again, and the engine is told with the next list.
+ const paths=()=>asked.map(a=>a[0].split('/').pop()); let lost=true; copied.length=asked.length=0;
+ context.api=async(path,init)=>{ asked.push([path,init&&init.json]); if(path.endsWith('/taken')&&lost) throw new Error('gone'); return {text:'once'}; };
+ await call('dvCopy',phone(),'aaaabbbbccccdddd'); assert.deepEqual([copied,paths(),said.at(-1)],[['once'],['copy','taken'],'ok: Copied']);
+ lost=false; const listed=[phone({text:{id:'aaaabbbbccccdddd',begins:'once',chars:4}}),phone({pairing_id:'p2',text:{id:'eeeeffff00001111',begins:'new',chars:3}})];
+ context.trustNote={}; context.navs=[{dataset:{nav:'devices'},classList:{toggle:(name,on)=>context.dot=on}}]; context.cur='home'; context.homeDevices=()=>{}; context.DV.told=new Set();
+ call('trustRender',{devices:listed}); assert.deepEqual([listed[0].text,listed[1].text.id,paths().at(-1),copied.length],[null,'eeeeffff00001111','taken',1]);
  // 9. The page has every element that the code asks for, and the old list is gone.
  for(const id of ['dvList','dvPage','trustNote','devName','devNote','devChip','devFacts','homeOthers']) assert.equal(html.split(`id="${id}"`).length,2,id);
  assert.ok(!/trustCard|trustList|btnTrust/.test(html+source)); const order=JSON.parse(/const ORDER = (\[.*?\]);/.exec(source)[1]);

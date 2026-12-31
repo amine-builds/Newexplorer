@@ -865,7 +865,7 @@ fn usb_watcher_loop(
         // until this iPhone isn't here over Wi-Fi any more.
         let chosen = {
             let mut wish = ui.wifi_wish.lock().unwrap_or_else(|p| p.into_inner());
-            let keep = wish.as_ref().is_some_and(|id| next.state == "connected" && next.phone.phone_id.as_ref() == Some(id) && cfg.phone_tunnels.is_present(id));
+            let keep = wish.as_ref().is_some_and(|id| next.state == "connected" && next.phone.phone_id.as_ref() == Some(id) && cfg.phone_tunnels.is_linked(id));
             if !keep { *wish = None; }
             keep.then(|| next.clone())
         };
@@ -1699,7 +1699,7 @@ fn handle_ui_connection(
                     *ui.wifi_wish.lock().unwrap_or_else(|p| p.into_inner()) = None;
                     None
                 }
-                (Some("wifi"), Some(phone)) if cfg.phone_tunnels.is_present(&phone) => {
+                (Some("wifi"), Some(phone)) if answers_over_wifi(&cfg, &phone) => {
                     *ui.wifi_wish.lock().unwrap_or_else(|p| p.into_inner()) = Some(phone);
                     None
                 }
@@ -2077,7 +2077,7 @@ fn trust_list_json(ui: &UiSession, cfg: &UsbBridgeConfig, status: &Arc<RwLock<Us
                 "way": if cable && !st.cable_too { "usb" } else if wifi { "wifi" } else { "" },
                 "cable": cable,
                 "wifi": wifi,
-                "text": cfg.phone_tunnels.text_waiting(&d.phone_id).map(|t| serde_json::json!({ "id": t.id, "begins": t.begins, "chars": t.chars })),
+                "text": Some(d).filter(|d| d.may(crate::trust::Word::Clipboard)).and_then(|d| cfg.phone_tunnels.text_waiting(&d.phone_id)).map(|t| serde_json::json!({ "id": t.id, "begins": t.begins, "chars": t.chars })),
                 // Build 76 review (B76-17): told apart from another device with the same name.
                 "short_id": crate::trust::short_id(&d.phone_id),
                 "state": d.state.word(),
@@ -2118,6 +2118,11 @@ fn ask_trusted_phone(cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapsho
 
 const PHONE_ASK_WAIT: Duration = Duration::from_secs(8);
 
+/// Build 85: this iPhone answers over Wi-Fi now. That it was here a moment ago isn't enough to leave a cable that works.
+fn answers_over_wifi(cfg: &UsbBridgeConfig, phone: &str) -> bool {
+    probe_caps_over(|| cfg.phone_tunnels.open_soon_from(phone)).is_some_and(|caps| caps.phone_id.as_deref().is_none_or(|id| id == phone))
+}
+
 /// Build 85: asks an iPhone for its details and keeps them. "ok", "not_here", or "older" for an app that has none.
 fn refresh_details(ui: &UiSession, cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>>, pairing: &str) -> &'static str {
     match ask_trusted_phone(cfg, status, pairing, "GET", "/_nx_usb/device", None, b"") {
@@ -2138,7 +2143,7 @@ fn clipboard_route(what: &str, v: &serde_json::Value, cfg: &UsbBridgeConfig, sta
     let device = cfg.phone_tunnels.trusted_devices().0.into_iter().find(|d| d.pairing_id == pairing);
     let (Some(device), Some(id)) = (device, id) else { return (400, serde_json::json!({ "error": "This text is gone." })) };
     match what {
-        "copy" => match cfg.phone_tunnels.text_to_copy(&device.phone_id, &id) {
+        "copy" => match Some(&device).filter(|d| d.may(crate::trust::Word::Clipboard)).and_then(|d| cfg.phone_tunnels.text_to_copy(&d.phone_id, &id)) {
             Some(text) => (200, serde_json::json!({ "text": text })),
             None => (410, serde_json::json!({ "error": "This text is gone. It waits for ten minutes." })),
         },
@@ -7121,23 +7126,78 @@ mod tests {
         fake.join().unwrap();
 
         // Text from the iPhone: the window shows its beginning, Copy gets it whole, and then it is gone.
-        cfg.phone_tunnels.text_from_phone(pair, "fedcba9876543210", text);
+        let grant = cfg.phone_tunnels.share_grant(pair, &key).unwrap();
+        assert!(cfg.phone_tunnels.text_from_phone(pair, &grant, "fedcba9876543210", text));
         assert_eq!(ask("GET", "/_nx_ui/trust", none.clone()).1["devices"][0]["text"]["begins"].as_str(), Some(text));
         let item = serde_json::json!({ "pairing_id": pair, "id": "fedcba9876543210" });
         assert_eq!(ask("POST", "/_nx_ui/clipboard/copy", item.clone()).1["text"].as_str(), Some(text));
         assert_eq!(ask("POST", "/_nx_ui/clipboard/taken", item.clone()).0, 200);
         assert_eq!(ask("POST", "/_nx_ui/clipboard/copy", item).0, 410);
         // Without the word nothing that waited stays.
-        cfg.phone_tunnels.text_from_phone(pair, "aaaaaaaaaaaaaaaa", text);
+        assert!(cfg.phone_tunnels.text_from_phone(pair, &grant, "aaaaaaaaaaaaaaaa", text));
         ask("POST", "/_nx_ui/trust", serde_json::json!({ "action": "deny", "pairing_id": pair, "word": "clipboard" }));
         assert!(cfg.phone_tunnels.text_waiting("A").is_none());
+        assert!(!cfg.phone_tunnels.text_from_phone(pair, &grant, "cccccccccccccccc", text), "nor does a new one come in");
         // Nor does it after a Disconnect.
-        cfg.phone_tunnels.text_from_phone(pair, "bbbbbbbbbbbbbbbb", text);
+        ask("POST", "/_nx_ui/trust", serde_json::json!({ "action": "allow", "pairing_id": pair, "word": "clipboard" }));
+        assert!(cfg.phone_tunnels.text_from_phone(pair, &grant, "bbbbbbbbbbbbbbbb", text));
         cfg.phone_tunnels.change_trust("disconnect", pair).unwrap();
         assert!(cfg.phone_tunnels.text_waiting("A").is_none());
+        cfg.phone_tunnels.change_trust("connect", pair).unwrap();
+        // The iPhone has ended the trust and turns the key of this PC down: its text goes too, and nothing in the window speaks of it.
+        assert!(cfg.phone_tunnels.text_from_phone(pair, &grant, "dddddddddddddddd", text));
+        assert_eq!(ask("GET", "/_nx_ui/trust", none.clone()).1["devices"][0]["text"]["begins"].as_str(), Some(text));
+        cfg.phone_tunnels.key_turned_down(&key);
+        assert!(cfg.phone_tunnels.text_waiting("A").is_none());
+        let d = ask("GET", "/_nx_ui/trust", none.clone()).1["devices"][0].clone();
+        assert_eq!((d["state"].as_str(), d["text"].is_null()), (Some("revoked"), true));
         // Its page stays, and its details can't be asked for any more.
         assert_eq!(ask("POST", "/_nx_ui/trust/details", serde_json::json!({ "pairing_id": pair })).1["details"].as_str(), Some("not_here"));
         assert!(!crate::nxlog::rows().unwrap_or_default().join("\n").contains("private-words"), "never in the log");
+    }
+
+    fn phone_port(cfg: &UsbBridgeConfig) -> std::net::SocketAddr {
+        match &cfg.transport {
+            UsbTransport::Loopback { iphone_port, .. } => std::net::SocketAddr::from(([127, 0, 0, 1], *iphone_port)),
+            _ => unreachable!(),
+        }
+    }
+
+    /// An iPhone in the same Wi-Fi: it keeps two connections here and joins each one that is asked for to its own server, while `on`.
+    fn wifi_links(cfg: &Arc<UsbBridgeConfig>, app: std::net::SocketAddr, phone: &crate::phone_tunnel::PhoneInfo, on: &Arc<AtomicBool>) -> Vec<thread::JoinHandle<()>> {
+        (0..2).map(|_| {
+            let (cfg, phone, on) = (cfg.clone(), phone.clone(), on.clone());
+            thread::spawn(move || while on.load(Ordering::Acquire) {
+                let door = TcpListener::bind("127.0.0.1:0").unwrap();
+                let mut mine = TcpStream::connect(door.local_addr().unwrap()).unwrap();
+                let theirs = door.accept().unwrap().0;
+                let parked = { let (c, p) = (cfg.clone(), phone.clone()); thread::spawn(move || crate::phone_tunnel::park(crate::tls::Conn::Plain(theirs), &c.phone_tunnels, &p)) };
+                mine.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+                let mut byte = [0u8; 1];
+                let asked = loop {
+                    match mine.read(&mut byte) {
+                        Ok(n) => break n == 1 && byte[0] == b'G',
+                        Err(_) if on.load(Ordering::Acquire) => continue,
+                        Err(_) => break false,
+                    }
+                };
+                if asked {
+                    mine.set_read_timeout(None).unwrap();
+                    let up = TcpStream::connect(app).unwrap();
+                    mine.write_all(b"K").unwrap();
+                    let (mut from, mut to) = (mine.try_clone().unwrap(), up.try_clone().unwrap());
+                    let there = thread::spawn(move || { let _ = std::io::copy(&mut from, &mut to); let _ = to.shutdown(std::net::Shutdown::Write); });
+                    let (mut from, mut to) = (up, mine.try_clone().unwrap());
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = mine.shutdown(std::net::Shutdown::Both);
+                    let _ = there.join();
+                } else {
+                    let _ = mine.shutdown(std::net::Shutdown::Both);
+                }
+                drop(mine);
+                let _ = parked.join();
+            })
+        }).collect()
     }
 
     /// Build 85: a tap on Wi-Fi with the cable in. It stays until the cable is chosen, or Wi-Fi goes, and the cable is
@@ -7152,6 +7212,7 @@ mod tests {
             let _ = read_request_head(&mut BufReader::new(s.try_clone().unwrap()));
             let _ = write_resp(&mut s, 200, "OK", "application/json", br#"{"version":"2.0.85","phone_id":"A","server_epoch":"one"}"#, &[]);
         });
+        let app = phone_port(&cfg);
         let stop = Arc::new(AtomicBool::new(false));
         let watcher = { let (c, s, x, u) = (cfg.clone(), st.clone(), stop.clone(), ui.clone()); thread::spawn(move || usb_watcher_loop(c, s, x, u)) };
         let way = |want: &str| {
@@ -7164,7 +7225,13 @@ mod tests {
         let wait = |link: &str| (0..100).any(|_| { thread::sleep(Duration::from_millis(50)); st.read().unwrap().link == link });
         assert!(wait("usb"));
         assert_eq!(way("wifi"), 409, "not here over Wi-Fi");
+        // It was here a moment ago, and Wi-Fi has just gone: nothing answers, so the cable stays.
         cfg.phone_tunnels.seen_for_tests(&a, true);
+        assert_eq!(way("wifi"), 409, "nothing answered over Wi-Fi");
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(st.read().unwrap().link, "usb");
+        let on = Arc::new(AtomicBool::new(true));
+        let links = wifi_links(&cfg, app, &a, &on);
         assert_eq!(way("wifi"), 200);
         assert!(wait("wifi"));
         thread::sleep(Duration::from_millis(400));
@@ -7174,12 +7241,17 @@ mod tests {
         assert!(wait("usb"));
         assert_eq!(way("wifi"), 200);
         assert!(wait("wifi"));
-        // Wi-Fi goes: the cable is used again, and stays in use when Wi-Fi comes back.
-        cfg.phone_tunnels.seen_for_tests(&a, false);
+        // Wi-Fi goes: the cable is used again within a few seconds, and stays in use when Wi-Fi comes back.
+        on.store(false, Ordering::Release);
+        for one in links { one.join().unwrap(); }
         assert!(wait("usb"));
-        cfg.phone_tunnels.seen_for_tests(&a, true);
+        on.store(true, Ordering::Release);
+        let links = wifi_links(&cfg, app, &a, &on);
         thread::sleep(Duration::from_millis(400));
+        assert!(cfg.phone_tunnels.has_tunnel("A"));
         assert_eq!(st.read().unwrap().link, "usb");
+        on.store(false, Ordering::Release);
+        for one in links { one.join().unwrap(); }
         stop.store(true, Ordering::Release);
         watcher.join().unwrap();
     }

@@ -1434,10 +1434,13 @@ fn handle_fast_api(
             refused(writer, 413, "Payload Too Large", crate::clipboard::Refused::TooLong.word(), false)?;
             return Ok((false, 0));
         };
-        let Gate::Grant { pairing_id, .. } = &config.gate else { return refuse_request(head, reader, writer, config, keep_alive) };
+        let Gate::Grant { pairing_id, grant } = &config.gate else { return refuse_request(head, reader, writer, config, keep_alive) };
         match (crate::clipboard::clean_id(head.header("x-nx-item")), crate::clipboard::check(&body)) {
             (Some(id), Ok(text)) => {
-                config.phone_tunnels.text_from_phone(pairing_id, &id, text);
+                if !config.phone_tunnels.text_from_phone(pairing_id, grant, &id, text) {
+                    refused(writer, 403, "Forbidden", "not_allowed", keep_alive)?;
+                    return Ok((keep_alive, 0));
+                }
                 write_simple_response(writer, 200, "OK", "application/json", b"{\"ok\":true}", keep_alive, &[])?;
             }
             (None, _) => refused(writer, 400, "Bad Request", "no_number", keep_alive)?,
@@ -5254,6 +5257,29 @@ mod tests {
         assert_eq!(send(&[("Authorization", &own), again], b"\xff\xfe"), (400, serde_json::json!({ "error": "empty" })));
         assert_eq!(send(&[("Authorization", &own), again], &vec![b'x'; crate::clipboard::MAX_CHARS + 1]), (413, serde_json::json!({ "error": "too_long" })));
         assert_eq!(tunnels.text_to_copy("PHONE-A", "0123456789abcdef").as_deref(), Some(text), "a refused one takes no place");
+        // A text that comes slowly: the word goes before it is whole, or the iPhone is disconnected or revoked. Then nothing of it stays.
+        use std::io::{Read, Write};
+        for (round, action) in ["", "deny", "disconnect", "revoke"].into_iter().enumerate() {
+            let mut slow = std::net::TcpStream::connect(addr).unwrap();
+            slow.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+            write!(slow, "POST /_nx/v1/clipboard HTTP/1.1\r\nHost: x\r\nAuthorization: {own}\r\nX-NX-Item: 000000000000000{round}\r\nContent-Length: 10\r\nConnection: close\r\n\r\nfirst").unwrap();
+            thread::sleep(std::time::Duration::from_millis(200));
+            match action {
+                "" => {}
+                "deny" => { tunnels.change_word("deny", pairing, "clipboard").unwrap(); }
+                _ => tunnels.change_trust(action, pairing).unwrap(),
+            }
+            slow.write_all(b" half").unwrap();
+            let mut answer = String::new();
+            let _ = slow.read_to_string(&mut answer);
+            assert!(answer.starts_with(if action.is_empty() { "HTTP/1.1 200" } else { "HTTP/1.1 403" }), "{action}: {answer}");
+            assert_eq!(tunnels.text_waiting("PHONE-A").map(|t| t.begins), action.is_empty().then(|| "first half".to_string()), "{action}");
+            match action {
+                "deny" => tunnels.change_word("allow", pairing, "clipboard").unwrap(),
+                "disconnect" => tunnels.change_trust("connect", pairing).unwrap(),
+                _ => {}
+            }
+        }
         // Not in the shared folder, not beside the settings, not in the log.
         for folder in [&dir, &tls_dir] {
             for file in fs::read_dir(folder).unwrap().flatten().filter(|f| f.path().is_file()) {

@@ -737,9 +737,9 @@ function paintTr(r) {
     if (c && tp.dataset.as !== c[1]) { tp.dataset.as = c[1]; tp.innerHTML = SVG[c[0]]; tp.setAttribute("aria-label", c[1]); tp.title = c[1]; }
   }
   // Once for each time a save stops for a reason of its own.
-  const why = t.state === "paused" && t.reason !== "asked" && t.note ? t.reason : "";
-  if (why && r.why !== why) toast("warn", t.note);
-  r.why = why;
+  const reason = t.state === "paused" && t.reason !== "asked" && t.note ? t.reason : "";
+  if (reason && r.why !== reason) toast("warn", t.note);
+  r.why = reason;
 }
 // One sound per real state change the engine reports.
 function trSound(t, from) {
@@ -1529,8 +1529,8 @@ const STAYED_WHY = {
 async function sayWhatStayed(items, done) {
   if (!items.length) return;
   sfx("error");
-  const why = i => STAYED_WHY[i.why] || STAYED_WHY.other, one = items[0];
-  const line = i => i.unsure ? `${i.why ? why(i) + " " : ""}It isn't clear what is left of it. Its folder shows what is there now.` : why(i);
+  const stayed = i => STAYED_WHY[i.why] || STAYED_WHY.other, one = items[0];
+  const line = i => i.unsure ? `${i.why ? stayed(i) + " " : ""}It isn't clear what is left of it. Its folder shows what is there now.` : stayed(i);
   if (items.length === 1) return confirmDlg(one.unsure ? `“${one.name}” may not be ${done}` : `“${one.name}” wasn't ${done}`, line(one), "OK", null);
   const more = items.length - 8;
   return confirmDlg(items.some(i => i.unsure) ? `Not everything was ${done}` : `${items.length} items weren't ${done}`,
@@ -2509,6 +2509,11 @@ function dvWhen(sec, now = new Date()) {
   if (ago === 0) return "today, " + clock; if (ago === 1) return "yesterday, " + clock;
   return t.toLocaleDateString([], t.getFullYear() === now.getFullYear() ? { day: "numeric", month: "long" } : { day: "numeric", month: "long", year: "numeric" });
 }
+/* Storage and battery of an earlier time: that time, until new ones have come. A phone that can be seen is asked every 30 seconds. */
+function dvThen(d, asked) {
+  const at = d.last && d.last.at; if (!at) return "";
+  return !dvHere(d) || Date.now() / 1000 - at > 120 || asked === "older" || asked === "not_here" ? dvWhen(at) : "";
+}
 function dvWay(d) { return d.way === "usb" ? (d.wifi ? "Cable, Wi-Fi ready" : "Cable") : d.cable ? "Wi-Fi, cable ready" : "Wi-Fi"; }
 const DV_PLACE = { photos: "Photos", app_files: "App files", on_my_iphone: "On My iPhone", icloud_drive: "iCloud Drive" };
 function dvPlaces(d) {
@@ -2533,6 +2538,7 @@ function dvLine(d) {
 function dvRow(d, all, sel) {
   const here = dvHere(d), l = d.last || {}, more = [];
   if (here && l.free) more.push(dvGB(l.free) + " free"); if (here && l.battery != null) more.push(l.battery + " %");
+  const then = more.length ? dvThen(d) : ""; if (then) more.push(more.pop() + " · " + then);
   // Build 76 review (B76-17): two phones with the same name each show their ID, which the phone shows too.
   const twin = d.short_id && all.filter(x => dvName(x).toLowerCase() === dvName(d).toLowerCase()).length > 1;
   return `<button type="button" class="dvrow${d.pairing_id === sel ? " on" : ""}" data-pid="${esc(d.pairing_id)}"${d.pairing_id === sel ? ' aria-current="true"' : ""}><span class="dvpic${here || d.state === "pending" ? "" : " off"}">${phoneSvg(d.shape, 32, !here && d.state !== "pending")}</span><span class="dvtx"><b>${esc(dvName(d))}${twin ? ` <span class="tid">· ID ${esc(d.short_id)}</span>` : ""}</b><small><i class="dvdot${here ? " here" : ""}"></i>${esc(dvLine(d))}</small>${more.length ? `<small>${esc(more.join(", "))}</small>` : ""}</span>${d.text ? '<span class="dvnew" title="A text waits here"></span>' : ""}</button>`;
@@ -2569,9 +2575,9 @@ const DV_SVG = {
   away: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3.5 6 3.5 9s-.5 6-3.5 9c-3-3-3.5-6-3.5-9s.5-6 3.5-9z"/>'
 };
 const dvIcon = n => `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${DV_SVG[n]}</svg>`;
-const dvBtn = (act, label, cls = "gray", icon = "", why = "") => `<button type="button" class="btn ${cls}" data-act="${act}"${why ? ` disabled title="${esc(why)}"` : ""}>${icon}${label}</button>`;
+const dvBtn = (act, label, cls = "gray", icon = "", off = "") => `<button type="button" class="btn ${cls}" data-act="${act}"${off ? ` disabled title="${esc(off)}"` : ""}>${icon}${label}</button>`;
 function dvParts(d, asked, write) {
-  const kind = dvKind(d), name = esc(dvName(d)), here = dvHere(d), l = d.last || {}, off = !here && d.state !== "pending", at = l.at ? " · " + dvWhen(l.at) : "";
+  const kind = dvKind(d), name = esc(dvName(d)), here = dvHere(d), l = d.last || {}, off = !here && d.state !== "pending", then = dvThen(d, asked), at = then && " · " + then;
   const chip = d.state === "pending" ? "Asks to be trusted" : here ? (d.way === "usb" ? "Connected · Cable" : "Connected · Wi-Fi")
     : d.state !== "approved" ? DV_STATE[d.state](d) : d.paused ? "Disconnected here" : d.seen ? `Last seen ${dvWhen(d.seen)}${d.last_way ? (d.last_way === "usb" ? ", over the cable" : ", over Wi-Fi") : ""}` : "Not seen yet";
   const parts = [["hero", `<div class="dvhero"><span class="dvpic big${off ? " off" : ""}">${phoneSvg(d.shape, 56, off)}</span><div><h2>${name}</h2><div class="dvsub">${esc(d.title || "")}</div><span class="dvchip${here ? " here" : ""}">${esc(chip)}</span></div></div>`]];
@@ -2595,9 +2601,9 @@ function dvParts(d, asked, write) {
   const wifi = d.way === "wifi" ? ["In use", "ok"] : d.wifi ? [sw("way-wifi", "Switch"), ""] : ["Not ready", ""];
   const ways = here ? `<div><h3>Connection</h3>${dvLn(d.way === "usb" ? "<b>Cable</b>" : "Cable", ...cable, CONN_ICON.usb)}${dvLn(d.way === "wifi" ? "<b>Wi-Fi</b>" : "Wi-Fi", ...wifi, CONN_ICON.wifi)}${dvLn("Away", "Build 86", "", dvIcon("away"))}</div>` : "";
   const storage = dvStorage(d, off), details = dvDetails(d), places = dvPlaces(d);
-  const none = here && !l.at ? `<p class="dvp">${asked === "older" ? `Update NewExplorer on this ${kind} to see its storage and battery here.` : asked === "not_here" ? `This ${kind} didn't answer. It's asked again in a moment.` : `Asking the ${kind}…`}</p>` : "";
+  const none = here && (!l.at || then) ? `<p class="dvp">${asked === "older" ? `Update NewExplorer on this ${kind} to see its storage and battery here.` : asked === "not_here" ? `This ${kind} didn't answer. It's asked again in a moment.` : `Asking the ${kind}…`}</p>` : "";
   const shares = here && l.shares ? `<div><h3>Shares with this PC</h3><div>${esc(dvAnd(places) || "Nothing")}</div><small>You change it on the ${kind}.</small></div>` : "";
-  parts.push(["facts", `${none}<div class="dvtwo">${ways}${details ? `<div><h3>Details${off ? at : ""}</h3>${details}</div>` : ""}${storage ? `<div><h3>Storage${off ? at : ""}</h3>${storage}</div>` : ""}${shares}</div>`]);
+  parts.push(["facts", `${none}<div class="dvtwo">${ways}${details ? `<div><h3>Details${at}</h3>${details}</div>` : ""}${storage ? `<div><h3>Storage${at}</h3>${storage}</div>` : ""}${shares}</div>`]);
   parts.push(["may", `<label class="dvln dvmay"><span>Text in both directions<small>Off: no text can go between this PC and this ${kind}. On: only what somebody sends with a tap.</small></span><span class="sw"><input type="checkbox" data-word="clipboard"${may ? " checked" : ""} aria-label="Text in both directions"><span></span></span></label>`]);
   parts.push(["last", `<div class="dvend">${here || d.paused ? '<button type="button" class="dvred" data-act="revoke">Revoke trust</button>' : `<button type="button" class="dvred" data-act="remove">Remove this ${kind}</button>`}</div>`]);
   return parts;
@@ -2617,6 +2623,7 @@ function dvDraw() {
 }
 function trustRender(j) {
   DV.devs = j.devices || [];
+  for (const d of DV.devs) if (d.text && dvTaken.has(d.text.id)) { dvTake(d.pairing_id, d.text.id); d.text = null; }
   trustNote.hidden = !j.notice; trustNote.textContent = j.notice || "";
   const asks = DV.devs.filter(d => d.state === "pending" || d.text);
   navs.find(n => n.dataset.nav === "devices").classList.toggle("navnew", asks.length > 0);
@@ -2685,12 +2692,18 @@ dvPage.addEventListener("change", async e => {
   catch (err) { e.target.checked = !e.target.checked; fail(err, "Couldn't change that"); }
   finally { DV.busy = false; }
 });
-/* Text: Copy takes it only once Windows has it, so a Copy that fails loses nothing. */
+/* Text: Copy takes it only once Windows has it, so a Copy that fails loses nothing. Once Windows has it, it isn't shown or copied again,
+   and the engine is told so until it knows. */
+const dvTaken = new Set();
+async function dvTake(pid, id) {
+  dvTaken.add(id);
+  try { await api("/_nx_ui/clipboard/taken", { method: "POST", json: { pairing_id: pid, id } }); } catch (e) {}
+}
 async function dvCopy(d, id) {
   try {
     const { text } = await api("/_nx_ui/clipboard/copy", { method: "POST", json: { pairing_id: d.pairing_id, id } });
     await navigator.clipboard.writeText(text);
-    await api("/_nx_ui/clipboard/taken", { method: "POST", json: { pairing_id: d.pairing_id, id } });
+    await dvTake(d.pairing_id, id);
     toast("ok", "Copied"); sfx("copy");
   } catch (e) { fail(e, "Couldn't copy the text"); }
   trustLoad();
@@ -2701,7 +2714,15 @@ async function dvSend(d) {
   // The same text keeps its number until it has arrived, so a second try never shows it twice.
   if (!dvItem || dvItem.text !== text || dvItem.pid !== d.pairing_id) dvItem = { text, pid: d.pairing_id, id: [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, "0")).join("") };
   const b = dvPage.querySelector('[data-act="send"]'); if (b) b.disabled = true;
-  try { await api("/_nx_ui/clipboard/send", { method: "POST", json: { pairing_id: d.pairing_id, id: dvItem.id, text } }); dvItem = null; DV.write = ""; if (box) box.value = ""; dvDraw(); toast("ok", `Sent to ${dvName(d)}`); }
+  const item = dvItem;
+  try {
+    await api("/_nx_ui/clipboard/send", { method: "POST", json: { pairing_id: d.pairing_id, id: item.id, text } });
+    if (dvItem === item) dvItem = null;
+    // Only the text that has arrived goes. What was written meanwhile stays, here or for another phone.
+    const now = $("#dvText", dvPage);
+    if (DV.write === d.pairing_id && (!now || now.value === text)) { DV.write = ""; if (now) now.value = ""; }
+    dvDraw(); toast("ok", `Sent to ${dvName(d)}`);
+  }
   catch (e) { fail(e, "Couldn't send the text"); }
   finally { if (b) b.disabled = false; }
 }
@@ -2712,12 +2733,12 @@ async function dvSwitch(way) {
 }
 
 /* Home: the card of the phone in use shows its details, and every other one that is here gets a small card. */
-function homeFacts(d) {
-  const l = d.last || {}, places = dvPlaces(d);
+function homeFacts(d, asked) {
+  const l = d.last || {}, places = dvPlaces(d), then = dvThen(d, asked), at = then && " · " + then;
   const bar = (pct, cls) => `<div class="dvtrack"><i class="${cls}" style="width:${pct.toFixed(1)}%"></i></div>`;
   return [
-    l.total ? `<div><h3>Storage</h3><b class="dvmid">${dvGB(l.free)} free</b>${bar(Math.min(100, Math.max(0, (1 - (l.free || 0) / l.total) * 100)), "")}<small>of ${dvBox(d)}</small></div>` : "",
-    l.battery != null ? `<div><h3>Battery</h3><b class="dvmid">${l.battery} %</b>${bar(l.battery, "good")}<small>${l.charging ? "Charging" : "On battery"}</small></div>` : "",
+    l.total ? `<div><h3>Storage${at}</h3><b class="dvmid">${dvGB(l.free)} free</b>${bar(Math.min(100, Math.max(0, (1 - (l.free || 0) / l.total) * 100)), "")}<small>of ${dvBox(d)}</small></div>` : "",
+    l.battery != null ? `<div><h3>Battery${at}</h3><b class="dvmid">${l.battery} %</b>${bar(l.battery, "good")}<small>${l.charging ? "Charging" : "On battery"}</small></div>` : "",
     l.shares ? `<div><h3>Shares with this PC</h3><b class="dvmid">${places.length === 1 ? "1 place" : places.length + " places"}</b><small>${esc(places.join(", "))}</small></div>` : ""
   ].join("");
 }
@@ -2726,9 +2747,9 @@ let homeSig = "";
 function homeAgain() { homeSig = ""; homeDevices(); }
 function homeDevices() {
   const here = DV.devs.filter(dvHere), d = here.find(x => x.active), linked = conn === "wifi" || conn === "usb";
-  const sig = JSON.stringify([here, conn]); if (sig === homeSig) return; homeSig = sig;
+  const asked = d && DV.asked[d.pairing_id]?.said, sig = JSON.stringify([here, conn, asked, here.map(x => dvThen(x, x === d ? asked : ""))]); if (sig === homeSig) return; homeSig = sig;
   devName.textContent = d ? dvName(d) : "iPhone";
-  const facts = d && linked ? homeFacts(d) : "";
+  const facts = d && linked ? homeFacts(d, asked) : "";
   devFacts.hidden = !(d && linked); devFacts.innerHTML = d && linked ? `${facts}<div class="dvall"><button type="button" class="dvlink" data-pid="${esc(d.pairing_id)}">All details ›</button></div>` : "";
   if (d && d.last && d.last.at) { devPic.innerHTML = phoneSvg(d.shape, 62, !linked); if (linked) devNote.textContent = dvModel(d); } else { devPic.innerHTML = DEV_PIC; }
   homeOthers.innerHTML = here.filter(x => x !== d).map(x => `<section class="card dvmini"><span class="dvpic">${phoneSvg(x.shape, 40)}</span><div class="dvgrow"><b>${esc(dvName(x))}</b><small>${esc(dvModel(x))}</small><small><i class="dvdot here"></i>${esc(dvWay(x))}</small></div><button type="button" class="dvlink" data-pid="${esc(x.pairing_id)}">All details ›</button></section>`).join("");
@@ -3185,11 +3206,11 @@ async function compareFolders(p, o) {
   openTool(`Compare ${A} and ${B}`);
   let r; try { r = await api(`/_nx_ui/pc/compare?a=${q(p.path)}&b=${q(o.path)}`); } catch (e) { tlBody.innerHTML = ""; const d = document.createElement("div"); d.className = "empty"; d.textContent = why(e); tlBody.appendChild(d); return; }
   const ic = it => it.dir ? SVG.folder : badgeHTML(ext(it.rel));
-  const why = d => d.why === "kind" ? "A folder on one side, a file on the other" : d.why === "size" ? `${fmtSize(d.a_size)} in ${A}, ${fmtSize(d.b_size)} in ${B}` : `Modified ${fmtDate(d.a_mtime)} in ${A}, ${fmtDate(d.b_mtime)} in ${B}`;
+  const differs = d => d.why === "kind" ? "A folder on one side, a file on the other" : d.why === "size" ? `${fmtSize(d.a_size)} in ${A}, ${fmtSize(d.b_size)} in ${B}` : `Modified ${fmtDate(d.a_mtime)} in ${A}, ${fmtDate(d.b_mtime)} in ${B}`;
   const sec = (title, n, rows) => `<section class="tsec"><h4>${esc(title)} <span>${n}</span></h4>${rows || '<div class="meta tnone">None</div>'}</section>`;
   const c = r.counts;
   tlBody.innerHTML = `<div class="tsum">${c.only_a + c.only_b + r.differ.length === 0 ? "These folders match." : `${r.differ.length} different, ${c.only_a} only in ${esc(A)}, ${c.only_b} only in ${esc(B)}, ${c.same} the same.`}${r.truncated ? " These folders are very large, so not everything was compared." : ""}</div>`
-    + sec("Different", r.differ.length, r.differ.map(d => tlRow(ic(d), d.rel, why(d))).join(""))
+    + sec("Different", r.differ.length, r.differ.map(d => tlRow(ic(d), d.rel, differs(d))).join(""))
     + sec(`Only in ${A}`, c.only_a, r.only_a.map(i => tlRow(ic(i), i.rel, i.dir ? "Folder" : `${fmtSize(i.size)} · ${fmtDate(i.mtime)}`)).join(""))
     + sec(`Only in ${B}`, c.only_b, r.only_b.map(i => tlRow(ic(i), i.rel, i.dir ? "Folder" : `${fmtSize(i.size)} · ${fmtDate(i.mtime)}`)).join(""));
 }

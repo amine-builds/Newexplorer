@@ -172,6 +172,13 @@ pub struct DeviceView {
     pub system: String,
 }
 
+impl DeviceView {
+    /// Build 85: trusted, not disconnected here, and with this word.
+    pub fn may(&self, word: Word) -> bool {
+        self.state == PairState::Approved && !self.paused && self.allow.contains(&word)
+    }
+}
+
 /// What the iPhone is told about its own pairing.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PeerView {

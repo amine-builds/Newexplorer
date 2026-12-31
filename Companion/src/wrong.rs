@@ -478,6 +478,10 @@ fn sent_words(word: &str) -> &'static str {
     }
 }
 
+fn route_words(word: &str) -> &str {
+    match word { "usb" => "the cable", "companion_wifi" => "Wi-Fi to the PC", "smb" => "SMB", "sftp" => "SFTP", w => w }
+}
+
 fn icon_words(word: &str) -> String {
     match word {
         "usb" => "the cable's sign".into(),
@@ -488,7 +492,7 @@ fn icon_words(word: &str) -> String {
     }
 }
 
-/// With "Looks wrong": what both panes showed.
+/// With "Looks wrong": what the screen showed at the tap. The report can have been sent much later.
 fn panes(input: &Input) -> Option<String> {
     let s = &input.phone?.summary;
     let t = |k: &str| s.get(k).and_then(Value::as_str);
@@ -502,9 +506,18 @@ fn panes(input: &Input) -> Option<String> {
         let shown = [place_words(place), way_words(way)].into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(", ");
         out.push_str(&format!("- **{name}:** {}, with {}.\n", if shown.is_empty() { place } else { &shown }, icon_words(icon)));
     }
-    if out.is_empty() { return None; }
+    if out.is_empty() {
+        return (s.get("screen_missing").and_then(Value::as_bool) == Some(true)).then(|| "What the screen showed at the tap isn't known. The rest of this report is from later.\n".into());
+    }
+    if let Some(at) = s.get("screen_utc_ms").and_then(Value::as_u64) {
+        out.insert_str(0, &format!("The screen at the tap, {}:\n\n", date_time(at, input.offset_min)));
+    }
     if s.get("same_pc").and_then(Value::as_bool) == Some(true) {
         out.push_str(if ways.len() == 2 && ways[0] != ways[1] { "- **Both panes show the same PC, on two different ways.**\n" } else { "- Both panes show the same PC, on the same way.\n" });
+    }
+    if let Some(routes) = s.get("screen_routes").and_then(Value::as_array) {
+        let words = routes.iter().filter_map(Value::as_str).map(route_words).collect::<Vec<_>>().join(", ");
+        out.push_str(&format!("- **Connected then:** {}.\n", if words.is_empty() { "nothing" } else { &words }));
     }
     if let Some(n) = s.get("running_copies").and_then(Value::as_i64) { out.push_str(&format!("- **Copies running:** {n}.\n")); }
     Some(out)
@@ -734,6 +747,20 @@ mod tests {
         assert!(md.contains("- **Lower pane:** on the PC, over Wi-Fi, with the Wi-Fi sign."), "{md}");
         assert!(md.contains("**Both panes show the same PC, on two different ways.**") && md.contains("- **Copies running:** 0."), "{md}");
         assert!(!part.summary.contains_key("pane_a_name"));
+        assert!(!md.contains("at the tap"), "an app that doesn't say when: {md}");
+    }
+
+    /// The report went an hour after the tap: it says when the screen was like that, and doesn't take a later one for it.
+    #[test]
+    fn b85_looks_wrong_says_when_the_screen_was_like_that() {
+        let (md, part) = report(json!({ "sent_for": "looks_wrong", "screen_utc_ms": BASE, "screen_routes": ["usb", "companion_wifi"], "routes": [],
+            "pane_a_place": "pc", "pane_a_way": "usb", "pane_a_icon": "usb", "running_copies": 2 }), &[], &[]);
+        assert!(md.contains(&format!("The screen at the tap, {}:\n\n- **Upper pane:**", date_time(BASE, 60))), "{md}");
+        assert!(md.contains("- **Connected then:** the cable, Wi-Fi to the PC.\n- **Copies running:** 2."), "{md}");
+        assert_eq!(part.summary["screen_utc_ms"], json!(BASE));
+        let (md, part) = report(json!({ "sent_for": "looks_wrong", "screen_missing": true, "screen_routes": ["192.168.1.20"], "screen_utc_ms": "Holiday" }), &[], &[]);
+        assert!(md.contains("What the screen showed at the tap isn't known."), "{md}");
+        assert!(!part.summary.contains_key("screen_routes") && !part.summary.contains_key("screen_utc_ms"));
     }
 
     /// The 20 errors on purpose, with the rows that both apps write for them (`Tests/errors85.json`). The app's tests make the same
