@@ -6,6 +6,10 @@
 
 The published version is [2.0.81](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.81). Builds 72–80 were development snapshots after [2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71), and their changes are in 2.0.81. Use matching iPhone and Windows versions for paired features.
 
+### 2.0.86 (build 86)
+
+Development build. Not finished: **Away**, for opening the files of your PC away from home, is being prepared in both apps. It can't be turned on yet, and the PC accepts no connections from outside.
+
 ### 2.0.85 (build 85)
 
 Development build. Paired device testing is pending. Both the iPhone app and the Windows Companion have changes.
