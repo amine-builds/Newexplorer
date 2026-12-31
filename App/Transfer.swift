@@ -980,6 +980,8 @@ enum Transfer {
                     }
                 }
             }
+            // Build 86: from outside nothing on the PC is replaced.
+            if session.activeLink == .away { question?.replaceUnavailable = AwayWords.onlyLooks }
             if let question {
                 switch try await clash(hooks, question) {
                 case .replace:
@@ -1016,6 +1018,7 @@ enum Transfer {
             case .stop: throw TransferStopped()
             }
         }
+        if replacing, session.activeLink == .away { throw ExplorerError(AwayWords.onlyLooks, why: .refused) }
         // Fixed from here: the name and the revision the person approved are never refreshed.
         let approvedRevision = replacing ? approved : nil
         if !replacing { asked = nil }

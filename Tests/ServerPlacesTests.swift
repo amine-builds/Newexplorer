@@ -1442,7 +1442,7 @@ final class FATDisk: SMBBackend, @unchecked Sendable {
 final class PlainWebDAVServer: @unchecked Sendable {
     struct Item { var data: Data?; var date = 1_700_000_000.0; var version = 1 }
     struct Request { var method: String, path: String, headers: [String: String], body: Data }
-    enum Way { case status(Int, applies: Bool), hangsUp(applies: Bool), xml(String) }
+    enum Way { case status(Int, applies: Bool), hangsUp(applies: Bool), xml(String), sendsTo(String) }
     enum Versions { case strong, weak, none }
 
     private let listener: NWListener
@@ -1519,6 +1519,7 @@ final class PlainWebDAVServer: @unchecked Sendable {
                 if applies { _ = apply(request) }
                 return nil
             case let .xml(text)?: return Self.http(207, text)
+            case let .sendsTo(address)?: return Self.http(302, headers: ["Location: " + address])
             case nil: return apply(request)
             }
         }

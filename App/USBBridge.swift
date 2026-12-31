@@ -4231,13 +4231,15 @@ struct USBCompanionRouteSource: CompanionRouteSource {
             return try? await WebDAVSession.connect(url: found.0.urlString, link: .wifi, auth: found.1,
                                                     pinnedCertSHA256: found.0.pinnedCertSHA256, displayName: found.0.title)
         case .away:
-            return nil
+            // Build 86: a copy that has been let go on from outside, or that began there. Nothing here asks for Face ID.
+            guard Away.isBuilt, AwayLock.shared.holds, let server = await MainActor.run(body: { Self.trustedServer(peerID: peerID) }) else { return nil }
+            return try? await AwayWay.open(server)
         }
     }
 
-    /// Build 86: never, as long as this version can't go there.
+    /// Build 86: this iPhone has a key for it, and Away was open when the PC said so last.
     func isOpenFromOutside(_ peerID: String) async -> Bool {
-        guard Away.isBuilt else { return false }
+        guard Away.isBuilt, AwayDoors.shared.door(to: peerID) != nil else { return false }
         return await MainActor.run {
             guard let server = Self.trustedServer(peerID: peerID), let away = TrustedPCs.shared.record(for: server)?.away else { return false }
             return away.allowed && away.isOpen()

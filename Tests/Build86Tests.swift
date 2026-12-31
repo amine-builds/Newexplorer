@@ -369,6 +369,40 @@ final class Build86Tests: XCTestCase {
         XCTAssertEqual(away.dropped, [.wifi])
     }
 
+    /// An open folder that nothing uses goes home too, when the Wi-Fi there is back.
+    func testB86AnOpenFolderGoesHomeByItself() async throws {
+        let fake = FakeRoute(facts(.away)), busy = FakeRoute(facts(.away))
+        for one in [fake, busy] { one.offer(.wifi, facts(.wifi)) }
+        func item(_ one: FakeRoute, isBusy: Bool) -> CompanionTransportRouter.RouteSyncItem {
+            .init(router: router(), peerID: peer, isBusy: { isBusy }, activeLink: { one.link }, makeTarget: { one.target })
+        }
+        await CompanionTransportRouter.syncTargets([item(fake, isBusy: false), item(busy, isBusy: true)], cableReady: false, cablePeerID: nil)
+        XCTAssertEqual(fake.adopted, [.wifi])
+        XCTAssertEqual(busy.adopted, [], "a copy goes home between two pieces")
+    }
+
+    /// Mobile data after a Wi-Fi elsewhere: the way outside is made anew, without a question, and the missing pieces follow.
+    func testB86AnotherNetworkOutsideIsAShortBreak() async throws {
+        let fake = FakeRoute(facts(.away)), meter = fromHome()
+        meter.away?.answer(goOn: true)
+        var target = fake.target
+        target.mayBeHome = { false }
+        let going = Task { [target] in try await router().settle(target, meter: meter) }
+        try await Task.sleep(nanoseconds: 60_000_000)
+        fake.offer(.away, facts(.away))
+        try await going.value
+        XCTAssertEqual(fake.adopted, [.away])
+        XCTAssertFalse(meter.away?.isWaiting == true)
+        // Another run of NewExplorer Companion doesn't carry it on.
+        let other = FakeRoute(facts(.away))
+        var restarted = facts(.away)
+        restarted.rootStamp = "RUN-2"
+        other.offer(.away, restarted)
+        do { try await router().settle(other.target, meter: meter); XCTFail("another run") }
+        catch { XCTAssertEqual(error.localizedDescription, WebDAVSession.restartStoppedCopyMessage) }
+        XCTAssertEqual(other.adopted, [])
+    }
+
     func testB86TheWordsOfTheQuestion() {
         XCTAssertEqual(AwayWords.question(left: "640 MB"), "You left home, so the copy waits. 640 MB are still to copy. This may use mobile data.")
         XCTAssertEqual(AwayWords.question(left: nil), "You left home, so the copy waits. This may use mobile data.")

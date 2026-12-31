@@ -16,6 +16,8 @@ struct PCRow: Identifiable, Equatable {
     var tag: String?
     var cable = false
     var wifi = false
+    /// Build 86: a pane has it open from outside.
+    var away = false
     /// Wi-Fi was chosen by hand while the cable is in.
     var wantsWiFi = false
     /// Connect was pressed, and the Wi-Fi link is still at another PC (`LinkTurn`).
@@ -25,8 +27,11 @@ struct PCRow: Identifiable, Equatable {
 
     static let onlyCable = "cable"
     var id: String { fingerprint ?? server?.id ?? Self.onlyCable }
-    var here: Bool { cable || wifi }
-    var inUse: CompanionLink? { cable && !(wifi && wantsWiFi) ? .usb : wifi ? .wifi : nil }
+    /// It can be reached now, on any way.
+    var here: Bool { atHome || away }
+    /// Over the cable or Wi-Fi.
+    var atHome: Bool { cable || wifi }
+    var inUse: CompanionLink? { cable && !(wifi && wantsWiFi) ? .usb : wifi ? .wifi : away ? .away : nil }
     var trusted: Bool { record?.state == .trusted }
     /// Trusted, and nobody has pressed Disconnect.
     var open: Bool { trusted && record?.disconnected != true && record?.pcPaused != true }
@@ -41,7 +46,7 @@ struct PCRow: Identifiable, Equatable {
         case (true, true): way = wantsWiFi ? "Wi-Fi, cable ready" : "Cable, Wi-Fi ready"
         case (true, false): way = "Cable"
         case (false, true): way = "Wi-Fi"
-        case (false, false): way = ""
+        case (false, false): way = away ? "Away" : ""
         }
         switch record?.state {
         case .pending?: return "Waits for Approve on the PC"
@@ -59,6 +64,15 @@ struct PCRow: Identifiable, Equatable {
     /// " · today, 18:40", when the storage and the battery aren't of now. A PC whose page is open is asked every 30 seconds.
     func detailsFrom(now: Date = Date()) -> String {
         last.at.flatMap { here && now.timeIntervalSince($0) < 120 ? nil : " · " + DeviceWords.time($0, now: now) } ?? ""
+    }
+    /// The buttons and the words below them while the PC can't be reached at home (pictures 3 and 4). `shows`: open until then. `didntAnswer`:
+    /// the last try had no answer. `turnedAway`: the PC doesn't let this iPhone in, so only Connect is left.
+    enum Outside: Equatable { case nothing, shows(Date), didntAnswer, turnedAway }
+    func outside(built: Bool = Away.isBuilt, now: Date = Date()) -> Outside {
+        guard built, open, !here, server != nil, let away = record?.away, away.allowed else { return .nothing }
+        if away.turnedAway != nil { return .turnedAway }
+        guard record?.awayKey != nil, away.key != false, let until = away.until, until > now else { return .nothing }
+        return away.unanswered == nil ? .shows(until) : .didntAnswer
     }
     /// Connect is there for one that is away. One that has disconnected this iPhone itself is connected again there, and its page says so.
     var canConnect: Bool { !here && server != nil && trusted && (record?.pcPaused != true || record?.disconnected == true) }
@@ -81,9 +95,9 @@ struct PCRow: Identifiable, Equatable {
     func has(copyOf pc: String?) -> Bool { here && pc != nil && CompanionPeer.same(pc, pinned: fingerprint) }
 
     /// All of them. `cable`: the PC on the cable now. `link`: the saved PC that the Wi-Fi link goes to, while it is up. `panes`: the
-    /// PCs that a pane has open over Wi-Fi.
+    /// PCs that a pane has open over Wi-Fi. `away`: from outside.
     static func list(servers: [SavedWebDAVServer], records: [String: PCTrustRecord], cable: (fingerprint: String?, name: String)?, link: String?,
-                     panes: Set<String>, pages: [String: PCPages.Page], waiting: String? = nil, wantsWiFi: (String?) -> Bool) -> [PCRow] {
+                     panes: Set<String>, away: Set<String> = [], pages: [String: PCPages.Page], waiting: String? = nil, wantsWiFi: (String?) -> Bool) -> [PCRow] {
         var rows: [PCRow] = []
         // An older Companion doesn't say on the cable which PC it is.
         let unnamed = cable.flatMap { one in
@@ -96,6 +110,7 @@ struct PCRow: Identifiable, Equatable {
             var row = PCRow(server: server, fingerprint: fp, title: server.title)
             row.cable = cable.map { CompanionPeer.same($0.fingerprint, pinned: fp) || (unnamed != nil && unnamed == server.id) } ?? false
             row.wifi = link == server.id || (fp.map(panes.contains) ?? false)
+            row.away = fp.map(away.contains) ?? false
             row.wantsWiFi = wantsWiFi(fp)
             row.waits = waiting == server.id && !row.here
             row.record = fp.flatMap { records[$0] }
@@ -147,7 +162,8 @@ enum LinkTurn {
 final class MyDevices: ObservableObject {
     struct Page: Identifiable, Equatable { let id: String; var sendsText = false }
     struct Opening: Equatable {
-        enum What: Equatable { case pc(SavedWebDAVServer), cable, share(SavedShare), sftp(SavedSFTPServer), webdav(SavedWebDAVServer) }
+        /// `away`: from outside; `AwayOpening` has the connection.
+        enum What: Equatable { case pc(SavedWebDAVServer), away(SavedWebDAVServer), cable, share(SavedShare), sftp(SavedSFTPServer), webdav(SavedWebDAVServer) }
         /// "A" or "B".
         let pane: String
         let what: What
@@ -161,6 +177,8 @@ final class MyDevices: ObservableObject {
     let openings = PassthroughSubject<Opening, Never>()
     /// The PCs that a pane has open over Wi-Fi, by certificate. The main screen says it.
     var panes: () -> Set<String> = { [] }
+    /// The same from outside.
+    var panesAway: () -> Set<String> = { [] }
 
     /// Closes the pages, then the pane opens it with its own questions (a password, for example).
     func open(_ what: Opening.What, in pane: String) {
@@ -172,6 +190,12 @@ final class MyDevices: ObservableObject {
             if hadPage { try? await Task.sleep(nanoseconds: 600_000_000) }
             openings.send(Opening(pane: pane, what: what))
         }
+    }
+
+    /// "Open in pane A" and "Open in pane B" of a PC.
+    func openFiles(of row: PCRow, in pane: String) {
+        if row.inUse == .away { Task { await AwayOpening.shared.open(row, pane: pane) } }
+        else { open(row.server.map { .pc($0) } ?? .cable, in: pane) }
     }
 
     func rows(bridge: USBBridgeService = .shared) -> [PCRow] {
@@ -186,7 +210,7 @@ final class MyDevices: ObservableObject {
         return PCRow.list(servers: SavedWebDAVServers.shared.all, records: TrustedPCs.shared.records,
                    cable: bridge.usbOutboundReady ? bridge.connectedPeer.map { ($0.fingerprint, $0.pcName) } : nil,
                    link: link,
-                   panes: open, pages: PCPages.shared.pages, waiting: bridge.linkWaitsFor, wantsWiFi: { ChosenWay.shared.wantsWiFi($0) })
+                   panes: open, away: panesAway(), pages: PCPages.shared.pages, waiting: bridge.linkWaitsFor, wantsWiFi: { ChosenWay.shared.wantsWiFi($0) })
     }
 
     /// Writes down who is here. Called when something about the connections changes, and every 15 seconds while the app is in front.
@@ -226,6 +250,7 @@ extension USBBridgeService {
     /// For the details on a PC's page, over the way that is in use.
     func detailsSession(_ row: PCRow) async -> WebDAVSession? {
         if row.inUse == .usb { return await cableSession(to: row.fingerprint) }
+        if row.inUse == .away, let server = row.server, AwayLock.shared.holds { return try? await AwayWay.open(server) }
         guard row.inUse == .wifi, let server = row.server, let auth = SavedWebDAVServers.shared.auth(for: server) else { return nil }
         return await Self.connectWithin(8) {
             try await WebDAVSession.connect(url: server.urlString, link: .wifi, auth: auth, pinnedCertSHA256: server.pinnedCertSHA256,
@@ -242,5 +267,94 @@ extension USBBridgeService {
         // A cable that is in needs no choice: it counts first.
         let way: CompanionLink = usbOutboundReady && CompanionPeer.same(connectedPeer?.fingerprint, pinned: pc) ? .usb : .wifi
         return await WaySwitch.shared.choose(.init(pc: pc, link: way))
+    }
+}
+
+// MARK: - Build 86: Away on the page of a PC
+
+/// "Open it away from home": Face ID, then the way in, then the PC's folders in pane A. Only after a tap.
+@MainActor
+final class AwayOpening: ObservableObject {
+    static let shared = AwayOpening()
+    /// The PC that is being opened, by certificate.
+    @Published private(set) var opening: String?
+    /// What went wrong, when neither the row nor its colour says it.
+    @Published private(set) var problem: (pc: String, words: String)?
+    private var session: WebDAVSession?
+
+    func open(_ row: PCRow, pane: String = "A") async {
+        guard opening == nil, let server = row.server, let pc = row.fingerprint else { return }
+        problem = nil
+        let began = ProcessInfo.processInfo.systemUptime
+        do {
+            try await AwayLock.shared.open(byHand: true)
+            opening = pc
+            defer { opening = nil }
+            let session = try await AwayWay.open(server)
+            NXStep.ended(.connect, at: .pc(.away), began: began)
+            // What the PC says now is newer than what it said at home.
+            if let details = try? await session.deviceDetails() {
+                PCPages.shared.took(details, of: pc)
+                TrustedPCs.shared.heard(details.away, of: pc)
+            }
+            self.session = session
+            MyDevices.shared.open(.away(server), in: pane)
+        } catch {
+            let words = NXProblem.text(error, doing: .connect, at: .pc(.away))
+            if let no = error as? AwayWay.Refused {
+                TrustedPCs.shared.outside(no.isSure ? no.no : .noAnswer, of: pc)
+                // The row says that it didn't answer, and that isn't the whole truth here.
+                if no.no == .notLetIn, !no.isSure { problem = (pc, words) }
+            } else if !NXProblem.isStop(error) { problem = (pc, words) }
+        }
+    }
+
+    /// The pane takes the connection.
+    func take() -> WebDAVSession? {
+        defer { session = nil }
+        return session
+    }
+    func seen() { problem = nil }
+}
+
+extension USBBridgeService {
+    /// Says the steps for the key to this PC, over the cable or the Wi-Fi at home, with this iPhone's own grant.
+    func awayTalk(with pc: String) -> AwaySetUp.Talk {
+        final class Line { var session: WebDAVSession? }
+        let line = Line()
+        return { [weak self] step in
+            if line.session == nil { line.session = await self?.homeSession(to: pc) }
+            guard let session = line.session else {
+                throw ExplorerError("This PC can’t be reached at home now. Connect the cable, or join its Wi-Fi.", why: .cantConnect)
+            }
+            do { return try await session.awayKey(step) } catch {
+                session.disconnect()
+                line.session = nil
+                throw error
+            }
+        }
+    }
+
+    /// Never from outside.
+    private func homeSession(to pc: String) async -> WebDAVSession? {
+        if let cable = await cableSession(to: pc) { return cable }
+        guard WiFiStatus.shared.isOnWiFi, let server = wifiLinkCandidates.first(where: { PCRow.fingerprint(of: $0) == pc }),
+              let auth = SavedWebDAVServers.shared.auth(for: server),
+              let session = await Self.connectWithin(8, {
+                  try await WebDAVSession.connect(url: server.urlString, link: .wifi, auth: auth, pinnedCertSHA256: server.pinnedCertSHA256,
+                                                  displayName: server.title)
+              }) else { return nil }
+        guard CompanionPeer.same(session.capabilities.peerID, pinned: pc) else { session.disconnect(); return nil }
+        return session
+    }
+
+    /// "Turn off Away on this iPhone": the key goes at once. The PC is told now when it is here, and else at the next contact at home.
+    func turnOffAway(_ pc: String) {
+        TrustedPCs.shared.turnOffAway(pc)
+        Task { await tellAwayIsOff(pc) }
+    }
+    func tellAwayIsOff(_ pc: String) async {
+        guard TrustedPCs.shared.records[pc]?.awayIsOff == true, (try? await awayTalk(with: pc)(.turnOff)) != nil else { return }
+        TrustedPCs.shared.awayOffWasTold(to: pc)
     }
 }

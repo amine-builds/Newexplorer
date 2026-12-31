@@ -545,6 +545,7 @@ final class TransferCenter: ObservableObject {
                     self?.approvedRevision(for: name)
                 }, listings: listings, written: written, replaced: { replaced.add($0, $1) })
                 do {
+                    try await lookBefore(homes[item.id] ?? origin, move: move)
                     let moved = try await NXDiagnostics.$operation.withValue(operation) {
                         try await Transfer.run(item, from: homes[item.id] ?? origin, to: destination, move: move, hooks: hooks)
                     }
@@ -642,6 +643,7 @@ final class TransferCenter: ObservableObject {
                 maxWaitMs: endSnap.maxWaitMs,
                 facts: runFacts), id: operation)
             companionProgress = nil
+            AwayLock.shared.uses(self, false)
             running = false
             batchPause = .none
             isHeld = false
@@ -873,9 +875,26 @@ final class TransferCenter: ObservableObject {
     /// The answer, or "Go on now" later in the bar. A question that was closed without one means waiting.
     func goOnFromOutside(_ goOn: Bool) {
         guard isHeld else { return }
-        meter.away?.answer(goOn: goOn)
+        // Until Face ID has said yes, the copy waits.
+        meter.away?.answer(goOn: false)
         if prompt?.away != nil { prompt = nil }
         showProgress()
+        guard goOn, let away = meter.away else { return }
+        Task {
+            guard (try? await AwayLock.shared.open(byHand: true)) != nil, running, meter.away === away else { return }
+            AwayLock.shared.uses(self, true)
+            away.answer(goOn: true)
+            showProgress()
+        }
+    }
+
+    /// Build 86: before each item of a copy. From outside Face ID has to have said yes, and then the copy may end behind. Nothing is moved
+    /// away from the PC there, and that is said before anything is copied.
+    private func lookBefore(_ origin: Location, move: Bool) async throws {
+        guard activeRoutesProvider().contains(.away) else { return }
+        if move, case let .webdav(session, _) = origin, session.activeLink == .away { throw ExplorerError(AwayWords.onlyLooks, why: .refused) }
+        try await AwayLock.shared.open(byHand: true)
+        AwayLock.shared.uses(self, true)
     }
 
     private func approvedRevision(for name: String) -> String? {

@@ -143,7 +143,7 @@ struct PCTrustRecord: Codable, Equatable, Sendable {
     var name: String
     /// Empty for a Build 58-75 entry, which has no pairing.
     var pairingID: String
-    var state: PCTrustState { didSet { if state != .trusted { away = nil } } }
+    var state: PCTrustState { didSet { if state != .trusted { away = nil; awayKey = nil } } }
     /// "phone" (revoked on this iPhone) or "pc".
     var revokedBy: String? = nil
     /// Disconnect on this iPhone: trust stays, nothing is accepted from the PC and the link doesn't
@@ -154,6 +154,10 @@ struct PCTrustRecord: Codable, Equatable, Sendable {
     /// Build 86: what the PC said about Away. An optional field: a list that an earlier version has saved can be read, and one with a
     /// field that has to be there couldn't, so all PCs would be forgotten.
     var away: PCAway? = nil
+    /// Build 86: this iPhone's key for the PC's door.
+    var awayKey: AwayKey? = nil
+    /// Build 86: Away was turned off here, and the PC doesn't know it yet.
+    var awayIsOff: Bool? = nil
 
     /// Build 76 review (B76-17): "Cancel request" on a pairing the PC never approved.
     var cancelledRequest: Bool { revokedBy == "request" }
@@ -175,12 +179,24 @@ final class TrustedPCs: ObservableObject {
 
     private let defaults: UserDefaults
     private let keys: any TrustKeyStoring
+    /// Build 86: the keys for the doors.
+    let doorKeys: any AwayKeyStoring
+    private let doors: AwayDoors
     /// This iPhone's pairings, by the PC's fingerprint.
-    @Published private(set) var records: [String: PCTrustRecord] = [:]
+    @Published private(set) var records: [String: PCTrustRecord] = [:] {
+        didSet {
+            // Build 86: whatever ends it, a key that no PC has any more goes at once.
+            let left = Set(records.values.compactMap(\.awayKey?.number))
+            for number in Set(oldValue.values.compactMap(\.awayKey?.number)).subtracting(left) { doorKeys.remove(number) }
+        }
+    }
 
-    init(defaults: UserDefaults = .standard, keys: any TrustKeyStoring = TrustedPCs.keychain) {
+    init(defaults: UserDefaults = .standard, keys: any TrustKeyStoring = TrustedPCs.keychain, doorKeys: any AwayKeyStoring = AwayKeychain.shared,
+         doors: AwayDoors = .shared) {
         self.defaults = defaults
         self.keys = keys
+        self.doorKeys = doorKeys
+        self.doors = doors
         if let data = defaults.data(forKey: Self.listKey),
            let list = try? JSONDecoder().decode([PCTrustRecord].self, from: data) {
             for r in list { records[r.fingerprint] = r }
@@ -335,15 +351,63 @@ final class TrustedPCs: ObservableObject {
 
     /// Build 86: how Away stands, for the report.
     func awayWord(inUse: Bool, now: Date = Date()) -> String? {
-        AwayRow.reportWord(records.values.filter { $0.state == .trusted }.map { AwayRow($0.away, inUse: false, now: now) } + (inUse ? [.inUse(nil)] : []))
+        AwayRow.reportWord(records.values.filter { $0.state == .trusted }.map { AwayRow($0.away, hasKey: $0.awayKey != nil, inUse: false, now: now) }
+                           + (inUse ? [.inUse(nil)] : []))
     }
 
     /// Build 86: the PC has said how its Away stands. Nil: its Companion has none.
     func heard(_ away: PCAway?, of fingerprint: String) {
         guard var r = records[fingerprint], r.state == .trusted, r.away != away, away?.isOldNews(after: r.away) != true else { return }
         r.away = away
-        records[fingerprint] = r
+        // The PC has taken the word or the key away. An answer from just before "Allow" doesn't count.
+        if let key = r.awayKey, let away, !away.allowed || away.key == false, away.heard.timeIntervalSince(key.at) > 10 { r.awayKey = nil }
+        keep(r)
+    }
+
+    /// Build 86: a new key and its certificate. False when the PC isn't trusted any more.
+    func took(_ key: AwayKey, _ away: PCAway, of fingerprint: String) -> Bool {
+        guard var r = records[fingerprint], r.state == .trusted else { return false }
+        r.awayKey = key
+        r.away = away
+        r.awayIsOff = nil
+        keep(r)
+        return true
+    }
+
+    /// Build 86: "Turn off Away on this iPhone". At once, also outside; the PC is told when it is reached at home.
+    func turnOffAway(_ fingerprint: String) {
+        guard var r = records[fingerprint], r.awayKey != nil else { return }
+        r.awayKey = nil
+        r.awayIsOff = true
+        keep(r)
+    }
+    func awayOffWasTold(to fingerprint: String) {
+        guard var r = records[fingerprint], r.awayIsOff != nil else { return }
+        r.awayIsOff = nil
+        keep(r)
+    }
+
+    /// Build 86: a try from outside went wrong. What the PC says at its next answer counts more.
+    func outside(_ no: AwayWay.No, of fingerprint: String, now: Date = Date()) {
+        guard var r = records[fingerprint], r.away != nil else { return }
+        r.away?.unanswered = no == .notLetIn ? nil : now
+        r.away?.turnedAway = no == .notLetIn ? now : nil
+        keep(r)
+    }
+
+    private func keep(_ record: PCTrustRecord) {
+        records[record.fingerprint] = record
         save()
+        publishDoors()
+    }
+
+    private func publishDoors() {
+        var open: [String: AwayDoors.Door] = [:]
+        for r in records.values where r.state == .trusted && !r.disconnected && !r.pcPaused {
+            guard let key = r.awayKey else { continue }
+            open[r.fingerprint] = .init(certificate: key.certificate, address: r.away?.address, port: r.away?.port, pin: r.away?.door)
+        }
+        doors.set(open)
     }
 
     /// "Revoke trust" on this iPhone: at once, nothing more is accepted from the PC. The key is kept only
@@ -429,6 +493,7 @@ final class TrustedPCs: ObservableObject {
             if let g = TrustedPCGrants.valid(keys.get(account: r.grantAccount)) { grants[r.fingerprint] = g }
         }
         TrustedPCGrants.shared.set(grants)
+        publishDoors()
     }
 
     /// Build 76 review (B76-03): this iPhone's grant to the share of the PC with `fingerprint`, or nil.

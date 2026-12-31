@@ -5,7 +5,7 @@
 //! Behind the lock the same code serves as at home (`server.rs`), as `Road::Away`, so the one check decides what may be asked.
 //!
 //! The list of open connections and the word "closed" are under one lock. So nobody slips in while it closes.
-use std::io;
+use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, Weak};
@@ -310,7 +310,14 @@ fn greets(c: &mut ServerConnection, socket: &mut TcpStream, limit: Duration) -> 
         let done = if c.wants_write() { c.write_tls(socket).map(|_| ()) } else {
             match c.read_tls(socket) {
                 Ok(0) => return false,
-                Ok(_) => c.process_new_packets().map(|_| ()).map_err(io::Error::other),
+                Ok(_) => match c.process_new_packets() {
+                    Ok(_) => Ok(()),
+                    Err(e) => {
+                        let _ = c.write_tls(socket);
+                        if matches!(e, Error::InvalidCertificate(_)) { hears_the_no(socket, until.saturating_duration_since(Instant::now())); }
+                        return false;
+                    }
+                },
                 Err(e) => Err(e),
             }
         };
@@ -320,6 +327,18 @@ fn greets(c: &mut ServerConnection, socket: &mut TcpStream, limit: Duration) -> 
         }
     }
     socket.set_read_timeout(Some(QUIET)).is_ok() && socket.set_write_timeout(Some(QUIET)).is_ok()
+}
+
+/// An iPhone whose key counts no more is told so by the lock, and its app says it in words. It sends its first request together with the
+/// key, and a connection that is closed over bytes that nobody has read can lose what was said last. So they are taken and thrown away,
+/// for one second at most. Its place at the door is still counted meanwhile.
+fn hears_the_no(socket: &mut TcpStream, left: Duration) {
+    let (until, mut junk) = (Instant::now() + left.min(Duration::from_secs(1)), [0u8; 4096]);
+    let _ = socket.shutdown(Shutdown::Write);
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || socket.set_read_timeout(Some(left)).is_err() || !matches!(socket.read(&mut junk), Ok(n) if n > 0) { return; }
+    }
 }
 
 #[cfg(test)]

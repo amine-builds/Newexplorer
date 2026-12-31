@@ -277,6 +277,25 @@ fn b86_only_the_key_of_an_allowed_iphone_opens_the_door() {
     assert!(ask(&mut other, "GET", "/a.txt", &grant, &[], b"").is_err());
 }
 
+/// The app has words for it: "This PC doesn't let this iPhone in any more". So the no has to arrive, also when a request came with the key.
+#[test]
+fn b86_an_iphone_whose_key_was_taken_away_hears_the_no() {
+    let mut h = Home::new("no");
+    let (grant, mine) = h.let_in(A);
+    h.phones.change_word("deny", A, "away").unwrap();
+    h.open();
+    for n in 0..40 {
+        let mut line = h.visit(&mine).unwrap();
+        // The greeting first, then the request behind it at once, as iOS does.
+        while line.conn.is_handshaking() { line.conn.complete_io(&mut line.sock).unwrap(); }
+        for _ in 0..n % 4 { let _ = line.write_all(head("GET", "/a.txt", &grant, &[], 0).as_bytes()); }
+        let t = Instant::now();
+        let no = answer(&mut line).unwrap_err();
+        assert!(no.to_string().contains("AccessDenied"), "{n}: {no:?}");
+        assert!(t.elapsed() < Duration::from_millis(900), "{n}: it doesn't wait for anything: {:?}", t.elapsed());
+    }
+}
+
 /// The door gives nothing that a second visit could use without the key, and says nothing about who it is.
 #[test]
 fn b86_the_door_remembers_no_visit_and_names_nobody() {

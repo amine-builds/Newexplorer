@@ -375,9 +375,12 @@ private final class WebDAVSessionDelegate: NSObject, URLSessionDelegate, URLSess
     private var lastChallenge: WebDAVCertificateChallenge?
     private var uploadProgressHandlers: [Int: @Sendable (Int64, Int64) -> Void] = [:]
     private var streamDownloads: [Int: StreamingDownloadState] = [:]
+    /// Build 86: from outside, the door's own certificate counts here, and it gets the iPhone's key.
+    private let pass: AwayPass?
 
-    init(pinnedCertSHA256: String?) {
-        self.pinnedCertSHA256 = pinnedCertSHA256?.uppercased()
+    init(pinnedCertSHA256: String?, pass: AwayPass? = nil) {
+        self.pinnedCertSHA256 = pass?.pin ?? pinnedCertSHA256?.uppercased()
+        self.pass = pass
     }
 
     func consumeCertificateChallenge() -> WebDAVCertificateChallenge? {
@@ -404,6 +407,13 @@ private final class WebDAVSessionDelegate: NSObject, URLSessionDelegate, URLSess
                     totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
         let handler = lock.withLock { uploadProgressHandlers[task.taskIdentifier] }
         handler?(totalBytesSent, totalBytesExpectedToSend)
+    }
+
+    /// Build 86: a server at home, or an encrypted one, can send the app on to another address. Not without encryption into the internet:
+    /// then this answer of the server is the last one (`httpError` says why).
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(PlainHTTP.mayGo(to: request.url) ? request : nil)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
@@ -434,6 +444,10 @@ private final class WebDAVSessionDelegate: NSObject, URLSessionDelegate, URLSess
     }
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
+        if let pass, challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodClientCertificate {
+            pass.isShown()
+            return (.useCredential, URLCredential(identity: pass.identity, certificates: nil, persistence: .forSession))
+        }
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
               let trust = challenge.protectionSpace.serverTrust else {
             return (.performDefaultHandling, nil)
@@ -590,7 +604,14 @@ final class SavedWebDAVServers: ObservableObject {
     }
 
     func match(_ session: WebDAVSession) -> SavedWebDAVServer? {
-        all.first {
+        // Build 86: from outside a PC has another address. It is the same saved PC all the same.
+        if session.link == .away {
+            return all.first {
+                $0.isCompanion && CompanionPeer.same(session.capabilities.peerID, pinned: $0.pinnedCertSHA256)
+                    && WebDAVSession.samePath(URL(string: $0.urlString)?.path ?? "/", session.basePath)
+            }
+        }
+        return all.first {
             $0.urlString.caseInsensitiveCompare(session.baseURLString) == .orderedSame
                 && $0.authKind == session.auth.kind
                 && $0.username.caseInsensitiveCompare(session.auth.username) == .orderedSame
@@ -964,11 +985,14 @@ final class WebDAVSession: @unchecked Sendable {
     let router: CompanionTransportRouter?
     /// Build 84: the way that this session itself was opened on, said by whoever opened it.
     let link: CompanionLink
+    /// Build 86: only from outside. `pinnedCertSHA256` is then the certificate of the PC, which has said behind the door who it is.
+    private let pass: AwayPass?
 
     private init(baseURL: URL, baseURLString: String, link: CompanionLink, auth: WebDAVAuth,
                  pinnedCertSHA256: String?, displayName: String,
                  capabilities: WebDAVCapabilities, urlSession: URLSession,
-                 delegate: WebDAVSessionDelegate) {
+                 delegate: WebDAVSessionDelegate, pass: AwayPass?) {
+        self.pass = pass
         self.baseURL = baseURL
         self.baseURLString = baseURLString
         self.basePath = Self.normalizePath(baseURL.path)
@@ -1117,8 +1141,9 @@ final class WebDAVSession: @unchecked Sendable {
 
     /// Over Wi-Fi: a small request that tells NewExplorer Companion this iPhone still shows the PC,
     /// so the PC's "Your iPhone is browsing this PC" stays steady. Not sent over the USB cable.
+    /// Build 86: from outside it never makes Face ID ask.
     func companionPing() async {
-        guard capabilities.isCompanion, link != .usb else { return }
+        guard capabilities.isCompanion, link != .usb, activeLink != .away || AwayLock.shared.holds else { return }
         let req = makeRequest(url: companionAPIURL("caps"), method: "GET", timeout: 5, withMark: false)
         _ = try? await sendData(req, refreshRoot: false)
     }
@@ -1295,6 +1320,7 @@ final class WebDAVSession: @unchecked Sendable {
             let targetURL = via?.baseURLString ?? baseURLString
             let targetAuth = via?.auth ?? auth
             let targetPin = via?.pinnedCertSHA256 ?? pinnedCertSHA256
+            let targetPass = (via ?? self).pass
             let targetTitle = displayName
             // The way of the session that asks, not a new guess.
             let targetLink = (via ?? self).link
@@ -1307,7 +1333,8 @@ final class WebDAVSession: @unchecked Sendable {
                     link: targetLink,
                     auth: targetAuth,
                     pinnedCertSHA256: targetPin,
-                    displayName: targetTitle
+                    displayName: targetTitle,
+                    pass: targetPass
                 ) else { return nil }
                 defer { probe.disconnect() }
                 guard probe.baseURLString.caseInsensitiveCompare(targetURL) == .orderedSame,
@@ -1369,15 +1396,24 @@ final class WebDAVSession: @unchecked Sendable {
     }
 
     /// No request goes into a cable that has no live connection (Rule 3 of Build 83 review repair 1).
-    private func ensureActiveCableIsAlive() throws {
-        if activeLink == .usb, CompanionTransportRouter.source?.cableIsOut(for: capabilities.peerID, entrance: cableEntrance) == true {
-            throw URLError(.networkConnectionLost)
+    /// Build 86: from outside only while the iPhone has its key and Face ID has said yes, and only to look and to copy.
+    private func ensureWayIsOpen(_ req: URLRequest) async throws {
+        switch activeLink {
+        case .usb:
+            if CompanionTransportRouter.source?.cableIsOut(for: capabilities.peerID, entrance: cableEntrance) == true {
+                throw URLError(.networkConnectionLost)
+            }
+        case .wifi: break
+        case .away:
+            guard AwayDoors.shared.door(to: capabilities.peerID) != nil else { throw ExplorerError(AwayWords.isOff, why: .notTrusted) }
+            guard !AwayWay.changes(req) else { throw ExplorerError(AwayWords.onlyLooks, status: 403, why: .refused) }
+            try await AwayLock.shared.open()
         }
     }
 
     private func sendDataOnce(_ req: URLRequest, meter: TransferMeter? = nil,
                               onBytesReceived: ((Int64) -> Void)? = nil) async throws -> (Data, HTTPURLResponse) {
-        try ensureActiveCableIsAlive()
+        try await ensureWayIsOpen(req)
         let taskHolder = TaskBox<URLSessionDataTask>()
         let cancelWatcher = TaskBox<Task<Void, Never>>()
         return try await withTaskCancellationHandler {
@@ -1438,7 +1474,7 @@ final class WebDAVSession: @unchecked Sendable {
     }
 
     private func sendUploadChunk(_ req: URLRequest, body: Data) async throws -> (Data, HTTPURLResponse) {
-        try ensureActiveCableIsAlive()
+        try await ensureWayIsOpen(req)
         let taskHolder = TaskBox<URLSessionUploadTask>()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -1784,6 +1820,8 @@ final class WebDAVSession: @unchecked Sendable {
         }
         let status = response.statusCode
         switch status {
+        case 300...399 where !PlainHTTP.mayGo(to: response.value(forHTTPHeaderField: "Location").flatMap { URL(string: $0, relativeTo: response.url) }):
+            return ExplorerError(PlainHTTP.refusedRedirect, status: status, why: .refused)
         case 401:
             // B76-03: the PC no longer takes this iPhone's grant (revoked, disconnected or replaced there):
             // ask it how the pairing stands, so Trust this PC shows it.
@@ -1822,13 +1860,20 @@ final class WebDAVSession: @unchecked Sendable {
 
     static func connect(url rawURL: String, link: CompanionLink, auth: WebDAVAuth,
                         pinnedCertSHA256: String? = nil,
-                        displayName: String? = nil) async throws -> WebDAVSession {
+                        displayName: String? = nil, pass: AwayPass? = nil) async throws -> WebDAVSession {
         let (canonicalURL, canonicalString) = try canonicalBaseURL(rawURL)
+        // Build 86: every session begins here, so nothing goes unencrypted into the internet, whatever Info.plist allows.
+        guard PlainHTTP.mayGo(to: canonicalURL) else { throw ExplorerError(PlainHTTP.refused, why: .refused) }
         #if DEBUG
         try DebugScreens.certificate(for: canonicalString)
         #endif
-        let delegate = WebDAVSessionDelegate(pinnedCertSHA256: pinnedCertSHA256)
+        // Build 86: nothing goes from outside without the key, and with it only to the door that it belongs to.
+        guard (link == .away) == (pass != nil), pass == nil || canonicalURL.scheme == "https" else {
+            throw ExplorerError(AwayWords.isOff, why: .notTrusted)
+        }
+        let delegate = WebDAVSessionDelegate(pinnedCertSHA256: pinnedCertSHA256, pass: pass)
         let cfg = URLSessionConfiguration.ephemeral
+        if pass != nil { cfg.tlsMinimumSupportedProtocolVersion = .TLSv13 }
         cfg.timeoutIntervalForRequest = 60
         cfg.timeoutIntervalForResource = 86400
         cfg.httpMaximumConnectionsPerHost = 8
@@ -1871,7 +1916,7 @@ final class WebDAVSession: @unchecked Sendable {
             secure.scheme = "https"
             guard let secureURL = secure.url else { throw ExplorerError("Enter a valid WebDAV URL.") }
             return try await connect(url: secureURL.absoluteString, link: link, auth: auth,
-                                     pinnedCertSHA256: pinnedCertSHA256, displayName: displayName)
+                                     pinnedCertSHA256: pinnedCertSHA256, displayName: displayName, pass: pass)
         }
 
         let acceptRanges = (optResp.value(forHTTPHeaderField: "Accept-Ranges") ?? "").lowercased()
@@ -1970,6 +2015,12 @@ final class WebDAVSession: @unchecked Sendable {
             }
         }
 
+        // Build 86: the door has shown its certificate. Behind it the PC says which one it is, and only the one of this pairing counts.
+        if pass != nil, !caps.isCompanion || !CompanionPeer.same(caps.peerID, pinned: pinnedCertSHA256) {
+            urlSession.invalidateAndCancel()
+            throw ExplorerError(CompanionTransportRouter.refusedMessage, why: .otherKey)
+        }
+
         let resolvedTitle: String = {
             if let d = displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !d.isEmpty { return d }
             if let host = caps.serverHostname, let root = caps.rootName { return "\(host)/\(root)" }
@@ -1989,7 +2040,8 @@ final class WebDAVSession: @unchecked Sendable {
             displayName: resolvedTitle,
             capabilities: caps,
             urlSession: urlSession,
-            delegate: delegate
+            delegate: delegate,
+            pass: pass
         )
     }
 
@@ -2250,6 +2302,16 @@ final class WebDAVSession: @unchecked Sendable {
         let (data, http) = try await sendData(req)
         guard http.statusCode == 200 else { throw Self.httpError(for: http, data: data) }
         return data
+    }
+
+    /// Build 86: one step on the way to this iPhone's key for the PC's door. Only at home; from outside the PC refuses it.
+    func awayKey(_ step: AwayKeyStep) async throws -> AwayKeyAnswer {
+        var req = makeRequest(url: companionAPIURL(step.path), method: step.method, timeout: 8, withMark: false)
+        if let number = step.number { req.setValue(number, forHTTPHeaderField: "X-NX-Item") }
+        if case let .ask(_, key) = step { req.setValue(key, forHTTPHeaderField: "X-NX-Away-Key") }
+        let (data, http) = try await sendData(req, refreshRoot: false)
+        guard http.statusCode == 200, let answer = AwayKeyAnswer(data) else { throw ExplorerError(AwayWords.tryAgain, status: http.statusCode, why: .refused) }
+        return answer
     }
 
     /// Build 85: what the PC says of itself. Nil: an older Companion, or one that doesn't trust this iPhone (any more).
@@ -3215,7 +3277,7 @@ final class WebDAVSession: @unchecked Sendable {
                                 hashBytes: Bool = false,
                                 task taskHolder: TaskBox<URLSessionDataTask>,
                                 state stateHolder: TaskBox<StreamingDownloadState>) async throws -> (HTTPURLResponse, Int64) {
-        try ensureActiveCableIsAlive()
+        try await ensureWayIsOpen(req)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(HTTPURLResponse, Int64), Error>) in
                 let created: URLSessionDataTask? = sessionLock.withLock {
@@ -3733,7 +3795,7 @@ final class WebDAVSession: @unchecked Sendable {
                                   meter: TransferMeter?,
                                   stopped: (@Sendable (Int64?) -> Void)? = nil,
                                   onSent: @escaping @Sendable (Int64) -> Void) async throws -> (Data, HTTPURLResponse) {
-        try ensureActiveCableIsAlive()
+        try await ensureWayIsOpen(request)
         let taskHolder = TaskBox<URLSessionUploadTask>()
         let cancelWatcher = TaskBox<Task<Void, Never>>()
         return try await withTaskCancellationHandler {

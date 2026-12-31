@@ -1273,6 +1273,13 @@ struct ExplorerView: View {
         return Set(openCompanionSessions().filter { $0.activeLink == .wifi }.compactMap { CompanionPeer.normalized($0.capabilities.peerID) })
     }
 
+    /// Build 86: the same for the way in from outside. What nobody may use any more isn't open.
+    private func pcsFromOutside() -> Set<String> {
+        guard Away.isBuilt else { return [] }
+        return Set(openCompanionSessions().filter { $0.activeLink == .away }.compactMap { CompanionPeer.normalized($0.capabilities.peerID) }
+            .filter { AwayDoors.shared.door(to: $0) != nil })
+    }
+
     /// Build 76 (NX076-08): the device each open pane reaches, for the connection details. Only reads.
     private func connectionPanePeers() -> [(ConnectionRoute, String)] {
         _ = routeRevision
@@ -1511,10 +1518,10 @@ struct ExplorerView: View {
         .modifier(StepHooks(scenePhase: scenePhase, tab: activeTab, pages: openPages))
         // Build 83 (review repair 2): move open PC folders onto the cable as soon as it is ready, and back when out.
         .modifier(RouteSyncHooks(bridge: usbBridge, transfersMoving: transfers.moving, panesStarted: panesStarted,
-                                 sessionIDs: openCompanionSessions().map(ObjectIdentifier.init),
+                                 sessionIDs: openCompanionSessions().map(ObjectIdentifier.init), fromOutside: !pcsFromOutside().isEmpty,
                                  sync: { syncOpenPCFolders() }))
         // Build 85: the panel, the page of a PC, and which PC is here.
-        .modifier(MyDevicesHost(scenePhase: scenePhase, panes: { pcsInPanes() }, show: { if tabMode { activeTab = $0 == "B" ? 1 : 0 } }))
+        .modifier(MyDevicesHost(scenePhase: scenePhase, panes: { pcsInPanes() }, panesAway: { pcsFromOutside() }, show: { if tabMode { activeTab = $0 == "B" ? 1 : 0 } }))
         // A Shortcut or Siri asked to open a favorite location: it opens in the pane in front once the panes are ready.
         .onChange(of: panesStarted) { _, _ in openShortcutRequest() }
         .onChange(of: shortcuts.favorite) { _, _ in openShortcutRequest() }
@@ -2402,13 +2409,17 @@ private struct RouteSyncHooks: ViewModifier {
     let transfersMoving: Bool
     let panesStarted: Bool
     let sessionIDs: [ObjectIdentifier]
+    /// Build 86: a pane has a PC open from outside.
+    let fromOutside: Bool
     let sync: () -> Void
 
-    init(bridge: USBBridgeService, transfersMoving: Bool, panesStarted: Bool, sessionIDs: [ObjectIdentifier], sync: @escaping () -> Void) {
+    init(bridge: USBBridgeService, transfersMoving: Bool, panesStarted: Bool, sessionIDs: [ObjectIdentifier], fromOutside: Bool,
+         sync: @escaping () -> Void) {
         self.bridge = bridge
         self.transfersMoving = transfersMoving
         self.panesStarted = panesStarted
         self.sessionIDs = sessionIDs
+        self.fromOutside = fromOutside
         self.sync = sync
     }
 
@@ -2417,6 +2428,8 @@ private struct RouteSyncHooks: ViewModifier {
             .onChange(of: ways.switched) { _, _ in sync() }
             .onChange(of: bridge.usbOutboundReady) { _, _ in sync() }
             .onChange(of: bridge.connectedPeer?.fingerprint) { _, _ in sync() }
+            // Build 86: at home again, a folder that was opened from outside goes over to the Wi-Fi by itself.
+            .onChange(of: bridge.wifiOutboundReady) { _, ready in if ready, fromOutside { sync() } }
             .onChange(of: panesStarted) { _, ready in if ready { sync() } }
             .onChange(of: transfersMoving) { _, moving in if !moving { sync() } }
             .onChange(of: sessionIDs) { _, _ in if bridge.usbOutboundReady { sync() } }
@@ -2747,6 +2760,9 @@ struct PaneView: View {
     private func opens(_ what: MyDevices.Opening.What) {
         switch what {
         case let .pc(item), let .webdav(item): connectSavedWebDAV(item)
+        case .away:
+            // Build 86: the page of the PC has made the connection already.
+            NXDiagnostics.asOne { Task { if let session = AwayOpening.shared.take() { await pane.open(.webdav(session, "/")) } } }
         case let .share(item): connectSaved(item)
         case let .sftp(item): connectSavedSFTP(item)
         case .cable:

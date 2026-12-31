@@ -57,8 +57,9 @@ struct MyDevicesHost: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var frontSince = ProcessInfo.processInfo.systemUptime
     let scenePhase: ScenePhase
-    /// The PCs that a pane has open over Wi-Fi.
+    /// The PCs that a pane has open over Wi-Fi, and from outside.
     let panes: () -> Set<String>
+    let panesAway: () -> Set<String>
     /// Brings the pane to the front that is going to open something.
     let show: (String) -> Void
 
@@ -68,7 +69,10 @@ struct MyDevicesHost: ViewModifier {
             .fullScreenCover(item: $devices.page) { page in
                 DevicePage(id: page.id, sendsText: page.sendsText).accentOnEveryPage()
             }
-            .onAppear { devices.panes = panes }
+            .onAppear {
+                devices.panes = panes
+                devices.panesAway = panesAway
+            }
             .onReceive(devices.openings) { show($0.pane) }
             .onChange(of: bridge.usbOutboundReady || bridge.wifiOutboundReady, initial: true) { was, ready in
                 devices.note()
@@ -81,7 +85,11 @@ struct MyDevicesHost: ViewModifier {
                 if !ready { ChosenWay.shared.cableIsOut() }
                 devices.note()
             }
-            .onChange(of: scenePhase, initial: true) { _, phase in if phase == .active { frontSince = ProcessInfo.processInfo.systemUptime } }
+            .onChange(of: scenePhase, initial: true) { _, phase in
+                if phase == .active { frontSince = ProcessInfo.processInfo.systemUptime }
+                // Build 86: Face ID's own window makes the app only inactive.
+                if phase == .active { AwayLock.shared.cameBack() } else if phase == .background { AwayLock.shared.wentBehind() }
+            }
             .onChange(of: ways.switched) { _, _ in devices.note() }
             .sensoryFeedback(.error, trigger: ways.failures)
             .sensoryFeedback(.success, trigger: ways.switched)
@@ -259,10 +267,10 @@ struct MyDevicesPanel: View {
         .accessibilityIdentifier("device-row")
         // The short menu.
         .contextMenu {
-            OpenInPane { devices.open(row.server.map { .pc($0) } ?? .cable, in: $0) }
+            OpenInPane { devices.openFiles(of: row, in: $0) }
             if row.open {
                 if row.here {
-                    Button("Send text", systemImage: "doc.on.clipboard") { devices.page = .init(id: row.id, sendsText: true) }
+                    if row.atHome { Button("Send text", systemImage: "doc.on.clipboard") { devices.page = .init(id: row.id, sendsText: true) } }
                     if let server = row.server {
                         Button("Disconnect", systemImage: "power") { bridge.setTrustDisconnected(true, for: server) }
                     }
@@ -362,6 +370,8 @@ struct DevicePage: View {
     @ObservedObject private var servers = SavedWebDAVServers.shared
     @ObservedObject private var ways = WaySwitch.shared
     @ObservedObject private var texts = TextsFromPCs.shared
+    @ObservedObject private var outside = AwayOpening.shared
+    @ObservedObject private var setUp = AwaySetUp.shared
 
     private enum Answer { case none, came, older }
     @State private var answer = Answer.none
@@ -370,6 +380,7 @@ struct DevicePage: View {
     @State private var connecting = false
     @State private var asksToRevoke = false
     @State private var asksToRemove = false
+    @State private var asksToTurnOff = false
     @State private var writes = false
 
     private var row: PCRow? { devices.rows(bridge: bridge).first { $0.id == id } }
@@ -391,6 +402,10 @@ struct DevicePage: View {
         .accessibilityIdentifier("device-page")
         .onAppear { if sendsText { writes = true } }
         .task { await bridge.syncTrust() }
+        .onDisappear {
+            outside.seen()
+            setUp.seen(id)
+        }
     }
 
     private func page(_ row: PCRow) -> some View {
@@ -401,7 +416,9 @@ struct DevicePage: View {
             }
             if !row.open { Section { trustState(row) } }
             Group {
-                if isMissing(row) {
+                if row.outside() != .nothing || isOpening(row) {
+                    Section { buttonsOutside(row) } footer: { footerOutside(row) }
+                } else if isMissing(row) {
                     // Build 85: the note stands under its row, not in it. The round corner of the row cut off a letter of its second line.
                     Section { buttons(row) } footer: { notFound(row) }
                 } else {
@@ -448,8 +465,13 @@ struct DevicePage: View {
                 Text(row.titleWithTag).font(.title2.weight(.bold)).fixedSize(horizontal: false, vertical: true)
                 if let model = row.last.details?.modelWords { Text(model).font(.subheadline).foregroundStyle(.secondary) }
                 HStack(spacing: 6) {
-                    Dot(on: row.here && row.open)
-                    Text(stateWords(row)).font(.subheadline.weight(.semibold)).foregroundStyle(row.here && row.open ? Seaglass.green : .secondary)
+                    if isOpening(row) {
+                        Circle().fill(Seaglass.accent).frame(width: 8, height: 8).accessibilityHidden(true)
+                        Text(AwayWords.connecting).font(.subheadline.weight(.semibold)).foregroundStyle(Seaglass.accent)
+                    } else {
+                        Dot(on: row.here && row.open)
+                        Text(stateWords(row)).font(.subheadline.weight(.semibold)).foregroundStyle(row.here && row.open ? Seaglass.green : .secondary)
+                    }
                 }
             }
             Spacer(minLength: 0)
@@ -460,7 +482,58 @@ struct DevicePage: View {
 
     private func stateWords(_ row: PCRow) -> String {
         guard row.open, let way = row.inUse else { return row.line() }
-        return way == .usb ? "Connected over the cable" : "Connected over Wi-Fi"
+        switch way {
+        case .usb: return "Connected over the cable"
+        case .wifi: return "Connected over Wi-Fi"
+        case .away: return "Connected away from home"
+        }
+    }
+
+    // MARK: Build 86: from outside
+
+    private func isOpening(_ row: PCRow) -> Bool { outside.opening != nil && outside.opening == row.fingerprint }
+
+    /// Nothing answers at home, and Away was open when the PC said so last. The big one goes in from outside, the small one looks at home.
+    @ViewBuilder private func buttonsOutside(_ row: PCRow) -> some View {
+        let now = row.outside(), connects = Button { connect(row) } label: {
+            BigButton(title: connecting ? "Connecting…" : "Connect", symbol: "power", filled: now == .turnedAway)
+        }
+        .disabled(connecting || ways.trying != nil)
+        .accessibilityIdentifier("pc-trust-disconnect")
+        HStack(spacing: 10) {
+            if isOpening(row) {
+                BigButton(title: "Connecting…", symbol: nil, filled: true).disabled(true)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("device-away-connecting")
+            } else {
+                if now != .turnedAway {
+                    Button { Task { await outside.open(row) } } label: {
+                        BigButton(title: now == .didntAnswer ? AwayWords.again : AwayWords.open, symbol: "globe", filled: true)
+                    }
+                    .disabled(connecting)
+                    .layoutPriority(1)
+                    .accessibilityIdentifier("device-away-open")
+                }
+                connects.frame(maxWidth: now == .turnedAway ? .infinity : 110)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func footerOutside(_ row: PCRow) -> some View {
+        let (words, isRed) = wordsOutside(row)
+        return Text(words).font(.footnote).foregroundStyle(isRed ? Seaglass.red : .secondary).accessibilityIdentifier("device-away-words")
+    }
+
+    private func wordsOutside(_ row: PCRow) -> (String, isRed: Bool) {
+        if isOpening(row) { return (AwayWords.seconds, false) }
+        if let problem = outside.problem, problem.pc == row.fingerprint { return (problem.words, true) }
+        switch row.outside() {
+        case .nothing: return ("", false)
+        case let .shows(until): return (AwayWords.nothingAtHome(until: until), false)
+        case .didntAnswer: return (AwayWords.noAnswer, true)
+        case .turnedAway: return (AwayWords.notLetIn, true)
+        }
     }
 
     // MARK: Open files, Send text, Disconnect, or Connect
@@ -469,13 +542,16 @@ struct DevicePage: View {
         if row.here || row.server == nil {
             HStack(spacing: 10) {
                 Menu {
-                    OpenInPane { devices.open(row.server.map { .pc($0) } ?? .cable, in: $0) }
+                    OpenInPane { devices.openFiles(of: row, in: $0) }
                 } label: { BigButton(title: "Open files", symbol: "folder", filled: true) }
                     .menuOrder(.fixed)
                     .accessibilityIdentifier("device-open-files")
                 if row.open, let server = row.server {
-                    Button { writes = true } label: { BigButton(title: "Send text", symbol: "doc.on.clipboard") }
-                        .accessibilityIdentifier("device-send-text")
+                    // From outside NewExplorer only looks and copies.
+                    if row.atHome {
+                        Button { writes = true } label: { BigButton(title: "Send text", symbol: "doc.on.clipboard") }
+                            .accessibilityIdentifier("device-send-text")
+                    }
                     Button { bridge.setTrustDisconnected(true, for: server) } label: { BigButton(title: "Disconnect", symbol: "power") }
                         .accessibilityIdentifier("pc-trust-disconnect")
                 }
@@ -570,11 +646,38 @@ struct DevicePage: View {
         Section {
             way(.usb, row, state: row.cable ? "Ready" : "Not plugged in", canSwitch: row.cable)
             way(.wifi, row, state: wifiWords(row), canSwitch: row.here && WiFiStatus.shared.isOnWiFi)
-            AwayLine(away: row.record?.away, inUse: row.inUse == .away)
+            awayLine(row)
         } header: { Text("Connection") } footer: {
             if let trying = ways.trying, trying.pc == row.fingerprint { Text(WaySwitch.tryingWords(trying)) }
             else if let no = ways.no, no.of.pc == row.fingerprint, row.here { Text(no.words).foregroundStyle(Seaglass.red) }
             else if let words = linkProblem(row) { Text(words).foregroundStyle(Seaglass.orange).accessibilityIdentifier("usb-wifi-link-status") }
+            else if let state = row.fingerprint.flatMap({ setUp.states[$0] }) { setUpWords(state, row) }
+        }
+    }
+
+    private func awayLine(_ row: PCRow) -> some View {
+        let state = row.fingerprint.flatMap { setUp.states[$0] }
+        // Only at home, because the PC has to be asked there.
+        let begins: (() -> Void)? = row.open && row.atHome ? {
+            if let pc = row.fingerprint { setUp.begin(pc, talk: bridge.awayTalk(with: pc)) }
+        } : nil
+        return AwayLine(away: row.record?.away, hasKey: row.record?.awayKey != nil, inUse: row.inUse == .away, atHome: row.atHome,
+                        waits: state == .waiting, setUp: begins)
+    }
+
+    /// Below the rows, as on the drawing: what to do on the PC, and then what came of it.
+    @ViewBuilder private func setUpWords(_ state: AwaySetUp.State, _ row: PCRow) -> some View {
+        switch state {
+        case .waiting:
+            VStack(alignment: .leading, spacing: 6) {
+                Text(AwayWords.chooseAllow)
+                Button("Cancel") { if let pc = row.fingerprint { setUp.cancel(pc, talk: bridge.awayTalk(with: pc)) } }
+                    .font(.body)
+                    .frame(minHeight: 32)
+                    .accessibilityIdentifier("device-away-cancel")
+            }
+        case .done: Text(AwayWords.isSetUp).foregroundStyle(Seaglass.green).accessibilityIdentifier("device-away-words")
+        case let .failed(words): Text(words).foregroundStyle(Seaglass.red).accessibilityIdentifier("device-away-words")
         }
     }
 
@@ -658,6 +761,7 @@ struct DevicePage: View {
     /// On opening the page, and every 30 seconds while it can be seen. Never behind.
     private func keepAsking(_ row: PCRow) async {
         guard scenePhase == .active, row.here, row.open, let pc = row.fingerprint else { return }
+        if row.atHome { await bridge.tellAwayIsOff(pc) }
         var session: WebDAVSession?
         defer { session?.disconnect() }
         while !Task.isCancelled {
@@ -705,6 +809,15 @@ struct DevicePage: View {
 
     @ViewBuilder private func ending(_ row: PCRow) -> some View {
         if let server = row.server {
+            // Build 86: it works outside too, and without the PC.
+            if let pc = row.fingerprint, row.trusted, row.record?.awayKey != nil {
+                Button(role: .destructive) { asksToTurnOff = true } label: { Text(AwayWords.turnOff).redWord().frame(maxWidth: .infinity) }
+                    .accessibilityIdentifier("device-away-off")
+                    .confirmationDialog(AwayWords.turnOff + "?", isPresented: $asksToTurnOff, titleVisibility: .visible) {
+                        Button(AwayWords.turnOffShort, role: .destructive) { bridge.turnOffAway(pc) }.accessibilityIdentifier("device-away-off-confirm")
+                        Button("Cancel", role: .cancel) {}
+                    } message: { Text(AwayWords.turnOffWords(server.title)) }
+            }
             switch row.ending {
             case .revoke:
                 Button(role: .destructive) { asksToRevoke = true } label: { Text("Revoke trust").redWord().frame(maxWidth: .infinity) }
@@ -744,28 +857,46 @@ struct DevicePage: View {
 /// Build 86: the row Away. It looks at the clock each minute, so it says "Closed" by itself when the time is over.
 private struct AwayLine: View {
     let away: PCAway?
+    let hasKey: Bool
     let inUse: Bool
+    let atHome: Bool
+    /// "Set up" was tapped, and the PC hasn't said anything yet.
+    let waits: Bool
+    /// Nil: not now.
+    let setUp: (() -> Void)?
 
     var body: some View {
         TimelineView(.everyMinute) { time in
-            let row = AwayRow(away, inUse: inUse, now: time.date), color: Color = row.isGreen ? Seaglass.green : .secondary
+            let row = AwayRow(away, hasKey: hasKey, inUse: inUse, now: time.date)
+            let color: Color = waits ? .secondary : row.isGreen ? Seaglass.green : row == .unanswered ? Seaglass.red : .secondary
             HStack(spacing: 12) {
-                Image(systemName: "globe").frame(width: 28).foregroundStyle(color).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Away").fontWeight(inUse ? .semibold : .regular).foregroundStyle(row == .comes ? .secondary : .primary)
-                    Text(row.words(now: time.date)).font(.subheadline).foregroundStyle(.secondary)
+                HStack(spacing: 12) {
+                    Image(systemName: "globe").frame(width: 28).foregroundStyle(color).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Away").fontWeight(inUse ? .semibold : .regular).foregroundStyle(row == .comes ? .secondary : .primary)
+                        Text(waits ? AwayWords.waiting : row.words(atHome: atHome, now: time.date)).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    if !waits, let word = row.word {
+                        Text(word).font(.subheadline.weight(.semibold)).foregroundStyle(color)
+                            .fixedSize()
+                            .padding(.horizontal, 12).padding(.vertical, 5)
+                            .background(color.opacity(0.14), in: Capsule())
+                    }
                 }
-                Spacer(minLength: 4)
-                if let word = row.word {
-                    Text(word).font(.subheadline.weight(.semibold)).foregroundStyle(color)
-                        .fixedSize()
-                        .padding(.horizontal, 12).padding(.vertical, 5)
-                        .background(color.opacity(0.14), in: Capsule())
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("device-away")
+                if waits { ProgressView() }
+                else if row == .notSetUp, let setUp {
+                    Button(AwayWords.setUp, action: setUp)
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .onPaleWords()
+                        .accessibilityLabel("Set up Away")
+                        .accessibilityIdentifier("device-away-set-up")
                 }
             }
-            .accessibilityElement(children: .combine)
         }
-        .accessibilityIdentifier("device-away")
     }
 }
 
@@ -782,13 +913,14 @@ private struct PlainSymbol: LabelStyle {
 /// The three buttons below the name.
 private struct BigButton: View {
     let title: String
-    let symbol: String
+    /// Nil: it is busy.
+    let symbol: String?
     var filled = false
     @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
         VStack(spacing: 6) {
-            Image(systemName: symbol).font(.title3)
+            if let symbol { Image(systemName: symbol).font(.title3) } else { ProgressView().tint(filled ? Seaglass.onAccent : Seaglass.accent) }
             Text(title).font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.7)
         }
         .foregroundStyle(filled ? Seaglass.onAccent : Seaglass.accent)

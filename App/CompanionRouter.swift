@@ -6,7 +6,7 @@ import Foundation
 // nothing replaced.
 
 /// The way to a server. Build 84: whoever opens a session says which one it is, and nothing works it out from the address
-/// (`Scripts/check_link.py` looks after that). `away` comes with the way in from outside: no session has it yet.
+/// (`Scripts/check_link.py` looks after that). `away`: from outside, through the PC's door (AwayWay.swift).
 enum CompanionLink: String, Sendable {
     case usb, wifi, away
 
@@ -29,9 +29,9 @@ struct CompanionRouteFacts: Sendable, Equatable {
     /// Changes each time NewExplorer Companion starts, so a restarted Companion is a different run.
     var rootStamp: String?
     var basePath: String
-    /// Wi-Fi only: the certificate this iPhone pins for the PC.
+    /// Wi-Fi and Away: the certificate this iPhone pins for the PC.
     var pinnedCertSHA256: String?
-    /// Wi-Fi only: the saved PC is trusted and has a Companion key.
+    /// Wi-Fi and Away: the saved PC is trusted and has a Companion key.
     var trustedWithToken: Bool
 
     init(link: CompanionLink, supportsResumableSwitch: Bool, peerID: String?, rootID: String?, rootStamp: String?,
@@ -59,7 +59,7 @@ struct CompanionRouteFacts: Sendable, Equatable {
 protocol CompanionRouteSource: Sendable {
     /// A new, connected session to the PC with this peer id over `link`, or nil when that link is down.
     func session(_ link: CompanionLink, peerID: String) async -> WebDAVSession?
-    /// The Wi-Fi session is to a saved PC that is trusted, with a pinned certificate and a Companion key.
+    /// The session over Wi-Fi, or from outside, is to a saved PC that is trusted, with a pinned certificate and a Companion key.
     func trustedOverWiFi(_ session: WebDAVSession) async -> Bool
     /// The PC has no live connection on the cable, neither waiting nor in use.
     func cableIsOut() -> Bool
@@ -340,6 +340,12 @@ actor CompanionTransportRouter {
                         guard !item.isBusy() else { return }
                         await item.router.preferCable(await item.makeTarget())
                     }
+                } else if item.activeLink() == .away {
+                    // Build 86: back at home.
+                    group.addTask {
+                        guard !item.isBusy() else { return }
+                        await item.router.preferCable(await item.makeTarget())
+                    }
                 } else {
                     guard item.activeLink() == .usb else { continue }
                     group.addTask {
@@ -413,7 +419,7 @@ actor CompanionTransportRouter {
 extension WebDAVSession {
     /// The steps the router uses on this session, with the routes from `source`.
     func routeTarget(source: CompanionRouteSource, expectedStamp: String? = nil, sameRun: Bool = true) async -> CompanionRouteTarget {
-        let trusted = link == .wifi ? await source.trustedOverWiFi(self) : false
+        let trusted = link != .usb ? await source.trustedOverWiFi(self) : false
         let facts = CompanionRouteFacts(self, trustedWithToken: trusted, rootStamp: expectedStamp)
         let refused = RefusedMark()
         return CompanionRouteTarget(
@@ -439,7 +445,7 @@ extension WebDAVSession {
             },
             candidate: { [weak self] link in
                 guard let self, let peer = facts.peerID, let next = await source.session(link, peerID: peer) else { return nil }
-                let nextTrusted = link == .wifi ? await source.trustedOverWiFi(next) : false
+                let nextTrusted = link != .usb ? await source.trustedOverWiFi(next) : false
                 return CompanionRouteCandidate(
                     facts: CompanionRouteFacts(next, trustedWithToken: nextTrusted),
                     adopt: { [weak self] in
@@ -455,7 +461,7 @@ extension WebDAVSession {
         if sameServer(as: other) { return true }
         guard capabilities.isCompanion, other.capabilities.isCompanion, let source = CompanionTransportRouter.source else { return false }
         func facts(_ session: WebDAVSession) async -> CompanionRouteFacts {
-            CompanionRouteFacts(session, trustedWithToken: session.link == .wifi ? await source.trustedOverWiFi(session) : false)
+            CompanionRouteFacts(session, trustedWithToken: session.link != .usb ? await source.trustedOverWiFi(session) : false)
         }
         return CompanionTransportRouter.check(await facts(self), await facts(other), sameRun: false) == .same
     }

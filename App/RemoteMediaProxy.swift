@@ -54,8 +54,11 @@ final class WebDAVByteSource: RemoteByteSource, @unchecked Sendable {
         self.session = session
         self.path = path
         session.beginActiveUse()
+        // Build 86: a film from outside may go on when the app is behind for longer.
+        if session.activeLink == .away { AwayLock.shared.uses(self, true) }
     }
     deinit {
+        AwayLock.shared.uses(self, false)
         session.endActiveUse()
     }
     func describe() async throws -> (size: Int64, revision: String) {
