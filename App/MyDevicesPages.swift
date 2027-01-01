@@ -60,6 +60,7 @@ struct MyDevicesHost: ViewModifier {
     /// The PCs that a pane has open over Wi-Fi, and from outside.
     let panes: () -> Set<String>
     let panesAway: () -> Set<String>
+    let foldersOutside: () -> Set<String>
     /// A copy runs, so the app goes on behind.
     let copies: () -> Bool
     /// Brings the pane to the front that is going to open something.
@@ -74,6 +75,7 @@ struct MyDevicesHost: ViewModifier {
             .onAppear {
                 devices.panes = panes
                 devices.panesAway = panesAway
+                devices.foldersOutside = foldersOutside
             }
             .onReceive(devices.openings) { show($0.pane) }
             .onChange(of: bridge.usbOutboundReady || bridge.wifiOutboundReady, initial: true) { was, ready in
@@ -456,7 +458,7 @@ struct DevicePage: View {
         .scrollContentBackground(.hidden)
         .background(Seaglass.canvas.ignoresSafeArea())
         .sheet(isPresented: $writes) { SendTextSheet(row: row).accentOnEveryPage() }
-        .task(id: "\(row.here) \(row.open) \(row.inUse?.rawValue ?? "") \(scenePhase == .active)") { await keepAsking(row) }
+        .task(id: "\(row.here) \(row.open) \(row.inUse?.rawValue ?? "") \(row.hasFolderOutside) \(scenePhase == .active)") { await keepAsking(row) }
     }
 
     /// Only what this PC copies.
@@ -519,18 +521,18 @@ struct DevicePage: View {
 
     private func footerOutside(_ row: PCRow) -> some View {
         let (words, isRed) = wordsOutside(row)
-        return Text(words).font(.footnote).foregroundStyle(isRed ? Seaglass.red : .secondary).accessibilityIdentifier("device-away-words")
+        return Text(words).font(.footnote).foregroundStyle(isRed ? Seaglass.red : .secondary).padding(.top, 8).accessibilityIdentifier("device-away-words")
     }
 
     private func redWords(_ problem: AwayProblem) -> some View {
-        Text(problem.words).font(.footnote).foregroundStyle(Seaglass.red).accessibilityIdentifier("device-away-words")
+        Text(problem.words).font(.footnote).foregroundStyle(Seaglass.red).padding(.top, 8).accessibilityIdentifier("device-away-words")
     }
 
     private func wordsOutside(_ row: PCRow) -> (String, isRed: Bool) {
         if isOpening(row) { return (AwayWords.seconds, false) }
         if let problem = outside.problem, problem.shows(on: row) { return (problem.words, true) }
-        // "Connect" found no other way.
-        if let no = ways.no, no.of.pc == row.fingerprint { return (no.words, true) }
+        // "Connect" looks at home now, or found no other way.
+        if let words = ways.words(for: row.fingerprint) { return words }
         switch row.outside() {
         case .nothing: return ("", false)
         case let .shows(until): return (AwayWords.nothingAtHome(until: until), false)
@@ -575,9 +577,11 @@ struct DevicePage: View {
     private func isMissing(_ row: PCRow) -> Bool { !row.here && row.server != nil && row.open }
 
     private func notFound(_ row: PCRow) -> some View {
-        Text(row.waits ? LinkTurn.words(busy: bridge.wifiLinkPCName) : ways.no.flatMap { $0.of.pc == row.fingerprint ? $0.words : nil } ?? WaySwitch.notFound(onWiFi: WiFiStatus.shared.isOnWiFi))
+        let (words, isRed) = row.waits ? (LinkTurn.words(busy: bridge.wifiLinkPCName), false) : ways.words(for: row.fingerprint) ?? (WaySwitch.notFound(onWiFi: WiFiStatus.shared.isOnWiFi), false)
+        return Text(words)
             .font(.footnote)
-            .foregroundStyle(ways.no?.of.pc == row.fingerprint ? Seaglass.red : .secondary)
+            .foregroundStyle(isRed ? Seaglass.red : .secondary)
+            .padding(.top, 8)
             .accessibilityIdentifier("device-not-found")
     }
 
@@ -652,7 +656,7 @@ struct DevicePage: View {
             way(.wifi, row, state: wifiWords(row), canSwitch: row.atHome && WiFiStatus.shared.isOnWiFi)
             awayLine(row)
         } header: { Text("Connection") } footer: {
-            if let trying = ways.trying, trying.pc == row.fingerprint { Text(WaySwitch.tryingWords(trying)) }
+            if let trying = ways.trying, trying.pc == row.fingerprint, row.atHome { Text(WaySwitch.tryingWords(trying)) }
             else if let no = ways.no, no.of.pc == row.fingerprint, row.atHome { Text(no.words).foregroundStyle(Seaglass.red) }
             else if let words = linkProblem(row) { Text(words).foregroundStyle(Seaglass.orange).accessibilityIdentifier("usb-wifi-link-status") }
             else if let state = row.fingerprint.flatMap({ setUp.state(of: $0) }) { setUpWords(state, row) }
@@ -701,7 +705,7 @@ struct DevicePage: View {
 
     private func way(_ link: CompanionLink, _ row: PCRow, state: String, canSwitch: Bool) -> some View {
         let used = row.inUse == link && row.open, isHere = link == .usb ? row.cable : row.wifi
-        let tries = ways.trying == .init(pc: row.fingerprint ?? "", link: link, otherStays: true)
+        let tries = ways.trying.map { $0.pc == row.fingerprint && $0.link == link && $0.otherStays } ?? false
         return HStack(spacing: 12) {
             Image(link == .usb ? "conn-usb" : "conn-wifi").renderingMode(.template).resizable().scaledToFit().frame(width: 28, height: 24)
                 .foregroundStyle(isHere && row.open ? Seaglass.green : .secondary)
@@ -781,9 +785,10 @@ struct DevicePage: View {
 
     /// On opening the page, and every 30 seconds while it can be seen. Never behind.
     private func keepAsking(_ row: PCRow) async {
-        guard scenePhase == .active, row.here, row.open, let pc = row.fingerprint else { return }
+        // Build 86: also one whose folder is open from outside and that doesn't answer now, so that it comes back by itself. Not one that said no.
+        guard scenePhase == .active, row.here || row.hasFolderOutside && row.record?.away?.turnedAway == nil, row.open, let pc = row.fingerprint else { return }
         if row.atHome { await bridge.tellAwayIsOff(pc) }
-        var session: WebDAVSession?
+        var session: WebDAVSession?, again = false
         defer { session?.disconnect() }
         while !Task.isCancelled {
             if session == nil { session = await bridge.detailsSession(row) }
@@ -794,9 +799,12 @@ struct DevicePage: View {
                         pages.took(details, of: pc)
                         TrustedPCs.shared.heard(details.away, of: pc)
                     } else { answer = .older }
+                    again = false
                 } catch {
                     open.disconnect()
                     session = nil
+                    // Build 86: a line that breaks says little. A new one shows at once whether the PC is still there.
+                    if !again { again = true; continue }
                 }
             }
             try? await Task.sleep(nanoseconds: session == nil ? 10_000_000_000 : 30_000_000_000)

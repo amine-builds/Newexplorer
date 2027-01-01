@@ -147,6 +147,8 @@ struct WebDAVCapabilities: Sendable, Equatable {
     var supportsDiagnostics: Bool = false
     /// Build 80 (NX080-05): Send report: `POST /_nx/v1/diagnostics/report` writes a report into the PC's report folder.
     var supportsReport: Bool = false
+    /// Build 86: a report has the number of its tap, and the PC confirms one that it has saved already.
+    var knowsReportsAgain: Bool = false
     /// Build 76 (NX076-09): trusting this iPhone needs Approve on the PC, with a matching code (`pairing-v2`).
     /// An iPhone asks to trust only a PC that offers it; older Companions trusted any key they were sent.
     var supportsPairing: Bool = false
@@ -1476,16 +1478,27 @@ final class WebDAVSession: @unchecked Sendable {
         }
     }
 
-    /// Build 86: the last try to open this PC from outside went wrong, and now it has answered this session.
+    /// Build 86: the PC has answered this session. "Last seen" is the time of such an answer, and a PC that was silent is here again. Over Away 401
+    /// is the answer of one that doesn't let this iPhone in.
     private func hearAgain(_ http: HTTPURLResponse) {
+        let pc = capabilities.peerID, link = activeLink
+        guard capabilities.isCompanion, link != .away || http.statusCode != 401 else { return }
+        let (isNews, isDue) = PCAnswers.shared.heard(pc, over: link), wasSilent = AwayDoors.shared.isNews(http.statusCode, over: link, from: pc)
+        guard isNews || isDue || wasSilent else { return }
+        Task { @MainActor in MyDevices.shared.answered(pc, over: link, isNews: isNews || wasSilent) }
+    }
+
+    /// Build 86: nobody has answered this request. An open folder stays, and the page of the PC doesn't say "Connected" any more.
+    private func hearNothing(_ error: Error, over link: CompanionLink, since began: TimeInterval) {
         let pc = capabilities.peerID
-        guard AwayDoors.shared.isNews(http.statusCode, over: activeLink, from: pc) else { return }
-        Task { @MainActor in TrustedPCs.shared.answersAgain(pc) }
+        guard capabilities.isCompanion, PCAnswers.isNoAnswer(error), PCAnswers.shared.noAnswer(pc, over: link, since: began) else { return }
+        Task { @MainActor in MyDevices.shared.isSilent(pc, over: link) }
     }
 
     private func sendDataOnce(_ req: URLRequest, meter: TransferMeter? = nil,
                               onBytesReceived: ((Int64) -> Void)? = nil) async throws -> (Data, HTTPURLResponse) {
         try await ensureWayIsOpen(req)
+        let began = ProcessInfo.processInfo.systemUptime, link = activeLink
         let taskHolder = TaskBox<URLSessionDataTask>()
         let cancelWatcher = TaskBox<Task<Void, Never>>()
         return try await withTaskCancellationHandler {
@@ -1505,6 +1518,7 @@ final class WebDAVSession: @unchecked Sendable {
                                     if let challenge = wireDelegate.consumeCertificateChallenge() {
                                         continuation.resume(throwing: challenge)
                                     } else {
+                                        self.hearNothing(error, over: link, since: began)
                                         continuation.resume(throwing: error)
                                     }
                                     return
@@ -1548,6 +1562,7 @@ final class WebDAVSession: @unchecked Sendable {
 
     private func sendUploadChunk(_ req: URLRequest, body: Data) async throws -> (Data, HTTPURLResponse) {
         try await ensureWayIsOpen(req)
+        let began = ProcessInfo.processInfo.systemUptime, link = activeLink
         let taskHolder = TaskBox<URLSessionUploadTask>()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -1561,6 +1576,7 @@ final class WebDAVSession: @unchecked Sendable {
                                     if let challenge = wireDelegate.consumeCertificateChallenge() {
                                         continuation.resume(throwing: challenge)
                                     } else {
+                                        self.hearNothing(error, over: link, since: began)
                                         continuation.resume(throwing: error)
                                     }
                                     return
@@ -2022,6 +2038,7 @@ final class WebDAVSession: @unchecked Sendable {
             caps.supportsUploadV2 = set.contains("upload-v2")
             caps.supportsPreview = set.contains("preview")
             caps.supportsReport = set.contains("report-v1")
+            caps.knowsReportsAgain = set.contains("report-known-again")
             caps.supportsServerCopy = set.contains("copy-v1")
             caps.supportsInlineSHA256 = set.contains("download-sha256")
             caps.supportsDevice = set.contains("device-v1")
@@ -2055,6 +2072,7 @@ final class WebDAVSession: @unchecked Sendable {
                         caps.supportsUploadV2 = caps.supportsUploadV2 || features.contains("upload-v2")
                         caps.supportsPreview = caps.supportsPreview || features.contains("preview")
                         caps.supportsReport = caps.supportsReport || features.contains("report-v1")
+                        caps.knowsReportsAgain = caps.knowsReportsAgain || features.contains("report-known-again")
                         caps.supportsServerCopy = caps.supportsServerCopy || features.contains("copy-v1")
                         caps.supportsInlineSHA256 = caps.supportsInlineSHA256 || features.contains("download-sha256")
                         caps.supportsDevice = caps.supportsDevice || features.contains("device-v1")
@@ -2435,11 +2453,12 @@ final class WebDAVSession: @unchecked Sendable {
     }
 
     /// Build 80 (NX080-05): hands this iPhone's report body to the PC, which writes the report into its report folder.
-    /// The PC's answer is told in words by `NXSendReport.outcome`.
-    func sendDiagnosticsReport(_ body: Data) async throws -> NXSendReport.Outcome {
+    /// The PC's answer is told in words by `NXSendReport.outcome`. Build 86: `number` is the one of the tap, so that it is saved only once.
+    func sendDiagnosticsReport(_ body: Data, number: String) async throws -> NXSendReport.Outcome {
         guard capabilities.isCompanion, capabilities.supportsReport else { return .olderCompanion }
         var req = makeRequest(url: companionAPIURL("diagnostics/report"), method: "POST", timeout: 30)
         req.setValue("application/x-ndjson", forHTTPHeaderField: "Content-Type")
+        req.setValue(number, forHTTPHeaderField: PassedText.header)
         req.httpBody = body
         let (data, http) = try await sendData(req)
         return NXSendReport.outcome(status: http.statusCode, body: data)

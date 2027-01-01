@@ -90,7 +90,7 @@ final class Build80CorrectionTests: XCTestCase {
         var sends = 0
         sender.screen = { nil }
         sender.makeBody = { _ in Data("{}".utf8) }
-        sender.configure { _ in NXReportTarget(supportsReport: true, fromPane: false, send: { _ in sends += 1; return .sent }) }
+        sender.configure { _, _ in NXReportTarget(supportsReport: true, fromPane: false, send: { _, _ in sends += 1; return .sent }) }
         sender.send(from: .settings)
         sender.send(from: .settings)
         XCTAssertTrue(sender.sending)
@@ -107,23 +107,23 @@ final class Build80CorrectionTests: XCTestCase {
         sender.makeBody = { _ in Data("{}".utf8) }
         var asked: [Bool] = []
         var paneSends = 0, freshSends = 0
-        sender.configure { fresh in
+        sender.configure { fresh, _ in
             asked.append(fresh)
-            if fresh { return NXReportTarget(supportsReport: true, fromPane: false, send: { _ in freshSends += 1; return .sent }) }
-            return NXReportTarget(supportsReport: true, fromPane: true, send: { _ in paneSends += 1; throw URLError(.networkConnectionLost) })
+            if fresh { return NXReportTarget(supportsReport: true, fromPane: false, send: { _, _ in freshSends += 1; return .sent }) }
+            return NXReportTarget(supportsReport: true, fromPane: true, send: { _, _ in paneSends += 1; throw URLError(.networkConnectionLost) })
         }
-        await sender.run(marked: false)
+        await sender.run(.init(), waited: false)
         XCTAssertEqual(asked, [false, true])
         XCTAssertEqual(paneSends, 1)
         XCTAssertEqual(freshSends, 1)
         XCTAssertEqual(sender.notice, NXSendReport.Outcome.sent.text)
         // An HTTP answer such as 409 leads to no other try.
         asked = []
-        sender.configure { fresh in
+        sender.configure { fresh, _ in
             asked.append(fresh)
-            return NXReportTarget(supportsReport: true, fromPane: true, send: { _ in .noFolder })
+            return NXReportTarget(supportsReport: true, fromPane: true, send: { _, _ in .noFolder })
         }
-        await sender.run(marked: false)
+        await sender.run(.init(), waited: false)
         XCTAssertEqual(asked, [false])
         XCTAssertEqual(sender.notice, NXSendReport.Outcome.noFolder.text)
     }

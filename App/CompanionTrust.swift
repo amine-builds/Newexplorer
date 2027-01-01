@@ -416,7 +416,7 @@ final class TrustedPCs: ObservableObject {
 
     /// Build 86: a try from outside went wrong. What the PC says at its next answer counts more.
     func outside(_ no: AwayWay.No, of fingerprint: String, now: Date = Date()) {
-        guard var r = records[fingerprint], r.away != nil else { return }
+        guard var r = records[fingerprint], let away = r.away, (no == .notLetIn ? away.turnedAway : away.unanswered) == nil else { return }
         r.away?.unanswered = no == .notLetIn ? nil : now
         r.away?.turnedAway = no == .notLetIn ? now : nil
         keep(r)

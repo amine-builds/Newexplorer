@@ -11,7 +11,7 @@ final class Build86TryTests: XCTestCase {
     private func sender(_ name: String, _ defaults: UserDefaults? = nil) -> (NXReportSender, UserDefaults) {
         let defaults = defaults ?? UserDefaults(suiteName: "B86-" + name + UUID().uuidString)!
         let one = NXReportSender(defaults: defaults)
-        one.hasTrustedPC = { true }
+        one.hasTrustedPC = { _ in true }
         return (one, defaults)
     }
     private func screen(_ way: CompanionLink) -> NXReportScreen {
@@ -34,20 +34,20 @@ final class Build86TryTests: XCTestCase {
         first.send(from: .menu)
         XCTAssertTrue(first.sending, "nobody is asked first")
         await ended(first)
-        XCTAssertEqual(first.notice, NXReportSender.kept)
+        XCTAssertEqual(first.notice, NXReportSender.isKept)
         XCTAssertNotNil(first.statusLine)
-        XCTAssertEqual(NXSendReport.markScreen(defaults), then)
+        XCTAssertEqual(NXSendReport.kept(defaults)?.screen, then)
         XCTAssertEqual(sent, [], "nothing has left the iPhone")
         // At home, after a new start of the app.
         now = screen(.wifi)
         let (again, _) = sender("report", defaults)
         prepare(again)
-        again.configure { _ in NXReportTarget(supportsReport: true, fromPane: false, send: { _ in .sent }) }
+        again.configure { _, _ in NXReportTarget(supportsReport: true, fromPane: false, send: { _, _ in .sent }) }
         again.linkReady()
         await ended(again)
         XCTAssertEqual(sent, [then], "what the screen showed at the tap")
         XCTAssertEqual(again.notice, NXSendReport.Outcome.sent.text)
-        XCTAssertFalse(NXSendReport.markWaits(defaults))
+        XCTAssertNil(NXSendReport.kept(defaults))
         XCTAssertNil(again.statusLine)
         again.linkReady()
         await ended(again)
@@ -59,33 +59,33 @@ final class Build86TryTests: XCTestCase {
         let (one, defaults) = sender("lost")
         one.screen = { nil }
         one.makeBody = { _ in Data("{}".utf8) }
-        one.configure { fresh in fresh ? nil : NXReportTarget(supportsReport: true, fromPane: true, send: { _ in throw URLError(.timedOut) }) }
+        one.configure { fresh, _ in fresh ? nil : NXReportTarget(supportsReport: true, fromPane: true, send: { _, _ in throw URLError(.timedOut) }) }
         one.send(from: .settings)
         await ended(one)
-        XCTAssertEqual(one.notice, NXReportSender.kept)
-        XCTAssertTrue(NXSendReport.markWaits(defaults))
+        XCTAssertEqual(one.notice, NXReportSender.isKept)
+        XCTAssertNotNil(NXSendReport.kept(defaults))
         // Still no answer at the next contact: it goes on waiting, without a word.
         one.notice = nil
         one.linkReady()
         await ended(one)
         XCTAssertNil(one.notice)
-        XCTAssertTrue(NXSendReport.markWaits(defaults))
+        XCTAssertNotNil(NXSendReport.kept(defaults))
         let (two, others) = sender("folder")
         two.screen = { nil }
         two.makeBody = { _ in Data("{}".utf8) }
-        two.configure { _ in NXReportTarget(supportsReport: true, fromPane: true, send: { _ in .noFolder }) }
+        two.configure { _, _ in NXReportTarget(supportsReport: true, fromPane: true, send: { _, _ in .noFolder }) }
         two.send(from: .settings)
         await ended(two)
         XCTAssertEqual(two.notice, NXSendReport.Outcome.noFolder.text)
-        XCTAssertFalse(NXSendReport.markWaits(others))
+        XCTAssertNil(NXSendReport.kept(others))
         // Nobody would ever take it.
         let (three, none) = sender("nobody")
-        three.hasTrustedPC = { false }
+        three.hasTrustedPC = { _ in false }
         three.screen = { nil }
         three.send(from: .menu)
         await ended(three)
         XCTAssertEqual(three.notice, NXReportSender.nobody)
-        XCTAssertFalse(NXSendReport.markWaits(none))
+        XCTAssertNil(NXSendReport.kept(none))
     }
 
     /// Never through a pane that is open from outside, and only to a PC that both sides trust.
@@ -329,6 +329,330 @@ final class Build86TryTests: XCTestCase {
 
     private var aStranger: WebDAVCertificateChallenge {
         WebDAVCertificateChallenge(host: "203.0.113.7", port: 28431, fingerprint: "33", previousFingerprint: nil)
+    }
+
+    // MARK: After the fourth look: one tap is one report
+
+    /// A PC that takes reports, as the sender sees it. It writes down what has come.
+    private final class Takes {
+        let pc: String, knowsAgain: Bool
+        var saved: [String] = [], asked: [String] = []
+        /// What it does next: nil saves and answers.
+        var does: [Next] = []
+        enum Next { case losesTheAnswer, isNotThere, says(NXSendReport.Outcome) }
+        init(_ pc: String, knowsAgain: Bool = true) { self.pc = pc; self.knowsAgain = knowsAgain }
+
+        @MainActor func target(fromPane: Bool) -> NXReportTarget {
+            NXReportTarget(supportsReport: true, fromPane: fromPane, pc: pc, knowsAgain: knowsAgain, send: { [self] _, number in
+                asked.append(number)
+                switch does.isEmpty ? nil : does.removeFirst() {
+                case .isNotThere?: throw URLError(.cannotConnectToHost)
+                case let .says(no)?: return no
+                case .losesTheAnswer?: save(number); throw URLError(.networkConnectionLost)
+                case nil: save(number); return .sent
+                }
+            })
+        }
+        /// As the Companion does: only an older one saves the same number twice.
+        private func save(_ number: String) { if !knowsAgain || !saved.contains(number) { saved.append(number) } }
+    }
+
+    /// The PC saves the report, and its answer is lost. The next try has the same number, and it goes to the same PC, also when another one is at
+    /// hand, now and after a new start of the app.
+    func testB86OneTapIsOneReportAlsoWhenTheAnswerIsLost() async {
+        let first = Takes(pc), second = Takes(other)
+        var isHere = true, looks: [String?] = []
+        func prepare(_ one: NXReportSender) {
+            one.screen = { nil }
+            one.makeBody = { _ in Data("{}".utf8) }
+            // The folder of the first PC is open in a pane. The second one is on the cable.
+            one.configure { fresh, only in
+                looks.append(only)
+                if only != nil, only != first.pc { return nil }
+                if !fresh, isHere { return first.target(fromPane: true) }
+                return only == nil ? second.target(fromPane: false) : isHere ? first.target(fromPane: false) : nil
+            }
+        }
+        let (one, defaults) = sender("once")
+        prepare(one)
+        first.does = [.losesTheAnswer]
+        one.send(from: .menu)
+        await ended(one)
+        XCTAssertEqual(first.asked.count, 2)
+        XCTAssertEqual(Set(first.asked).count, 1, "the number of the tap")
+        XCTAssertNotNil(PassedText.number(first.asked.first))
+        XCTAssertEqual(first.saved.count, 1)
+        XCTAssertEqual(second.asked, [], "it can't know that the first one has it")
+        XCTAssertEqual(looks, [nil, pc])
+        XCTAssertEqual(one.notice, NXSendReport.Outcome.sent.text)
+        XCTAssertNil(one.kept)
+
+        // Now the PC goes with the answer. The report waits for this PC, not for any.
+        first.does = [.losesTheAnswer, .isNotThere]
+        one.send(from: .menu)
+        await ended(one)
+        XCTAssertEqual(one.notice, NXReportSender.isKept)
+        XCTAssertEqual(NXSendReport.kept(defaults)?.pc, pc)
+        XCTAssertEqual(NXSendReport.kept(defaults)?.number, first.asked.last)
+        isHere = false
+        one.linkReady()
+        await ended(one)
+        XCTAssertEqual(second.asked, [])
+        XCTAssertNotNil(NXSendReport.kept(defaults))
+        isHere = true
+        let (again, _) = sender("once", defaults)
+        prepare(again)
+        again.linkReady()
+        await ended(again)
+        XCTAssertEqual(again.notice, NXSendReport.Outcome.sent.text)
+        XCTAssertEqual(first.saved.count, 2, "two taps, two reports")
+        XCTAssertEqual(second.saved, [])
+        XCTAssertNil(NXSendReport.kept(defaults))
+        XCTAssertEqual(Set(first.asked).count, 2)
+    }
+
+    /// Nothing has left the iPhone: then another PC can have it, with the same number.
+    func testB86AReportThatNeverLeftGoesToAnyPC() async {
+        let first = Takes(pc), second = Takes(other), (one, _) = sender("free")
+        one.screen = { nil }
+        one.makeBody = { _ in Data("{}".utf8) }
+        one.configure { fresh, only in only != nil ? nil : fresh ? second.target(fromPane: false) : first.target(fromPane: true) }
+        first.does = [.isNotThere]
+        one.send(from: .menu)
+        await ended(one)
+        XCTAssertEqual(first.saved, [])
+        XCTAssertEqual(second.saved, first.asked)
+        XCTAssertEqual(one.notice, NXSendReport.Outcome.sent.text)
+        for code in [URLError.Code.timedOut, .networkConnectionLost, .badServerResponse, .cancelled] { XCTAssertFalse(NXSendReport.neverArrived(URLError(code)), "\(code)") }
+    }
+
+    /// An older Companion can't say whether it has the report. So nobody sends it again, and the iPhone says how it is.
+    func testB86AnOlderCompanionMayHaveItAlready() async {
+        let words = "No reply from the PC. The report may already be saved there, so look in its report folder before you send another one."
+        let old = Takes(pc, knowsAgain: false), (one, defaults) = sender("older")
+        func prepare(_ one: NXReportSender) {
+            one.screen = { nil }
+            one.makeBody = { _ in Data("{}".utf8) }
+            one.configure { fresh, _ in old.target(fromPane: !fresh) }
+        }
+        prepare(one)
+        old.does = [.losesTheAnswer]
+        one.send(from: .menu)
+        await ended(one)
+        XCTAssertEqual(old.saved.count, 1)
+        XCTAssertEqual(one.notice, words)
+        XCTAssertNil(one.kept, "it doesn't go by itself")
+        // Over the cable or the link there is no second try, and it doesn't wait for one.
+        one.configure { _, _ in old.target(fromPane: false) }
+        old.does = [.losesTheAnswer]
+        one.send(from: .menu)
+        await ended(one)
+        XCTAssertEqual(one.notice, words)
+        XCTAssertNil(one.kept)
+        prepare(one)
+        // The same for one that has waited, and for one that was on its way when the app was closed.
+        NXSendReport.keep(.init(), defaults)
+        old.does = [.losesTheAnswer]
+        one.linkReady()
+        await ended(one)
+        XCTAssertEqual(one.notice, words)
+        XCTAssertNil(NXSendReport.kept(defaults))
+        NXSendReport.keep(.init(pc: pc), defaults)
+        let (later, _) = sender("older", defaults)
+        prepare(later)
+        later.linkReady()
+        await ended(later)
+        XCTAssertEqual(old.saved.count, 3)
+        XCTAssertEqual(later.notice, words)
+        XCTAssertNil(NXSendReport.kept(defaults))
+    }
+
+    /// While one that has waited is on its way, its PC is written down already.
+    func testB86ThePCIsWrittenDownBeforeTheReportGoes() async {
+        let (one, defaults) = sender("before")
+        var then: NXSendReport.Kept?
+        one.makeBody = { _ in Data("{}".utf8) }
+        one.configure { [pc] _, _ in NXReportTarget(supportsReport: true, fromPane: false, pc: pc, send: { _, _ in then = NXSendReport.kept(defaults); return .sent }) }
+        NXSendReport.keep(.init(), defaults)
+        one.linkReady()
+        await ended(one)
+        XCTAssertEqual(then?.pc, pc)
+        // The trust in this PC has ended: no other one gets it, and it is said.
+        NXSendReport.keep(.init(pc: pc), defaults)
+        one.hasTrustedPC = { $0 == nil }
+        one.notice = nil
+        one.linkReady()
+        await ended(one)
+        XCTAssertEqual(one.notice, NXReportSender.trustEnded)
+        XCTAssertNil(NXSendReport.kept(defaults))
+    }
+
+    // MARK: A report that waits says why
+
+    func testB86AReportThatWaitsSaysWhyItCannotGo() async {
+        let takes = Takes(pc), (one, defaults) = sender("why")
+        one.pause = 1_000_000
+        one.screen = { nil }
+        one.makeBody = { _ in Data("{}".utf8) }
+        var atHome = false
+        func prepare(_ one: NXReportSender) { one.configure { _, _ in atHome ? takes.target(fromPane: false) : nil } }
+        prepare(one)
+        one.send(from: .menu)
+        await ended(one)
+        XCTAssertEqual(one.statusLine, "A report goes to your PC by itself when this iPhone is at home.")
+        XCTAssertTrue(NXReportSender.isKept.hasSuffix("with everything the app has noted until then."), "what comes later is said")
+        // At home, and nobody has chosen a folder on the PC.
+        atHome = true
+        one.notice = nil
+        func come(_ one: NXReportSender, _ next: [Takes.Next]) async { takes.does = next; one.notice = nil; one.linkReady(); await ended(one) }
+        await come(one, [.says(.noFolder)])
+        let words = "A report still waits. Choose a report folder on the PC first: NewExplorer Companion, Settings > About > Report folder. It goes the next time you open NewExplorer at home."
+        XCTAssertEqual(one.notice, words)
+        XCTAssertEqual(one.statusLine, words)
+        // The same again is no news. Another reason is.
+        await come(one, [.says(.noFolder)])
+        XCTAssertNil(one.notice)
+        XCTAssertEqual(one.statusLine, words)
+        await come(one, [.says(.folderMissing)])
+        XCTAssertEqual(one.notice, NXReportSender.waits(.folderMissing))
+        for no in [NXSendReport.Outcome.nameTaken, .notTrusted, .olderCompanion, .failed(507)] {
+            await come(one, [.says(no)])
+            XCTAssertTrue(one.notice?.contains(no.text) == true, "\(no)")
+        }
+        // It is still there after a new start of the app. A tap that gets the same no says it at once, and the other one goes on waiting.
+        let (again, _) = sender("why", defaults)
+        again.pause = 1_000_000
+        again.screen = { nil }
+        again.makeBody = { _ in Data("{}".utf8) }
+        prepare(again)
+        XCTAssertEqual(again.statusLine, NXReportSender.waits(.failed(507)))
+        takes.does = [.says(.noFolder)]
+        again.send(from: .settings)
+        await ended(again)
+        XCTAssertEqual(again.notice, NXSendReport.Outcome.noFolder.text)
+        XCTAssertEqual(again.statusLine, words)
+        // Too soon after another one needs nobody: it comes again. Then it goes.
+        await come(again, [.says(.tooSoon)])
+        XCTAssertEqual(takes.saved.count, 1)
+        XCTAssertEqual(again.notice, "Report sent. Saved in the report folder on your PC.")
+        XCTAssertNil(again.statusLine)
+    }
+
+    // MARK: Connect is over when the connection is ready
+
+    /// The PC answers, and the link to it doesn't come up. That isn't connected: Away is tried when it is set up, and the last no is said.
+    func testB86ConnectIsOverOnlyWhenTheConnectionIsReady() async {
+        let why = "The PC didn't accept this iPhone's saved token. Add the PC again in NewExplorer."
+        func press(away: Bool, link: String?) async -> (asked: [String], said: [String], ways: WaySwitch) {
+            var asked: [String] = [], said: [String] = []
+            weak var here: WaySwitch?
+            let ways = WaySwitch(chosen: ChosenWay(), showsNo: 60, isOnWiFi: { true }, reach: { _ in
+                said.append(here?.trying.map(WaySwitch.tryingTitle) ?? "")
+                return true
+            }, ready: { _ in
+                said.append(here?.trying.map(WaySwitch.tryingTitle) ?? "")
+                return link
+            })
+            here = ways
+            await BestWay.connect(BestWay.ways(to: pc, cable: false, onWiFi: true, away: away), home: { asked.append($0.link.rawValue); return await ways.choose($0) },
+                                  away: { asked.append("away") })
+            return (asked, said, ways)
+        }
+        var (asked, said, ways) = await press(away: true, link: nil)
+        XCTAssertEqual(asked, ["wifi"])
+        XCTAssertEqual(said, ["Connecting over Wi-Fi…", "PC found. Connecting…"])
+        XCTAssertEqual(ways.switched, 1)
+        XCTAssertNil(ways.words(for: pc))
+
+        (asked, said, ways) = await press(away: true, link: why)
+        XCTAssertEqual(asked, ["wifi", "away"])
+        XCTAssertEqual(ways.switched, 0)
+        XCTAssertNil(ways.no, "Away says itself how it went")
+        // It was asked and said nothing. Then the page doesn't say that nothing answers at home.
+        XCTAssertEqual(ways.words(for: pc)?.0, why)
+        XCTAssertNil(ways.words(for: other))
+        ways.isHere(other)
+        XCTAssertNotNil(ways.notReady)
+        ways.isHere(pc)
+        XCTAssertNil(ways.words(for: pc))
+
+        (asked, said, ways) = await press(away: false, link: why)
+        XCTAssertEqual(asked, ["wifi"])
+        XCTAssertEqual(ways.no?.words, why)
+        XCTAssertEqual(ways.failures, 1)
+        // With the cable in use it stays, and a new try begins without the old words.
+        let beside = WaySwitch(chosen: ChosenWay(), showsNo: 60, isOnWiFi: { true }, reach: { _ in true }, ready: { _ in why })
+        await beside.choose(.init(pc: pc, link: .wifi, otherStays: true))
+        XCTAssertEqual(beside.no?.words, "Wi-Fi didn’t get ready. " + why + " The cable stays in use. Copies go on.")
+        XCTAssertNil(beside.notReady)
+    }
+
+    // MARK: A PC that doesn't answer any more
+
+    /// Always open, and somebody presses Close now at home. The folder in the pane stays open, and the page doesn't say "Connected away from home"
+    /// or "In use", and "Last seen" stays at the last answer. The next answer brings it back.
+    func testB86APCThatDoesNotAnswerIsNotConnected() throws {
+        let trust = try trusted([pc]), pages = PCPages(defaults: try XCTUnwrap(UserDefaults(suiteName: "B86-silent-" + UUID().uuidString)))
+        let field: [String: Any] = ["allowed": true, "key": true, "open": true, "left": 604_800, "always": true, "port": 28431, "address": "203.0.113.7", "door": other]
+        XCTAssertTrue(trust.took(AwayKey(number: "n", certificate: Data([1]), at: Date()), try XCTUnwrap(PCAway(field)), of: pc))
+        let last = Date(timeIntervalSinceNow: -7200)
+        pages.here(pc, way: "away", now: last)
+        // As the main screen counts its panes.
+        func row() throws -> PCRow {
+            try XCTUnwrap(PCRow.list(servers: [server(pc)], records: trust.records, cable: nil, link: nil, panes: [], away: trust.awayUntil(pc) == nil ? [] : [pc],
+                                     foldersOutside: [pc], pages: pages.pages, wantsWiFi: { _ in false }).first)
+        }
+        func line(_ row: PCRow) -> String? { AwayRow(row.record?.away, inUse: row.inUse == .away, built: true).word }
+        XCTAssertEqual(try row().inUse, .away)
+        XCTAssertEqual(line(try row()), "In use")
+        XCTAssertFalse(try row().saysItself, "only an answer of the PC moves \"Last seen\", not the open folder")
+
+        MyDevices.shared.isSilent(pc, over: .away, trust: trust)
+        var now = try row()
+        XCTAssertNil(now.inUse)
+        XCTAssertFalse(now.here)
+        XCTAssertTrue(now.hasFolderOutside, "the folder stays open, and the page goes on asking")
+        XCTAssertEqual(line(now), "Didn’t answer")
+        XCTAssertEqual(now.outside(built: true), .didntAnswer)
+        XCTAssertEqual(now.line(), "Last seen " + DeviceWords.time(last))
+        let noted = trust.records[pc]
+        MyDevices.shared.isSilent(pc, over: .away, trust: trust)
+        XCTAssertEqual(trust.records[pc], noted, "the same again isn't written down")
+
+        MyDevices.shared.answered(pc.lowercased(), over: .away, trust: trust, pages: pages)
+        now = try row()
+        XCTAssertEqual(now.inUse, .away)
+        XCTAssertEqual(line(now), "In use")
+        XCTAssertLessThan(Date().timeIntervalSince(try XCTUnwrap(now.last.seen)), 5)
+        // Its door turns this iPhone away: not connected either.
+        MyDevices.shared.isSilent(pc, over: .away, .notLetIn, trust: trust)
+        XCTAssertEqual(try row().outside(built: true), .turnedAway)
+    }
+
+    /// The same for a PC that only a pane has open over Wi-Fi, because the link goes to another one.
+    func testB86WhoAnswersIsRemembered() throws {
+        let answers = PCAnswers()
+        XCTAssertFalse(answers.isSilent(pc, over: .wifi))
+        XCTAssertTrue(answers.heard(pc, over: .wifi, now: 100).isDue)
+        XCTAssertFalse(answers.heard(pc, over: .wifi, now: 110).isDue, "not each answer is written down")
+        XCTAssertFalse(answers.noAnswer(pc, over: .wifi, since: 105), "another request has had its answer since")
+        XCTAssertTrue(answers.noAnswer(pc, over: .wifi, since: 111))
+        XCTAssertTrue(answers.isSilent(pc.lowercased(), over: .wifi))
+        XCTAssertFalse(answers.isSilent(pc, over: .away), "each way for itself")
+        XCTAssertFalse(answers.isSilent(other, over: .wifi))
+        XCTAssertFalse(answers.noAnswer(pc, over: .wifi, since: 112), "known already")
+        let (isNews, isDue) = answers.heard(pc, over: .wifi, now: 113)
+        XCTAssertTrue(isNews && isDue)
+        XCTAssertFalse(answers.isSilent(pc, over: .wifi))
+        // The cable says itself when it is out.
+        XCTAssertFalse(answers.noAnswer(pc, over: .usb, since: 200))
+        XCTAssertFalse(answers.noAnswer(nil, over: .wifi, since: 200))
+        for code in [URLError.Code.timedOut, .cannotConnectToHost, .cannotFindHost, .notConnectedToInternet] { XCTAssertTrue(PCAnswers.isNoAnswer(URLError(code)), "\(code)") }
+        for code in [URLError.Code.networkConnectionLost, .cancelled, .badServerResponse] { XCTAssertFalse(PCAnswers.isNoAnswer(URLError(code)), "\(code)") }
+        let silent = PCRow.list(servers: [server(pc)], records: try trusted([pc]).records, cable: nil, link: nil, panes: [], pages: [:], wantsWiFi: { _ in false })
+        XCTAssertEqual(silent.first?.here, false)
+        let linked = try XCTUnwrap(PCRow.list(servers: [server(pc)], records: try trusted([pc]).records, cable: nil, link: server(pc).id, panes: [], pages: [:], wantsWiFi: { _ in false }).first)
+        XCTAssertTrue(linked.wifi && linked.saysItself)
     }
 
     private func server(_ pc: String) -> SavedWebDAVServer {

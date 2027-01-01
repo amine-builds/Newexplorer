@@ -3031,7 +3031,7 @@ tEl("tRepSend").addEventListener("click", async () => {
     // Without a folder, Send report opens Choose… first.
     if (!st || !st.folder) { if (!await repPick()) return; }
     const r = await api("/_nx_ui/report/send", { method: "POST" });
-    toast("ok", (r && r.pc_only ? "Report saved with the PC's part only. " : "Report saved. ") + "Google Drive uploads it when it is running and online.");
+    toast("ok", "Saved in the report folder on this PC" + (r && r.pc_only ? ", with the PC's part only." : "."));
   }
   catch (e) { repFail(e, "Couldn't send the report"); }
   finally { btn.disabled = false; repLoad(); }
