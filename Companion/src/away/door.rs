@@ -5,6 +5,7 @@
 //! Behind the lock the same code serves as at home (`server.rs`), as `Road::Away`, so the one check decides what may be asked.
 //!
 //! The list of open connections and the word "closed" are under one lock. So nobody slips in while it closes.
+use std::collections::HashMap;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -24,9 +25,12 @@ use crate::server::Rooms;
 use crate::trust::certificate_hash;
 
 /// Before the lock. When the places are taken, one that waits goes (`who_goes`), never the new one, and without an answer.
-const MOST_THREADS: usize = 128;
-const MOST_WAITING: usize = 64;
+/// The threads: one for each place before the lock and behind it, and 40 more for those who are just leaving.
+const MOST_THREADS: usize = 320;
+const MOST_WAITING: usize = 256;
 const MOST_FROM_ONE_ADDRESS: usize = 16;
+/// An iPhone opens up to eight connections at once. With no more than these an address isn't a crowd of its own.
+const AT_ONCE: usize = 8;
 /// An iPhone on mobile data needs a few tenths of a second for its greeting. Whoever still waits after this long can go first.
 const WAITED_ENOUGH: Duration = Duration::from_secs(1);
 /// Behind the lock, counted apart from the connections at home.
@@ -71,14 +75,16 @@ struct Waits {
 
 /// Who goes when one more comes `from` there. `w`: the longest waiting first. An address with all its places gives its own oldest. When all
 /// places are taken, the oldest goes if it has waited enough. Else a few strangers could push out an iPhone in the middle of its greeting
-/// just by calling often, so then the address with the most places gives its oldest.
+/// just by calling often, so then the address with the most places gives its oldest, if it has more than an iPhone needs. When many strangers
+/// have a place or two each, nobody has that many, and the oldest goes: the iPhone with its eight would be the one with the most.
 fn who_goes(w: &[Waits], from: IpAddr, now: Instant) -> Option<usize> {
-    let places = |ip: IpAddr| w.iter().filter(|x| x.from == ip).count();
-    if places(from) >= MOST_FROM_ONE_ADDRESS { return w.iter().position(|x| x.from == from); }
+    let mut places = HashMap::new();
+    for x in w { *places.entry(x.from).or_insert(0) += 1; }
+    if places.get(&from).is_some_and(|n| *n >= MOST_FROM_ONE_ADDRESS) { return w.iter().position(|x| x.from == from); }
     if w.len() < MOST_WAITING { return None; }
     if now.saturating_duration_since(w[0].since) >= WAITED_ENOUGH { return Some(0); }
-    let most = w.iter().map(|x| places(x.from)).max()?;
-    w.iter().position(|x| places(x.from) == most)
+    let most = places.values().copied().max().filter(|n| *n > AT_ONCE);
+    Some(most.and_then(|most| w.iter().position(|x| places[&x.from] == most)).unwrap_or(0))
 }
 
 #[derive(Default)]

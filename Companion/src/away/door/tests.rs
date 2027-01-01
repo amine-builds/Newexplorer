@@ -576,34 +576,39 @@ fn b86_a_crowd_at_the_door_shuts_nobody_out() {
     assert!(t.elapsed() < Duration::from_secs(8));
 }
 
-/// 64 may wait at the door, 16 from one address. Whoever has waited enough goes first, and before that the address with the most places.
+/// 256 may wait at the door, 16 from one address. Whoever has waited enough goes first. Before that the address with the most places gives one,
+/// if it has more than the eight of an iPhone, and else the oldest goes.
 #[test]
 fn b86_the_places_at_the_door() {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let now = Instant::now() + Duration::from_secs(60);
-    let ip = |a: usize| IpAddr::from([203, 0, 113, a as u8]);
+    let ip = |a: usize| IpAddr::from([203, 0, (a / 250) as u8, (a % 250) as u8]);
     // Nobody is cut here, so one socket does for all of them.
     let one = TcpStream::connect(l.local_addr().unwrap()).unwrap();
     let waits = |number: usize, from: usize, ms: u64| Waits { number, from: ip(from), socket: one.try_clone().unwrap(), since: now - Duration::from_millis(ms) };
     let goes = |w: &[Waits], from: usize| who_goes(w, ip(from), now).map(|i| w[i].number);
+    const IPHONE: usize = 999;
     // One address has 16 places, and then its own oldest goes, also while there is room.
     let mut w: Vec<Waits> = (0..16).map(|n| waits(n, 1, 900)).collect();
     assert_eq!((goes(&w, 1), goes(&w, 2)), (Some(0), None));
-    // The iPhone is in the middle of its greeting, with eight calls at once. Five strangers have all the other places and call again and again.
-    w = (0..8).map(|n| waits(n, 200, 300)).chain((8..64).map(|n| waits(n, 1 + n % 5, 100))).collect();
-    assert_eq!((goes(&w, 6), goes(&w, 1), goes(&w, 200)), (Some(8), Some(8), Some(8)), "the oldest of the address with the most places, never the iPhone");
+    // The iPhone is in the middle of its greeting, with eight calls at once. Twenty strangers have all the other places and call again and again.
+    w = (0..8).map(|n| waits(n, IPHONE, 300)).chain((8..256).map(|n| waits(n, n % 20, 100))).collect();
+    assert_eq!((goes(&w, 400), goes(&w, 1), goes(&w, IPHONE)), (Some(8), Some(8), Some(8)), "the oldest of the address with the most places, never the iPhone");
     // Only one place less in all. Then nobody goes.
     let last = w.pop().unwrap();
-    assert_eq!(goes(&w, 6), None);
+    assert_eq!(goes(&w, 400), None);
     w.push(last);
     // Somebody who says nothing and has waited a second goes before all others, whoever has more places.
     w[0].since = now - Duration::from_secs(1);
-    assert_eq!(goes(&w, 6), Some(0));
+    assert_eq!(goes(&w, 400), Some(0));
     w[0].since = now - Duration::from_millis(999);
-    assert_eq!(goes(&w, 6), Some(8));
-    // Each place another address: the oldest.
-    w = (0..64).map(|n| waits(n, n, 100)).collect();
-    assert_eq!(goes(&w, 200), Some(0));
+    assert_eq!(goes(&w, 400), Some(8));
+    // A big crowd with one place each. The iPhone has the most places, but no more than it needs, so the oldest goes and not the iPhone.
+    w = (0..100).map(|n| waits(n, n, 300)).chain((100..108).map(|n| waits(n, IPHONE, 200))).chain((108..256).map(|n| waits(n, n, 100))).collect();
+    assert_eq!((goes(&w, 400), goes(&w, IPHONE)), (Some(0), Some(0)), "the oldest, never the iPhone");
+    // With one more than eight an address gives its own oldest.
+    w[255].from = ip(IPHONE);
+    assert_eq!(goes(&w, 400), Some(100));
 
     // The door does as it says: the new one always gets its place, and the one that goes is cut.
     let h = Home::new("places");
@@ -617,6 +622,95 @@ fn b86_the_places_at_the_door() {
     opening.leaves_the_place(5);
     opening.leaves_the_place(99);
     assert_eq!(who(&opening), [4].into_iter().chain(6..20).collect::<Vec<_>>());
+}
+
+/// A call from any address of this computer itself (127.x.y.z), because one address gets only 16 places.
+fn call_from(ip: [u8; 4], port: u16) -> io::Result<TcpStream> {
+    #[repr(C)]
+    struct Address { family: u16, port: u16, ip: [u8; 4], zero: [u8; 8] }
+    let address = |ip: [u8; 4], port: u16| Address { family: 2, port: port.to_be(), ip, zero: [0; 8] };
+    #[cfg(windows)]
+    type Number = usize;
+    #[cfg(not(windows))]
+    type Number = i32;
+    #[cfg_attr(windows, link(name = "ws2_32"))]
+    extern "system" {
+        fn socket(family: i32, kind: i32, protocol: i32) -> Number;
+        fn bind(socket: Number, address: *const Address, length: i32) -> i32;
+        fn connect(socket: Number, address: *const Address, length: i32) -> i32;
+    }
+    // SAFETY: the new socket belongs to `call` alone, and both addresses live until the calls have come back.
+    unsafe {
+        let new = socket(2, 1, 0);
+        if new == !0 { return Err(io::Error::last_os_error()); }
+        #[cfg(windows)]
+        let call = <TcpStream as std::os::windows::io::FromRawSocket>::from_raw_socket(new as u64);
+        #[cfg(not(windows))]
+        let call = <TcpStream as std::os::fd::FromRawFd>::from_raw_fd(new);
+        if bind(new, &address(ip, 0), 16) != 0 || connect(new, &address([127, 0, 0, 1], port), 16) != 0 { return Err(io::Error::last_os_error()); }
+        Ok(call)
+    }
+}
+
+/// This test alone has about 1,200 sockets open, and Linux often allows a program only 1,024.
+fn many_sockets() {
+    #[cfg(target_os = "linux")]
+    {
+        #[repr(C)]
+        struct Limit { now: u64, most: u64 }
+        extern "C" {
+            fn getrlimit(what: i32, limit: *mut Limit) -> i32;
+            fn setrlimit(what: i32, limit: *const Limit) -> i32;
+        }
+        let mut l = Limit { now: 0, most: 0 };
+        // SAFETY: both only read or write `l`. 7: open files.
+        unsafe { if getrlimit(7, &mut l) == 0 && l.now < 8192 { l.now = l.most.min(8192); setrlimit(7, &l); } }
+    }
+}
+
+/// All 256 places before the lock are taken by 300 strangers with an address each, and the iPhone still gets its 24 places behind it. Then
+/// everything is full, and "Close now" cuts all 280 within two seconds.
+#[test]
+fn b86_a_full_door_lets_the_iphone_in_and_closes_in_time() {
+    many_sockets();
+    // Long enough that no stranger goes by himself, also on a busy PC.
+    let mut h = Home::with("full", Duration::from_secs(60));
+    fs::File::create(h.root.join("big.bin")).unwrap().set_len(BIG as u64).unwrap();
+    let (grant, mine) = h.let_in(A);
+    h.open();
+    let (mut crowd, mut inside): (Vec<TcpStream>, Vec<Line>) = Default::default();
+    let port = h.port;
+    let more = |n: usize, crowd: &mut Vec<TcpStream>| for _ in 0..n {
+        let i = crowd.len();
+        let mut c = call_from([127, 7, (i / 200) as u8, (i % 200) as u8 + 1], port).unwrap();
+        // Some say nothing, and some begin like a greeting.
+        if i % 3 == 0 { let _ = c.write_all(&[0x16, 3, 1, 2, 0, 1]); }
+        c.set_nonblocking(true).unwrap();
+        crowd.push(c);
+    };
+    let here = |crowd: &[TcpStream]| crowd.iter().filter(|c| matches!((&**c).read(&mut [0u8; 8]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)).count();
+    more(300, &mut crowd);
+    until("the 44 oldest went", || h.kept_out() == 44);
+    assert_eq!(here(&crowd), MOST_WAITING);
+    for n in 0..MOST_INSIDE {
+        let mut line = h.visit(&mine).unwrap();
+        assert_eq!(ask(&mut line, "GET", "/a.txt", &grant, &[], b"").unwrap().0, 200, "{n}");
+        // Every third one is in the middle of a download that nobody reads.
+        if n % 3 == 0 { line.write_all(head("GET", "/big.bin", &grant, &[], 0).as_bytes()).unwrap(); }
+        inside.push(line);
+    }
+    more(MOST_INSIDE, &mut crowd);
+    until("their places are taken again", || here(&crowd) == MOST_WAITING);
+    assert_eq!(h.home("GET", "/a.txt", &grant, &[], b"").0, 200);
+
+    let t = Instant::now();
+    h.away.close().unwrap();
+    let closed = t.elapsed();
+    for c in &mut crowd { c.set_nonblocking(false).unwrap(); c.set_read_timeout(Some(Duration::from_secs(5))).unwrap(); dies(c); }
+    for line in &mut inside { line.sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap(); dies(line); }
+    let all = t.elapsed();
+    assert!(closed < SOON && all < SOON, "closed after {closed:?}, the last one gone after {all:?}");
+    until("another program may have the port", || TcpListener::bind((Ipv4Addr::LOCALHOST, h.port)).is_ok());
 }
 
 /// Behind the lock 24 at once, and they take no place of the ones at home.
