@@ -112,7 +112,11 @@ final class Build80CorrectionTests: XCTestCase {
             if fresh { return NXReportTarget(supportsReport: true, fromPane: false, send: { _, _ in freshSends += 1; return .sent }) }
             return NXReportTarget(supportsReport: true, fromPane: true, send: { _, _ in paneSends += 1; throw URLError(.networkConnectionLost) })
         }
-        await sender.run(.init(), waited: false)
+        func tap() async {
+            sender.send(from: .settings)
+            for _ in 0..<50 where sender.sending { try? await Task.sleep(nanoseconds: 20_000_000) }
+        }
+        await tap()
         XCTAssertEqual(asked, [false, true])
         XCTAssertEqual(paneSends, 1)
         XCTAssertEqual(freshSends, 1)
@@ -123,7 +127,7 @@ final class Build80CorrectionTests: XCTestCase {
             asked.append(fresh)
             return NXReportTarget(supportsReport: true, fromPane: true, send: { _, _ in .noFolder })
         }
-        await sender.run(.init(), waited: false)
+        await tap()
         XCTAssertEqual(asked, [false])
         XCTAssertEqual(sender.notice, NXSendReport.Outcome.noFolder.text)
     }

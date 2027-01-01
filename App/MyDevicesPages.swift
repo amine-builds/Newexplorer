@@ -428,10 +428,10 @@ struct DevicePage: View {
             if !row.open { Section { trustState(row) } }
             Group {
                 if row.outside() != .nothing || isOpening(row) {
-                    Section { connectButton(row) } footer: { footerOutside(row) }
+                    Section { connectButton(row) } footer: { underConnect(row, "device-away-words") }
                 } else if isMissing(row) {
                     // Build 85: the note stands under its row, not in it. The round corner of the row cut off a letter of its second line.
-                    Section { buttons(row) } footer: { notFound(row) }
+                    Section { buttons(row) } footer: { underConnect(row, "device-not-found") }
                 } else if let problem = outside.problem, problem.shows(on: row) {
                     // A pane has it open from outside, and it couldn't be opened in the other one.
                     Section { buttons(row) } footer: { redWords(problem) }
@@ -518,27 +518,13 @@ struct DevicePage: View {
         .accessibilityIdentifier("pc-trust-disconnect")
     }
 
-    private func footerOutside(_ row: PCRow) -> some View {
-        let (words, isRed) = wordsOutside(row)
-        return Text(words).font(.footnote).foregroundStyle(isRed ? Seaglass.red : .secondary).padding(.top, 8).accessibilityIdentifier("device-away-words")
+    private func underConnect(_ row: PCRow, _ id: String) -> some View {
+        let (words, isRed) = row.underConnect(isOpening: isOpening(row), ways: ways, problem: outside.problem, busy: bridge.wifiLinkPCName, onWiFi: WiFiStatus.shared.isOnWiFi)
+        return Text(words).font(.footnote).foregroundStyle(isRed ? Seaglass.red : .secondary).padding(.top, 8).accessibilityIdentifier(id)
     }
 
     private func redWords(_ problem: AwayProblem) -> some View {
         Text(problem.words).font(.footnote).foregroundStyle(Seaglass.red).padding(.top, 8).accessibilityIdentifier("device-away-words")
-    }
-
-    private func wordsOutside(_ row: PCRow) -> (String, isRed: Bool) {
-        if isOpening(row) { return (AwayWords.seconds, false) }
-        if let problem = outside.problem, problem.shows(on: row) { return (problem.words, true) }
-        // "Connect" looks at home now, or found no other way.
-        if let words = ways.words(for: row.fingerprint) { return words }
-        switch row.outside() {
-        case .nothing: return ("", false)
-        case let .shows(until): return (AwayWords.nothingAtHome(until: until), false)
-        case .mayBeOpen: return (AwayWords.mayBeOpen, false)
-        case .didntAnswer: return (AwayWords.noAnswer, true)
-        case .turnedAway: return (AwayWords.notLetIn, true)
-        }
     }
 
     // MARK: Open files, Send text, Disconnect, or Connect
@@ -569,15 +555,6 @@ struct DevicePage: View {
 
     /// Trusted, nobody has pressed Disconnect, and it isn't here.
     private func isMissing(_ row: PCRow) -> Bool { !row.here && row.server != nil && row.open }
-
-    private func notFound(_ row: PCRow) -> some View {
-        let (words, isRed) = row.waits ? (LinkTurn.words(busy: bridge.wifiLinkPCName), false) : ways.words(for: row.fingerprint) ?? (WaySwitch.notFound(onWiFi: WiFiStatus.shared.isOnWiFi), false)
-        return Text(words)
-            .font(.footnote)
-            .foregroundStyle(isRed ? Seaglass.red : .secondary)
-            .padding(.top, 8)
-            .accessibilityIdentifier("device-not-found")
-    }
 
     private func connect(_ row: PCRow) {
         connecting = true
@@ -652,6 +629,7 @@ struct DevicePage: View {
         } header: { Text("Connection") } footer: {
             if let trying = ways.trying, trying.pc == row.fingerprint, row.atHome { Text(WaySwitch.tryingWords(trying)) }
             else if let no = ways.no, no.of.pc == row.fingerprint, row.atHome { Text(no.words).foregroundStyle(Seaglass.red) }
+            else if let waiting = ways.waiting, waiting.of.pc == row.fingerprint, row.atHome { Text(waiting.words) }
             else if let words = linkProblem(row) { Text(words).foregroundStyle(Seaglass.orange).accessibilityIdentifier("usb-wifi-link-status") }
             else if let state = row.fingerprint.flatMap({ setUp.state(of: $0) }) { setUpWords(state, row) }
         }

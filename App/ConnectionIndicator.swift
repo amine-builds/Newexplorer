@@ -318,8 +318,8 @@ enum ConnectionIndicator {
     }
 
     /// `offline`: a saved PC and when it was here last, for when nothing is connected. `awayUntil`: until when each PC stays open that is in
-    /// use from outside, by its name in `details`.
-    static func bubble(_ details: [Detail], trying: WaySwitch.Try? = nil, no: WaySwitch.No? = nil, cableOnly: Bool = false, browsing: Bool = false,
+    /// use from outside, by its name in `details`. `waiting`: a PC that the Wi-Fi link goes to after another PC's copy.
+    static func bubble(_ details: [Detail], trying: WaySwitch.Try? = nil, no: WaySwitch.No? = nil, waiting: WaySwitch.No? = nil, cableOnly: Bool = false, browsing: Bool = false,
                        offline: (name: String, seen: Date?)? = nil, awayUntil: [String: Date] = [:], now: Date = Date()) -> Bubble {
         if let trying { return Bubble(title: WaySwitch.tryingTitle(trying), lines: WaySwitch.stays(trying).map { [$0 + " until it works."] } ?? []) }
         if let no { return Bubble(title: WaySwitch.noTitle(no.of), lines: [WaySwitch.stays(no.of).map { $0 + ". Copies go on." } ?? no.words], failed: true) }
@@ -348,6 +348,7 @@ enum ConnectionIndicator {
         var bubble = names.count == 1 ? Bubble(title: names[0], lines: [words(names[0])])
             : Bubble(title: "Connected", lines: names.map { $0 + ": " + words($0) })
         if browsing { bubble.lines.append("The PC is browsing this iPhone now.") }
+        if let waiting { bubble.lines.append(waiting.words) }
         return bubble
     }
     private static func short(_ route: ConnectionRoute) -> String { route == .usb ? "Cable" : route.tag }
@@ -531,7 +532,7 @@ struct ConnectionIndicatorButton: View {
 
     private var bubble: ConnectionIndicator.Bubble {
         ConnectionIndicator.bubble(ConnectionIndicator.details(routes, active: activeRoutes, usbPeer: usbPeer, wifiPC: wifiPC, panePeers: panePeers),
-                                   trying: ways.trying, no: ways.no, cableOnly: cableOnly, browsing: pcBrowsing, offline: offline, awayUntil: awayUntil)
+                                   trying: ways.trying, no: ways.no, waiting: ways.waiting, cableOnly: cableOnly, browsing: pcBrowsing, offline: offline, awayUntil: awayUntil)
     }
 
     /// A place of its own over the sign of that way.

@@ -152,14 +152,15 @@ final class Build80AppTests: XCTestCase {
     /// Build 86: it stays until it has gone, and not for 7 days only. One that an older version has kept gets its number now.
     func testAReportThatWaitsStaysUntilItHasGone() {
         let defaults = UserDefaults(suiteName: "B80-mark-" + UUID().uuidString)!
-        XCTAssertNil(NXSendReport.kept(defaults))
+        XCTAssertEqual(NXSendReport.kept(defaults), [])
         defaults.set(Date(timeIntervalSince1970: 1_766_400_000).timeIntervalSince1970, forKey: NXSendReport.markKey)
         let one = NXSendReport.kept(defaults)
-        XCTAssertNotNil(PassedText.number(one?.number))
+        XCTAssertEqual(one.count, 1)
+        XCTAssertNotNil(PassedText.number(one.first?.number))
         XCTAssertNil(defaults.object(forKey: NXSendReport.markKey))
         XCTAssertEqual(NXSendReport.kept(defaults), one, "the number stays the same")
-        NXSendReport.drop(defaults)
-        XCTAssertNil(NXSendReport.kept(defaults))
+        NXSendReport.keep([], defaults)
+        XCTAssertEqual(NXSendReport.kept(defaults), [])
     }
 
     func testThePCsAnswersInWords() {
