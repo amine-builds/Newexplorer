@@ -104,6 +104,16 @@ struct Inner {
     cut_busy: Vec<u64>,
 }
 
+/// Build 87: why the places of a device weren't changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RulesError { Place(crate::rules::NoPlace), Trust(TrustError) }
+
+impl RulesError {
+    pub fn words(self) -> &'static str {
+        match self { RulesError::Place(no) => no.words(), RulesError::Trust(no) => no.message() }
+    }
+}
+
 type OnCut = Box<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Default)]
@@ -212,6 +222,7 @@ impl PhoneTunnels {
         let out = {
             let mut t = self.trust();
             match action {
+                #[cfg(test)]
                 "approve" => t.approve(pairing_id),
                 "decline" => t.decline(pairing_id),
                 "revoke" => t.revoke(pairing_id),
@@ -226,6 +237,13 @@ impl PhoneTunnels {
             self.cut_phone(&phone);
         }
         crate::nxlog::log(&format!("Trusted devices: {action} {}", if out.is_ok() { "done" } else { "failed" }));
+        out
+    }
+
+    /// Approve in the window. Build 87: with the level that was chosen there for the shared folder.
+    pub fn approve(&self, pairing_id: &str, level: crate::rules::Level) -> Result<(), TrustError> {
+        let out = self.trust().approve_with(pairing_id, level);
+        crate::nxlog::log(&format!("Trusted devices: approve {}", if out.is_ok() { "done" } else { "failed" }));
         out
     }
 
@@ -257,6 +275,21 @@ impl PhoneTunnels {
     /// Build 84: true while this grant and this word still count, for work that takes a while. Build 85: a text that comes in slowly.
     pub fn word_live(&self, pairing_id: &str, grant: &str, word: Word) -> bool {
         self.trust().word_live(pairing_id, grant, word)
+    }
+
+    /// Build 87: the places of the device whose share grant this is. None: the grant opens nothing any more.
+    pub fn rules_of(&self, pairing_id: &str, grant: &str) -> Option<crate::rules::Rules> { self.trust().rules_of(pairing_id, grant) }
+
+    /// Build 87: one change of a device's places, only from the Companion window.
+    pub fn change_rules(&self, pairing_id: &str, change: impl FnOnce(&mut crate::rules::Rules) -> Result<(), crate::rules::NoPlace>) -> Result<(), RulesError> {
+        let out = (|| {
+            let mut t = self.trust();
+            let mut rules = t.list().into_iter().find(|d| d.pairing_id == pairing_id).ok_or(RulesError::Trust(TrustError::Unknown))?.rules;
+            change(&mut rules).map_err(RulesError::Place)?;
+            t.set_rules(pairing_id, rules).map_err(RulesError::Trust)
+        })();
+        crate::nxlog::log(&format!("Trusted devices: the folders {}", if out.is_ok() { "changed" } else { "couldn't be changed" }));
+        out
     }
 
     // Build 86: the key for the way in from outside (`trust.rs`)

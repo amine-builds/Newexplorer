@@ -6,6 +6,15 @@
 
 The published version is [2.0.81](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.81). Builds 72–80 were development snapshots after [2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71), and their changes are in 2.0.81. Use matching iPhone and Windows versions for paired features.
 
+### 2.0.87 (build 87)
+
+Development build. Paired device testing is pending. Both the iPhone app and the Windows Companion have changes.
+
+- **Rules for each device** on the PC. On its page in **My devices** you choose the folders that it may open, each with one of three levels: **Look and copy**, **Also add** and **Everything**. Devices that are trusted already keep the shared folder with Everything.
+- A new device begins with Look and copy. You choose it in the question on the PC.
+- A rule that gets narrower counts at once. A copy that runs stops, and the original stays.
+- Replacing, renaming, moving and deleting from outside is one switch for each device. It is off at first, and it never allows more than at home.
+
 ### 2.0.86 (build 86)
 
 Development build. Paired device testing is pending. Both the iPhone app and the Windows Companion have changes.

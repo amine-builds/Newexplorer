@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 
 use crate::crypto::{constant_time_eq, to_hex, Sha256};
+use crate::rules::Rules;
 
 /// Most devices kept, in every state together.
 pub const MAX_DEVICES: usize = 16;
@@ -184,12 +185,14 @@ pub struct Device {
     system: String,
     /// Build 86: its keys for the way in from outside. They end with the word `away`.
     away: AwayKeys,
+    /// Build 87: its places on this PC. None: it has no rules of its own, so the shared folder with everything, as before.
+    rules: Option<Rules>,
     /// Build 84: fields of this iPhone that this version doesn't know. Saved again as they are.
     other: Map<String, Value>,
 }
 
 /// Build 84: the fields of a device in `trusted-devices.json` that this version knows.
-const DEVICE_FIELDS: [&str; 11] = ["pairing_id", "phone_id", "name", "state", "revoked_by", "peer_confirmed", "paused", "allow", "kind", "system", "away_keys"];
+const DEVICE_FIELDS: [&str; 12] = ["pairing_id", "phone_id", "name", "state", "revoked_by", "peer_confirmed", "paused", "allow", "kind", "system", "away_keys", "rules"];
 /// Build 84: the fields of the whole file that this version knows.
 const FILE_FIELDS: [&str; 5] = ["version", "devices", "tombstones", "secrets", "secrets_held"];
 
@@ -198,6 +201,13 @@ fn unknown_fields(v: &Value, known: &[&str]) -> Map<String, Value> {
     v.as_object()
         .map(|o| o.iter().filter(|(k, _)| !known.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect())
         .unwrap_or_default()
+}
+
+/// "Disconnect" was pressed. While a device has rules that an older Companion couldn't keep, that one reads "paused" always (`save`). Somebody
+/// can have pressed Connect there.
+fn was_paused(d: &Value) -> bool {
+    let for_all = d["paused"].as_bool().unwrap_or(false);
+    for_all && d["rules"]["paused"].as_bool().unwrap_or(true)
 }
 
 impl Device {
@@ -214,6 +224,7 @@ impl Device {
     fn drop_allowances(&mut self) {
         self.allow.clear();
         self.away = AwayKeys::default();
+        self.rules = None;
         self.other.clear();
     }
 }
@@ -237,6 +248,8 @@ pub struct DeviceView {
     pub system: String,
     /// Build 86: it has a key for the way in from outside.
     pub away_key: bool,
+    /// Build 87: its places on this PC.
+    pub rules: Rules,
 }
 
 impl DeviceView {
@@ -521,7 +534,7 @@ impl TrustStore {
                 state,
                 revoked_by,
                 peer_confirmed: d["peer_confirmed"].as_bool().unwrap_or(false),
-                paused: d["paused"].as_bool().unwrap_or(false),
+                paused: was_paused(&d),
                 key,
                 grant,
                 unread: false,
@@ -529,6 +542,7 @@ impl TrustStore {
                 kind: d["kind"].as_str().unwrap_or("phone").to_string(),
                 system: d["system"].as_str().unwrap_or("ios").to_string(),
                 away: AwayKeys::read(&d["away_keys"]),
+                rules: d.get("rules").map(Rules::read),
                 other: unknown_fields(&d, &DEVICE_FIELDS),
             };
             match device.state {
@@ -582,6 +596,7 @@ impl TrustStore {
                 kind: "phone".into(),
                 system: "ios".into(),
                 away: AwayKeys::default(),
+                rules: None,
                 other: Map::new(),
             });
         }
@@ -637,6 +652,15 @@ impl TrustStore {
                 }
                 if !d.away.is_empty() {
                     saved["away_keys"] = d.away.saved();
+                }
+                if let Some(rules) = &d.rules {
+                    saved["rules"] = rules.saved();
+                    // Build 87: an older Companion knows no rules and would open the shared folder with everything. For it this device is
+                    // disconnected, and whether it really is stands beside the rules.
+                    if !rules.hold_in_an_older_companion() {
+                        saved["rules"]["paused"] = json!(d.paused);
+                        saved["paused"] = json!(true);
+                    }
                 }
                 saved
             })
@@ -766,6 +790,7 @@ impl TrustStore {
             kind: "phone".into(),
             system: if system.is_empty() { "ios".into() } else { system.to_string() },
             away: AwayKeys::default(),
+            rules: None,
             other: Map::new(),
         };
         let code = self.code_of(&device).unwrap_or_default();
@@ -776,8 +801,13 @@ impl TrustStore {
         Ok(PeerView::Pending { code })
     }
 
-    /// Approve on this PC. Any earlier pairing of the same iPhone is replaced and its key buried.
-    pub fn approve(&mut self, pairing_id: &str) -> Result<(), TrustError> {
+    /// For tests: with everything in the shared folder, as every device had it before Build 87.
+    #[cfg(test)]
+    pub fn approve(&mut self, pairing_id: &str) -> Result<(), TrustError> { self.approve_with(pairing_id, crate::rules::Level::All) }
+
+    /// Approve on this PC. Any earlier pairing of the same iPhone is replaced and its key buried. Build 87: `level` is what it may do in the
+    /// shared folder.
+    pub fn approve_with(&mut self, pairing_id: &str, level: crate::rules::Level) -> Result<(), TrustError> {
         let i = self.find(pairing_id).ok_or(TrustError::Unknown)?;
         if self.devices[i].state != PairState::Pending || self.devices[i].key.is_none() {
             return Err(TrustError::Invalid);
@@ -801,8 +831,28 @@ impl TrustStore {
             s.devices[i].grant = Some(new_grant().ok_or(TrustError::NotSaved)?);
             // Build 84: a new pairing begins without any word, also when it takes the place of an older one.
             s.devices[i].drop_allowances();
+            s.devices[i].rules = Some(Rules::shared(level)).filter(|r| *r != Rules::default());
             Ok(())
         })
+    }
+
+    /// Build 87: the places of an approved device, as the window sets them. A change that only takes away holds at once, whether or not it
+    /// can be saved, as `revoke` does. One that gives something counts only once it is saved.
+    pub fn set_rules(&mut self, pairing_id: &str, rules: Rules) -> Result<(), TrustError> {
+        let i = self.find(pairing_id).ok_or(TrustError::Unknown)?;
+        if self.devices[i].state != PairState::Approved { return Err(TrustError::Invalid); }
+        let new = (rules != Rules::default()).then_some(rules);
+        if new.clone().unwrap_or_default().no_wider_than(&self.devices[i].rules.clone().unwrap_or_default()) {
+            self.devices[i].rules = new;
+            return self.save().map_err(held_not_saved);
+        }
+        self.commit(|s| { s.devices[i].rules = new; Ok(()) })
+    }
+
+    /// Build 87: the places of the device whose grant this is. None: the grant opens nothing any more.
+    pub fn rules_of(&self, pairing_id: &str, grant: &str) -> Option<Rules> {
+        if !self.grant_live(pairing_id, grant) { return None; }
+        self.find(pairing_id).map(|i| self.devices[i].rules.clone().unwrap_or_default())
     }
 
     /// Build 84: gives an approved iPhone a word. It counts only once it is saved.
@@ -1130,6 +1180,7 @@ impl TrustStore {
                 kind: d.kind.clone(),
                 system: d.system.clone(),
                 away_key: !d.away.is_empty(),
+                rules: d.rules.clone().unwrap_or_default(),
             })
             .collect()
     }
@@ -1220,6 +1271,7 @@ mod dpapi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::Level;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
@@ -1619,6 +1671,96 @@ mod tests {
         s.offer(PID_B, "B", "iPhone", &key('b')).unwrap();
         s.approve(PID_B).unwrap();
         s
+    }
+
+    fn place(folder: Option<&str>, level: Level) -> crate::rules::Place { crate::rules::Place { folder: folder.map(str::to_string), level } }
+
+    /// What Build 86 writes after it has read this file: it keeps the fields of a device that it doesn't know.
+    fn saved_by_build_86(v: &Value, press: Option<(&str, bool)>) -> Value {
+        let mut out = v.clone();
+        if let Some((pairing, paused)) = press { row_mut(&mut out, pairing)["paused"] = json!(paused); }
+        out
+    }
+
+    /// Build 87: the saved file goes from 86 to 87, back and forth again. Nobody has more at any time than was chosen.
+    #[test]
+    fn b87_the_saved_rules_from_86_to_87_and_back() {
+        let whole = if cfg!(windows) { r"C:\Work" } else { "/Work" };
+        let dir = temp_dir("rules");
+        let fail = Arc::new(AtomicBool::new(false));
+        // 86: two trusted devices, without rules.
+        let mut s = paired(&dir, &fail);
+        assert!(row(&saved(&dir), PID_A).get("rules").is_none(), "the file of a device without rules is as before");
+        let (ga, gb) = (s.share_grant(PID_A, &key('a')).unwrap(), s.share_grant(PID_B, &key('b')).unwrap());
+        // 87: they keep what they had. A gets less, B keeps all and gets a folder more.
+        assert_eq!(s.rules_of(PID_A, &ga), Some(Rules::default()));
+        s.set_rules(PID_A, Rules { places: vec![place(None, Level::Look), place(Some(whole), Level::Add)], outside: true }).unwrap();
+        s.set_rules(PID_B, Rules { places: vec![place(None, Level::All), place(Some(whole), Level::All)], outside: false }).unwrap();
+        let file = saved(&dir);
+        // For 86 A is disconnected: that one would open the shared folder with everything. B has no less there than here.
+        assert_eq!((&row(&file, PID_A)["paused"], &row(&file, PID_B)["paused"]), (&json!(true), &json!(false)));
+        // Back in 86, it is saved there, and forth again.
+        write(&dir, &saved_by_build_86(&file, None));
+        let s = store(&dir, &fail);
+        assert!(s.grant_live(PID_A, &ga) && !s.list().iter().any(|d| d.paused), "nobody pressed Disconnect");
+        assert_eq!(s.rules_of(PID_A, &ga).unwrap().places[0].level, Level::Look);
+        assert_eq!(s.rules_of(PID_B, &gb).unwrap().places.len(), 2);
+        // Disconnect here, then 86, then 87: still disconnected. Without its grant no rules come out.
+        let mut s = s;
+        s.set_paused(PID_A, true).unwrap();
+        write(&dir, &saved_by_build_86(&saved(&dir), None));
+        let mut s = store(&dir, &fail);
+        assert!(!s.grant_live(PID_A, &ga) && s.rules_of(PID_A, &ga).is_none());
+        // Connect pressed in 86 counts there for 86, and here it is connected with its own rules.
+        write(&dir, &saved_by_build_86(&saved(&dir), Some((PID_A, false))));
+        s = store(&dir, &fail);
+        assert!(s.grant_live(PID_A, &ga));
+        assert_eq!(s.rules_of(PID_A, &ga).unwrap().places[0].level, Level::Look);
+        // B is disconnected in 86.
+        write(&dir, &saved_by_build_86(&saved(&dir), Some((PID_B, true))));
+        s = store(&dir, &fail);
+        assert!(!s.grant_live(PID_B, &gb));
+        // Rules that can't be read open nothing, and they don't become "everything" the next time it is saved.
+        let mut broken = saved(&dir);
+        row_mut(&mut broken, PID_A)["rules"] = json!({ "places": "all", "paused": false });
+        write(&dir, &broken);
+        s = store(&dir, &fail);
+        assert!(s.rules_of(PID_A, &ga).unwrap().places.is_empty());
+        s.set_paused(PID_B, true).unwrap();
+        assert!(store(&dir, &fail).rules_of(PID_A, &ga).unwrap().places.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build 87: less counts at once, also when it can't be saved. More counts only when it is saved. A new pairing has what was chosen for it.
+    #[test]
+    fn b87_less_counts_at_once_and_more_when_it_is_saved() {
+        let dir = temp_dir("narrow");
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut s = store(&dir, &fail);
+        s.offer(PID_A, "A", "iPhone", &key('a')).unwrap();
+        assert_eq!(s.set_rules(PID_A, Rules::shared(Level::Look)), Err(TrustError::Invalid), "only an approved pairing");
+        s.approve_with(PID_A, Level::Look).unwrap();
+        let grant = s.share_grant(PID_A, &key('a')).unwrap();
+        let now = |s: &TrustStore| s.rules_of(PID_A, &grant).unwrap();
+        assert_eq!(now(&s), Rules::shared(Level::Look));
+        fail.store(true, Ordering::SeqCst);
+        assert_eq!(s.set_rules(PID_A, Rules::shared(Level::All)), Err(TrustError::NotSaved));
+        assert_eq!(now(&s), Rules::shared(Level::Look));
+        fail.store(false, Ordering::SeqCst);
+        s.set_rules(PID_A, Rules { outside: true, ..Rules::shared(Level::All) }).unwrap();
+        fail.store(true, Ordering::SeqCst);
+        for less in [Rules::shared(Level::All), Rules::shared(Level::Add), Rules { places: vec![], outside: false }] {
+            assert!(matches!(s.set_rules(PID_A, less.clone()), Err(TrustError::HeldNotSaved)), "{less:?}");
+            assert_eq!(now(&s), less);
+        }
+        fail.store(false, Ordering::SeqCst);
+        // Paired once more: what the older pairing had doesn't come along.
+        s.set_rules(PID_A, Rules::default()).unwrap();
+        s.offer(PID_B, "A", "iPhone", &key('b')).unwrap();
+        s.approve_with(PID_B, Level::Add).unwrap();
+        let grant = s.share_grant(PID_B, &key('b')).unwrap();
+        assert_eq!(s.rules_of(PID_B, &grant), Some(Rules::shared(Level::Add)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Build 84: both words begin as no for every iPhone. A yes counts only when it is saved, a no at once.

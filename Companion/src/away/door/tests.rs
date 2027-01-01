@@ -129,7 +129,7 @@ impl Home {
             fast_extensions: true, max_streams: 4, lan_enabled: Arc::new(AtomicBool::new(true)), thumbnails: false, self_update: None, tls: None,
             phone_tunnels: phones.clone(), away: away.clone(), peer_id: "AB".repeat(32), previews: None,
             // The shared password opens everything at home, so a refusal from outside isn't because of this switch.
-            shared_password: Arc::new(AtomicBool::new(true)), gate: Default::default(), cable: None, road: Default::default(), visit: None,
+            shared_password: Arc::new(AtomicBool::new(true)), gate: Default::default(), cable: None, road: Default::default(), visit: None, reach: Default::default(), shared: None,
         };
         let server = CompanionServer::bind("127.0.0.1:0", house).unwrap();
         let rooms = server.rooms();
@@ -989,6 +989,53 @@ fn b86_always_open_the_real_door_changes_its_certificate() {
     until("the next one answers", || with(&next).is_ok_and(|code| code == 200));
     assert!(with(&first).is_err(), "the old one is gone");
     assert_eq!(h.away.window()["always"], json!(true));
+}
+
+/// Build 87: the switch for outside, one for each device. It gives no more than the place has at home, and its end counts at once.
+#[test]
+fn b87_the_switch_for_outside_is_for_one_device_and_never_more_than_at_home() {
+    use crate::rules::{Level, Rules};
+    let mut h = Home::new("outside");
+    let (a, b) = (h.let_in(A), h.let_in(B));
+    h.open();
+    let go = |who: &(String, Id), method: &str, path: &str, more: &[(&str, &str)], body: &[u8]| h.outside(&who.1, method, path, &who.0, more, body).unwrap();
+    let why = |a: &(u16, String, Vec<u8>)| a.1.lines().find_map(|l| l.strip_prefix("X-NX-Refusal: ").map(str::to_string)).unwrap_or_default();
+    let level = |who| serde_json::from_slice::<Value>(&go(who, "GET", "/_nx/v1/caps", &[], b"").2).unwrap()["level"].as_str().unwrap().to_string();
+    let set = |places: Level, outside: bool| h.phones.change_rules(A, |r| { *r = Rules { outside, ..Rules::shared(places) }; Ok(()) }).unwrap();
+    let put = |name: &str| fs::write(h.root.join(name), b"hello").unwrap();
+
+    // Off, as at first.
+    assert_eq!((level(&a), level(&b)), ("add".into(), "add".into()));
+    assert_eq!(why(&go(&a, "DELETE", "/a.txt", &[], b"")), "away");
+    // On for A: replace, rename and delete. B is as before.
+    set(Level::All, true);
+    assert_eq!((level(&a), level(&b)), ("all".into(), "add".into()));
+    assert_eq!(go(&a, "PUT", "/a.txt", &[], b"new").0, 204);
+    assert_eq!(go(&a, "MOVE", "/a.txt", &[("Destination", "/b.txt"), ("Overwrite", "F")], b"").0, 201);
+    assert_eq!(why(&go(&b, "DELETE", "/b.txt", &[], b"")), "away");
+    assert_eq!(go(&a, "DELETE", "/b.txt", &[], b"").0, 204);
+    // The switch gives nothing that the place doesn't have at home. The words say then that it isn't because of outside.
+    for (place, code) in [(Level::Look, 403), (Level::Add, 201)] {
+        set(place, true);
+        put("a.txt");
+        assert_eq!(level(&a), place.word());
+        assert_eq!(go(&a, "PUT", "/free.txt", &[], b"new").0, code);
+        for (method, body) in [("DELETE", &b""[..]), ("PUT", b"new")] {
+            let no = go(&a, method, "/a.txt", &[], body);
+            assert_eq!((no.0, why(&no).as_str()), (403, "level"), "{method} {place:?}");
+        }
+        let _ = fs::remove_file(h.root.join("free.txt"));
+    }
+    // Looking only, and off: no more than looking.
+    set(Level::Look, false);
+    assert_eq!((level(&a), go(&a, "PUT", "/free.txt", &[], b"new").0), ("look".into(), 403));
+    // Off again while a line is open: it holds for the next request on it.
+    set(Level::All, true);
+    let mut line = h.visit(&a.1).unwrap();
+    assert_eq!(ask(&mut line, "PUT", "/a.txt", &a.0, &[], b"one").unwrap().0, 204);
+    set(Level::All, false);
+    assert_eq!(why(&ask(&mut line, "PUT", "/a.txt", &a.0, &[], b"two").unwrap()), "away");
+    assert_eq!(fs::read(h.root.join("a.txt")).unwrap(), b"one");
 }
 
 /// The port is taken by another program: nothing opens, and the reason is said.

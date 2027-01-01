@@ -566,6 +566,10 @@ html.compact .nav.navnew::after{position:absolute;right:5px;top:5px}
 .dvln>span:first-of-type{flex:1;min-width:0}
 .dvln>span:last-child{color:#485c76;text-align:right}
 .dvln>span.ok{color:#1E7B34}.dvln>span.warn{color:#a84f00;font-weight:600}
+.dvrules h3,.dvask h3{margin:0 0 6px}.dvrules>small,.dvask>small{display:block;margin-top:8px}.dvrules small.warn{color:#a84f00}
+.dvplace{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 0;border-top:1px solid rgba(18,34,59,.09)}
+.dvplace .awseg{flex:1 0 100%}.dvplace.off .dvgrow,.dvplace.off .dvi{opacity:.55}.dvplace+.dvbtns{margin-top:6px}
+.dvask{margin:0 0 16px}.dvrules .awseg.wide button,.dvask .awseg.wide button{min-width:0;flex:1 1 auto;padding:0 6px;font-size:13px;white-space:nowrap}
 .dvmay{cursor:pointer;border-bottom:1px solid rgba(18,34,59,.09);gap:18px;font-size:14px}
 .dvmay small{display:block;margin-top:2px}
 .dvmay>span.sw:last-child{text-align:left}

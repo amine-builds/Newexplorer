@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use crate::crypto::{generate_hex_id, Sha256};
 use crate::file_id::{file_identity, FileIdentity, Finished};
 use crate::fs_ops::{
-    check_dest_revision, free_space, is_revision, publish_file, resolve_jailed_path, said, valid_id, FsError, Place, WITHDRAWN,
+    check_dest_revision, free_space, is_revision, publish_file, resolve_jailed_path, said, valid_id, FsError, Place,
 };
 use crate::stages::{Stages, COPY_PREFIX};
 
@@ -56,6 +56,8 @@ pub struct CopyParams {
     pub overwrite: bool,
     pub revision: Option<String>,
     pub root_path: PathBuf,
+    /// It is the shared folder.
+    pub shared: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -266,7 +268,7 @@ impl CopyJob {
         CopyJob {
             id: id.to_string(),
             owner: owner.to_string(),
-            params: CopyParams { from_norm: String::new(), to_norm: String::new(), overwrite: false, revision: None, root_path: PathBuf::new() },
+            params: CopyParams { from_norm: String::new(), to_norm: String::new(), overwrite: false, revision: None, root_path: PathBuf::new(), shared: true },
             copied: AtomicU64::new(0),
             total: 0,
             cancel: AtomicBool::new(true),
@@ -405,9 +407,30 @@ impl CopyManager {
         }
     }
 
+    /// In the shared folder.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn start_copy(
         self: &Arc<Self>,
+        id: &str,
+        owner: &str,
+        root: &Path,
+        from: &str,
+        to: &str,
+        overwrite: bool,
+        revision: Option<&str>,
+        operation: &str,
+        stops: Arc<dyn Fn() -> Option<&'static str> + Send + Sync>,
+    ) -> Result<CopySnapshot, CopyHttpError> {
+        self.start_copy_in(true, id, owner, root, from, to, overwrite, revision, operation, stops)
+    }
+
+    /// `shared`: `request_root` is the shared folder, and the copy ends when another one is chosen. Otherwise it is a place of a device
+    /// (`rules.rs`), and `stops` knows when that ends.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_copy_in(
+        self: &Arc<Self>,
+        shared: bool,
         id: &str,
         owner: &str,
         request_root: &Path,
@@ -416,7 +439,7 @@ impl CopyManager {
         overwrite: bool,
         revision: Option<&str>,
         operation: &str,
-        access_live: Arc<dyn Fn() -> bool + Send + Sync>,
+        stops: Arc<dyn Fn() -> Option<&'static str> + Send + Sync>,
     ) -> Result<CopySnapshot, CopyHttpError> {
         if !valid_id(id) {
             return Err(CopyHttpError::new(400, None, "Invalid copy job id."));
@@ -441,6 +464,7 @@ impl CopyManager {
             overwrite,
             revision: rev.clone(),
             root_path: request_root.to_path_buf(),
+            shared,
         };
 
         // Rule 2 & 3: check existing job by id FIRST (idempotent for same owner & params; hidden from other owners).
@@ -474,10 +498,10 @@ impl CopyManager {
         if self.shutdown.load(Ordering::Relaxed) {
             return Err(CopyHttpError::new(503, None, "Server is shutting down."));
         }
-        if !access_live() {
-            return Err(CopyHttpError::new(403, None, WITHDRAWN));
+        if let Some(why) = stops() {
+            return Err(CopyHttpError::new(403, None, why));
         }
-        if *self.live_root.read().unwrap_or_else(|p| p.into_inner()) != request_root {
+        if shared && *self.live_root.read().unwrap_or_else(|p| p.into_inner()) != request_root {
             return Err(CopyHttpError::new(409, Some("root-changed"), "Shared folder changed. Reconnect to the PC."));
         }
 
@@ -555,7 +579,7 @@ impl CopyManager {
         let worker_job = Arc::clone(&job);
         let op = operation.to_string();
         let spawn = thread::Builder::new().name("nx-copy".into()).spawn(move || {
-            manager.run_job(worker_job, src_path, src_sym, dst_path, original_dest, op, access_live);
+            manager.run_job(worker_job, src_path, src_sym, dst_path, original_dest, op, stops);
         });
         if let Err(e) = spawn {
             job.set_terminal(CopyStatus::failed(500, None, format!("Could not start copy worker: {e}")));
@@ -614,7 +638,7 @@ impl CopyManager {
         dst_path: PathBuf,
         original_dest: Option<fs::Metadata>,
         operation: String,
-        access_live: Arc<dyn Fn() -> bool + Send + Sync>,
+        stops: Arc<dyn Fn() -> Option<&'static str> + Send + Sync>,
     ) {
         let started = Instant::now();
         #[cfg(test)]
@@ -627,10 +651,10 @@ impl CopyManager {
             if job.cancel.load(Ordering::SeqCst) {
                 return Err(CopyStatus::Cancelled);
             }
-            if !access_live() {
-                return Err(CopyStatus::failed(403, None, WITHDRAWN));
+            if let Some(why) = stops() {
+                return Err(CopyStatus::failed(403, None, why));
             }
-            if *self.live_root.read().unwrap_or_else(|p| p.into_inner()) != job.params.root_path {
+            if job.params.shared && *self.live_root.read().unwrap_or_else(|p| p.into_inner()) != job.params.root_path {
                 return Err(CopyStatus::failed(409, Some("root-changed"), "Shared folder changed. Reconnect to the PC."));
             }
             Ok(())
@@ -1024,6 +1048,7 @@ fn source_still_same(src_path: &Path, input: &File, orig_meta: &fs::Metadata, or
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs_ops::WITHDRAWN;
     use crate::fs_ops::resource_stamp;
     use std::sync::mpsc;
     use std::time::UNIX_EPOCH;
@@ -1070,7 +1095,7 @@ mod tests {
                 false,
                 None,
                 "",
-                Arc::new(|| true),
+                Arc::new(|| None),
             )
             .unwrap();
         assert_eq!(snap.state, "done");
@@ -1100,7 +1125,7 @@ mod tests {
         });
 
         let snap = mgr
-            .start_copy(&hex_id(2), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| true))
+            .start_copy(&hex_id(2), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| None))
             .unwrap();
         assert_eq!(snap.state, "failed");
         assert_eq!(snap.status, Some(409));
@@ -1127,7 +1152,7 @@ mod tests {
         });
 
         let snap = mgr
-            .start_copy(&hex_id(3), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| true))
+            .start_copy(&hex_id(3), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| None))
             .unwrap();
         assert_eq!(snap.state, "failed");
         assert_eq!(snap.status, Some(409));
@@ -1154,7 +1179,7 @@ mod tests {
         });
         let live_check = live.clone();
         let snap = mgr
-            .start_copy(&hex_id(4), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(move || live_check.load(Ordering::SeqCst)))
+            .start_copy(&hex_id(4), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(move || (!live_check.load(Ordering::SeqCst)).then_some(WITHDRAWN)))
             .unwrap();
         assert_eq!(snap.state, "failed");
         assert_eq!(snap.status, Some(403));
@@ -1174,7 +1199,7 @@ mod tests {
             ..Default::default()
         });
         let snap2 = mgr2
-            .start_copy(&hex_id(5), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| true))
+            .start_copy(&hex_id(5), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| None))
             .unwrap();
         assert_eq!(snap2.state, "failed");
         assert_eq!(snap2.status, Some(409));
@@ -1193,7 +1218,7 @@ mod tests {
             ..Default::default()
         });
         let snap3 = mgr3
-            .start_copy(&hex_id(6), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| true))
+            .start_copy(&hex_id(6), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| None))
             .unwrap();
         assert_eq!(snap3.state, "failed");
         assert_eq!(snap3.status, Some(503));
@@ -1216,7 +1241,7 @@ mod tests {
             ..Default::default()
         });
         let err = mgr
-            .start_copy(&hex_id(7), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| true))
+            .start_copy(&hex_id(7), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| None))
             .unwrap_err();
         assert_eq!(err.status, 507);
         assert_eq!(err.refusal, Some("disk-full"));
@@ -1229,7 +1254,7 @@ mod tests {
             ..Default::default()
         });
         let snap = mgr
-            .start_copy(&hex_id(8), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| true))
+            .start_copy(&hex_id(8), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| None))
             .unwrap();
         assert_eq!(snap.state, "failed");
         assert_eq!(snap.status, Some(507));
@@ -1272,7 +1297,7 @@ mod tests {
         let root_start = root.clone();
         let id_start = id.clone();
         let starter = thread::spawn(move || {
-            mgr_start.start_copy(&id_start, "pairing a", &root_start, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| true))
+            mgr_start.start_copy(&id_start, "pairing a", &root_start, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| None))
         });
 
         hit_rx.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -1288,7 +1313,7 @@ mod tests {
         mgr.set_hooks(TestHooks::default());
         let id2 = hex_id(10);
         let done = mgr
-            .start_copy(&id2, "pairing a", &root, "/src.bin", "/dst2.bin", false, None, "", Arc::new(|| true))
+            .start_copy(&id2, "pairing a", &root, "/src.bin", "/dst2.bin", false, None, "", Arc::new(|| None))
             .unwrap();
         assert_eq!(done.state, "done");
         let after = mgr.cancel_copy(&id2, "pairing a", false).unwrap();
@@ -1306,13 +1331,13 @@ mod tests {
 
         let id = hex_id(11);
         let first = mgr
-            .start_copy(&id, "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| true))
+            .start_copy(&id, "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| None))
             .unwrap();
         assert_eq!(first.state, "done");
 
         // Same start sent twice returns the same completed job (never 409, never copies twice).
         let second = mgr
-            .start_copy(&id, "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| true))
+            .start_copy(&id, "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| None))
             .unwrap();
         assert_eq!(second.state, "done");
         assert_eq!(second.sha256, first.sha256);
@@ -1321,7 +1346,7 @@ mod tests {
         assert!(mgr.get_status(&id, "pairing b").is_none());
         assert!(mgr.cancel_copy(&id, "pairing b", false).is_none());
         let steal = mgr
-            .start_copy(&id, "pairing b", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| true))
+            .start_copy(&id, "pairing b", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| None))
             .unwrap_err();
         assert_eq!(steal.status, 409);
 
@@ -1339,14 +1364,14 @@ mod tests {
 
         let mgr = Arc::new(CopyManager::new(Arc::new(RwLock::new(root.clone())), Arc::new(AtomicBool::new(false))));
         let ok = mgr
-            .start_copy(&hex_id(12), "pairing a", &root, "/src.bin", "/dst.bin", true, Some(&rev), "", Arc::new(|| true))
+            .start_copy(&hex_id(12), "pairing a", &root, "/src.bin", "/dst.bin", true, Some(&rev), "", Arc::new(|| None))
             .unwrap();
         assert_eq!(ok.state, "done");
         assert_eq!(fs::read(&dst).unwrap(), b"new-content-12345");
 
         // Stale revision is refused before start with 412 destination-changed.
         let err = mgr
-            .start_copy(&hex_id(13), "pairing a", &root, "/src.bin", "/dst.bin", true, Some(&rev), "", Arc::new(|| true))
+            .start_copy(&hex_id(13), "pairing a", &root, "/src.bin", "/dst.bin", true, Some(&rev), "", Arc::new(|| None))
             .unwrap_err();
         assert_eq!(err.status, 412);
         assert_eq!(err.refusal, Some("destination-changed"));
@@ -1362,7 +1387,7 @@ mod tests {
             ..Default::default()
         });
         let mid = mgr
-            .start_copy(&hex_id(15), "pairing a", &root, "/src.bin", "/dst.bin", true, Some(&rev2), "", Arc::new(|| true))
+            .start_copy(&hex_id(15), "pairing a", &root, "/src.bin", "/dst.bin", true, Some(&rev2), "", Arc::new(|| None))
             .unwrap();
         assert_eq!(mid.state, "failed");
         assert_eq!(mid.status, Some(412));
@@ -1389,7 +1414,7 @@ mod tests {
             ..Default::default()
         });
         let snap = mgr
-            .start_copy(&hex_id(14), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| true))
+            .start_copy(&hex_id(14), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| None))
             .unwrap();
         assert_eq!(snap.state, "failed");
         assert!(!no_stages_left(&root), "simulated crash leaves the stage file");
@@ -1423,7 +1448,7 @@ mod tests {
             ..Default::default()
         });
         let snap = mgr
-            .start_copy(&hex_id(16), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| true))
+            .start_copy(&hex_id(16), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| None))
             .unwrap();
         assert_eq!(snap.state, "failed");
         assert_eq!(snap.refusal, Some("checksum-mismatch"));
@@ -1456,7 +1481,7 @@ mod tests {
             ..Default::default()
         });
         let snap = mgr
-            .start_copy(&hex_id(17), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "32323232323232323232323232323232", Arc::new(|| true))
+            .start_copy(&hex_id(17), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "32323232323232323232323232323232", Arc::new(|| None))
             .unwrap();
         let _ = killer.join();
         assert_eq!(snap.state, "failed", "Companion shutdown must not end as cancelled");
@@ -1483,7 +1508,7 @@ mod tests {
         let op = "33333333333333333333333333333333";
         let live_check = live.clone();
         let snap = mgr
-            .start_copy(&hex_id(18), "pairing a", &root, "/src.bin", "/dst.bin", false, None, op, Arc::new(move || live_check.load(Ordering::SeqCst)))
+            .start_copy(&hex_id(18), "pairing a", &root, "/src.bin", "/dst.bin", false, None, op, Arc::new(move || (!live_check.load(Ordering::SeqCst)).then_some(WITHDRAWN)))
             .unwrap();
         assert_eq!(snap.state, "failed");
         assert_eq!(snap.status, Some(403));
@@ -1516,7 +1541,7 @@ mod tests {
             for _ in 0..2 {
                 assert_eq!(mgr.cancel_copy(&id, "pairing a", known).map(|s| s.state), answer);
             }
-            let snap = mgr.start_copy(&id, "pairing a", &root, "/src.bin", "/dst.bin", true, None, "", Arc::new(|| true)).unwrap();
+            let snap = mgr.start_copy(&id, "pairing a", &root, "/src.bin", "/dst.bin", true, None, "", Arc::new(|| None)).unwrap();
             assert_eq!(snap.state, "cancelled", "known: {known}");
             assert!(mgr.cancel_copy(&id, "pairing b", known).is_none(), "another iPhone neither sees nor ends it");
             // 2. The Cancel comes while the start still waits for a sleeping disk.
@@ -1529,7 +1554,7 @@ mod tests {
                 })),
                 ..Default::default()
             });
-            let snap = mgr.start_copy(&id2, "pairing a", &root, "/src.bin", "/dst.bin", true, None, "", Arc::new(|| true)).unwrap();
+            let snap = mgr.start_copy(&id2, "pairing a", &root, "/src.bin", "/dst.bin", true, None, "", Arc::new(|| None)).unwrap();
             assert_eq!(snap.state, "cancelled", "known: {known}");
             assert_eq!(fs::read(root.join("dst.bin")).unwrap(), b"old");
             assert!(no_stages_left(&root));
@@ -1559,7 +1584,7 @@ mod tests {
             ..Default::default()
         });
         let snap = mgr
-            .start_copy(&hex_id(31), "pairing a", &root, "/src.bin", "/dst.bin", true, None, "", Arc::new(|| true))
+            .start_copy(&hex_id(31), "pairing a", &root, "/src.bin", "/dst.bin", true, None, "", Arc::new(|| None))
             .unwrap();
         assert_eq!(fs::read(root.join("dst.bin")).unwrap(), b"the old file");
         assert_eq!(snap.state, "failed");
@@ -1601,7 +1626,7 @@ mod tests {
             })),
             ..Default::default()
         });
-        let snap = mgr.start_copy(&hex_id(40), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| true)).unwrap();
+        let snap = mgr.start_copy(&hex_id(40), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| None)).unwrap();
         assert_eq!(snap.state, "failed");
         assert!(!root.join("dst.bin").exists());
         held.lock().unwrap().take();
@@ -1643,7 +1668,7 @@ mod tests {
             })),
             ..Default::default()
         });
-        let snap = mgr.start_copy(&hex_id(id), "pairing a", &root, "/src.bin", "/dst.bin", true, None, "", Arc::new(|| true)).unwrap();
+        let snap = mgr.start_copy(&hex_id(id), "pairing a", &root, "/src.bin", "/dst.bin", true, None, "", Arc::new(|| None)).unwrap();
         held.lock().unwrap().take();
         let kept = fs::read(root.join("dst.bin")).unwrap();
         let clean = no_stages_left(&root);
@@ -1671,7 +1696,7 @@ mod tests {
         fs::write(root.join("src.bin"), b"new").unwrap();
         fs::write(root.join("dst.bin"), b"old").unwrap();
         let mgr = Arc::new(CopyManager::new(Arc::new(RwLock::new(root.clone())), Arc::new(AtomicBool::new(false))));
-        let snap = mgr.start_copy(&hex_id(38), "pairing a", &root, "/src.bin", "/dst.bin", true, None, "", Arc::new(|| true)).unwrap();
+        let snap = mgr.start_copy(&hex_id(38), "pairing a", &root, "/src.bin", "/dst.bin", true, None, "", Arc::new(|| None)).unwrap();
         assert_eq!(snap.state, "done");
         assert_eq!(mgr.cancel_copy(&hex_id(38), "pairing a", true).unwrap().state, "done", "still remembered");
         mgr.jobs.lock().unwrap().clear();
@@ -1693,7 +1718,7 @@ mod tests {
         fs::write(root.join("dst.bin"), b"old").unwrap();
         let mgr = Arc::new(CopyManager::new(Arc::new(RwLock::new(root.clone())), Arc::new(AtomicBool::new(false))));
         let start = |id: &str| {
-            mgr.start_copy(id, "pairing a", &root, "/src.bin", "/dst.bin", true, None, "", Arc::new(|| true)).unwrap().state
+            mgr.start_copy(id, "pairing a", &root, "/src.bin", "/dst.bin", true, None, "", Arc::new(|| None)).unwrap().state
         };
         let note = |n: usize| CopyJob::cancelled_before_start(&format!("{n:032x}"), "pairing a");
         let keep = |job: CopyJob| mgr.jobs.lock().unwrap().insert(job.id.clone(), Arc::new(job));
@@ -1750,7 +1775,7 @@ mod tests {
             ..Default::default()
         });
         let snap = mgr
-            .start_copy(&hex_id(34), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| true))
+            .start_copy(&hex_id(34), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| None))
             .unwrap();
         assert_eq!(snap.state, "done");
         assert_eq!(fs::read(root.join("dst.bin")).unwrap(), data);
@@ -1772,7 +1797,7 @@ mod tests {
             })),
             ..Default::default()
         });
-        let snap = mgr.start_copy(&hex_id(35), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| true)).unwrap();
+        let snap = mgr.start_copy(&hex_id(35), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| None)).unwrap();
         assert_eq!((snap.state, snap.refusal), ("failed", Some("source-changed")));
         assert!(!root.join("dst.bin").exists());
         let _ = fs::remove_dir_all(&root);

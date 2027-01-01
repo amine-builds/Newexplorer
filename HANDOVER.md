@@ -2,6 +2,34 @@
 
 Updated 1 January 2027. Read [project rules](AGENTS.md) and [verification steps](CONTRIBUTING.md) before editing. See [version history](CHANGELOG.md) for user-visible changes.
 
+## Build 87, local development, not finished
+
+Branch `dev/build87`, on top of `0c12742` (Build 86). Version 2.0.87 in both apps. Nothing of it has run on an iPhone or against a real PC yet.
+
+### Rules for each device
+
+**Problem.** Every trusted device could do everything in the one shared folder.
+
+**Words.** A device has **places**: folders of the PC, each with a level. `look`: list, read, search, size, checksum. `add`: and new files and folders with a free name. `all`: and replace, rename, move, delete.
+
+| Part | Where | What to know before changing it |
+| --- | --- | --- |
+| The rules | `Companion/src/rules.rs` (`Rules`, `Place`, `Level`) | A device without rules of its own has the shared folder with everything, as before. A place is saved as Windows writes its path itself (`fs::canonicalize`), and it is opened only when the same path still leads there: a link in its place opens nothing. A folder can't be added when it lies in another place or around one. When the shared folder is changed and two come to lie in each other, the lower level counts for both (`at_home`). What can't be read opens nothing. |
+| One place decides | `Companion/src/road.rs` (`Row.needs`, `may`) | Every row says the level that it needs, and `may` compares it with the level of the place. Where it depends on the request (a name that is taken, the app's own unfinished file `.NX-put-`), the check stands right before the change: `only_adds` and `replaces` in `server.rs`. |
+| The place of a request | `server.rs` (`place_of`, header `X-NX-Place`) | Looked up once, at the start of the request. Everything after that works with the folder it found. Without the header it is the first place, so an app of Build 86 works as before with one folder. `caps` names the places with an ID that doesn't show the path, the level on this way, and the root ID of the place. |
+| While something runs | `why_not`, `stops` in `fs_ops.rs` and `server_copy.rs` | An upload asks at every piece and at its end, a copy inside the PC and a download ask while they run. The reason in the report is `rule_changed`. An upload belongs to the place where it began. |
+| From outside | `Rules.outside` | Off: at most `add`, whatever the place has at home. On: the same as at home, never more. |
+| Saved | `trust.rs` (`set_rules`, `was_paused`) | In `trusted-devices.json`, field `rules` of the device, only when they differ from "everything in the shared folder". Less counts at once, also when it can't be saved; more only once it is saved. An earlier Companion knows no rules and would open everything. So for a device that has less than that, the field `paused` is true, which that Companion reads as "disconnected", and the real state stands in `rules.paused`. |
+| The window | `Companion/ui/app.js` (`dvRules`, `dvPlace`), `usb_bridge.rs` (`rules_route`) | On the page of the device. Approve sends the level; without one it is `look`. |
+
+Known issues:
+
+- With **Allow other WebDAV apps** on, whoever knows the shared password has the whole shared folder, a trusted device too. That is as before. The window says so under the folders.
+- A Companion older than Build 84 throws fields away that it doesn't know. There the device stays disconnected, and after **Connect** it has the shared folder with everything.
+- Somebody presses Connect and then Disconnect in a Build 86 Companion for a device that has less than everything: Build 87 takes it as connected, with its own rules.
+
+Tests: `road.rs` (`b87_every_request_with_every_level`: each row, level and way), `server.rs` (`b87_each_level_with_real_requests`, `b87_no_way_leads_out_of_a_place`, `b87_a_rule_that_gets_narrower_holds_for_what_runs`, `b87_a_file_that_is_written_stops_when_the_rule_gets_narrower`), `away/door/tests.rs` (`b87_the_switch_for_outside_is_for_one_device_and_never_more_than_at_home`), `trust.rs` (`b87_the_saved_rules_from_86_to_87_and_back`, `b87_less_counts_at_once_and_more_when_it_is_saved`), `rules.rs`, `usb_bridge.rs` (`b87_the_window_sets_the_folders_of_a_device`), `Scripts/test_rules87.cjs`.
+
 ## Build 86, local development, not finished
 
 Branch `dev/build86`, on top of `a590203` (Build 85). Version 2.0.86 in both apps. **Away** opens the files of a PC from outside its home network. The Companion has a door of its own for it, and an iPhone gets a key for this door at home. Away is switched on in both apps. Away has been tried over mobile data with the real app and the real Companion (`d59d56f`): one copy to the iPhone and one to the PC, without an error.

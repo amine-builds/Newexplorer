@@ -42,6 +42,7 @@ mod phone_tunnel;
 mod protocol;
 mod report;
 mod road;
+mod rules;
 mod save_job;
 mod self_update;
 mod server;
@@ -434,6 +435,8 @@ fn main() {
         cable: cable.clone(),
         road: Default::default(),
         visit: None,
+        reach: Default::default(),
+        shared: None,
     };
 
     let dav_port = port.unwrap_or(app_cfg.lan_port);

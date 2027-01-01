@@ -149,6 +149,9 @@ fn reason_words(word: &str) -> &'static str {
         "revision_changed" | "destination_changed" | "changed" => "it had changed in the meantime",
         "source_changed" => "the original changed during the copy",
         "root_changed" | "other_folder" => "the PC shares another folder now, or the Companion was started again",
+        "place-closed" => "this device doesn't open this folder of the PC any more",
+        "place-gone" => "this folder isn't on the PC now",
+        "level" | "rule_changed" => "this device may not do that in this folder of the PC",
         "access_withdrawn" | "not_trusted" => "this iPhone's access to the PC has ended",
         "checksum_mismatch" => "the copy wasn't the same as the original",
         "unverified" => "the copy couldn't be compared with the original",
@@ -863,7 +866,7 @@ mod tests {
         let window = include_str!("nxlog.rs").split("const WINDOW_DOING: &[&str] = &[").nth(1).unwrap().split("];").next().unwrap();
         for w in window.split('"').skip(1).step_by(2) { assert_ne!(doing_words(w), capital(&w.replace('_', " ")), "{w} has no sentence"); }
         for w in ["conflict", "not_found", "refused_by_system", "in_use", "revision_changed", "destination_changed", "bad_request", "body_ended", "timed_out",
-            "disk", "io", "outside_root", "link", "name", "access_withdrawn", "old_open", "old_write_protected", "root_itself", "source_changed", "disk_full",
+            "disk", "io", "outside_root", "link", "name", "access_withdrawn", "level", "rule_changed", "old_open", "old_write_protected", "root_itself", "source_changed", "disk_full",
             "root_changed", "checksum_mismatch", "shutting_down"] { assert!(!reason_words(w).is_empty(), "{w}"); }
     }
 

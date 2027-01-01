@@ -752,6 +752,7 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
     let mut has_trust_ended = false;
     let mut has_pc_refused_system = false;
     let mut has_pc_refused_name = false;
+    let mut has_pc_refused_level = false;
     let mut has_pc_refused_403 = false;
     // Build 84: what kept the old file in its place.
     let mut old_file_stayed: Option<&str> = None;
@@ -809,6 +810,9 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
         // other 403 responses follow the PC's reason word or fall back to "the PC refused it (403)".
         if st == "access_withdrawn" || reason == Some("access_withdrawn") || status == Some(401) {
             has_trust_ended = true;
+        } else if matches!(reason, Some("level" | "rule_changed")) {
+            // Build 87: its folders and levels in the PC's window.
+            has_pc_refused_level = true;
         } else if reason == Some("old_open") {
             old_file_stayed = Some("a program on the PC had the old file open");
         } else if reason == Some("old_write_protected") {
@@ -1018,8 +1022,11 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
     if has_pc_refused_name {
         causes.push("the name has a character that Windows doesn't allow".into());
     }
+    if has_pc_refused_level {
+        causes.push("this device may not do that in this folder of the PC".into());
+    }
     causes.extend(old_file_stayed.map(String::from));
-    if has_pc_refused_403 && !has_trust_ended && !has_pc_refused_system && !has_pc_refused_name && old_file_stayed.is_none() {
+    if has_pc_refused_403 && !has_trust_ended && !has_pc_refused_system && !has_pc_refused_name && !has_pc_refused_level && old_file_stayed.is_none() {
         causes.push("the PC refused it (403)".into());
     }
     if has_pc_disk_full {
@@ -2517,6 +2524,8 @@ mod tests {
         // Build 84: what kept the old file in its place, after an answer (with its status) and after a copy inside the PC (without).
         for (stage, reason, words) in [("filesystem_error", "old_open", "a program on the PC had the old file open"),
                                        ("pc_copy_failed", "old_open", "a program on the PC had the old file open"),
+                                       ("filesystem_error", "rule_changed", "this device may not do that in this folder of the PC"),
+                                       ("rule_changed", "rule_changed", "this device may not do that in this folder of the PC"),
                                        ("filesystem_error", "old_write_protected", "the old file is write-protected on the PC")] {
             let mut data = json!({"reason":reason});
             if stage == "filesystem_error" { data["status"] = json!(403); }

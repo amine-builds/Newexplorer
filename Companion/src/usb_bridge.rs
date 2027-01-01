@@ -36,6 +36,7 @@ use crate::protocol::{
     stream_request_body, HttpRequestHead, JsonVal,
 };
 use crate::phone_tunnel::SharedPhoneTunnels;
+use crate::rules::Level;
 use crate::server::{SharedPhoneTransfers, COMPANION_VERSION};
 use crate::usbmux::{
     connect_device_port, list_usb_devices, UsbError, UsbStream, UsbTransport,
@@ -1674,10 +1675,12 @@ fn handle_ui_connection(
                 ui.withdraw(None, &cfg, &status);
             }
             // Build 84: what an iPhone may do beside files changes only here.
-            let outcome = if matches!(action, "allow" | "deny") {
-                cfg.phone_tunnels.change_word(action, pairing, v["word"].as_str().unwrap_or(""))
-            } else {
-                cfg.phone_tunnels.change_trust(action, pairing)
+            let outcome = match action {
+                "allow" | "deny" => cfg.phone_tunnels.change_word(action, pairing, v["word"].as_str().unwrap_or("")).map_err(|e| e.message()),
+                // Build 87: what it may do in the shared folder is part of the question. Without an answer it is the least.
+                "approve" => cfg.phone_tunnels.approve(pairing, v["level"].as_str().and_then(Level::parse).unwrap_or(Level::Look)).map_err(|e| e.message()),
+                "place-add" | "place-level" | "place-remove" | "outside" => rules_route(action, pairing, &v, &cfg),
+                _ => cfg.phone_tunnels.change_trust(action, pairing).map_err(|e| e.message()),
             };
             if action == "forget" { ui.previews.clear(); }
             // Build 86: a question of this iPhone to be let in from outside goes too.
@@ -1688,7 +1691,7 @@ fn handle_ui_connection(
                     write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", body.as_bytes(), &[])
                 }
                 Err(e) => {
-                    let body = serde_json::json!({ "ok": false, "error": e.message() }).to_string();
+                    let body = serde_json::json!({ "ok": false, "error": e }).to_string();
                     write_resp(&mut writer, 409, "Conflict", "application/json; charset=utf-8", body.as_bytes(), &[])
                 }
             }
@@ -2109,6 +2112,22 @@ fn away_route(v: &serde_json::Value, away: &crate::away::SharedAway, phones: &cr
     }
 }
 
+/// Build 87: one change of the folders of a device and what it may do there, as the window asks for it.
+fn rules_route(action: &str, pairing: &str, v: &serde_json::Value, cfg: &UsbBridgeConfig) -> Result<(), &'static str> {
+    const ODD: &str = "That can't be done for this device now.";
+    let level = v["level"].as_str().and_then(Level::parse);
+    let place = v["place"].as_str().unwrap_or("");
+    let shared = cfg.shared_root.read().unwrap().clone();
+    match (action, level) {
+        // Without a folder it is the shared one.
+        ("place-add", Some(level)) => cfg.phone_tunnels.change_rules(pairing, |r| r.add(v["folder"].as_str().map(std::path::Path::new), level, &shared)).map_err(|e| e.words()),
+        ("place-level", Some(level)) => cfg.phone_tunnels.change_rules(pairing, |r| { r.set_level(place, level); Ok(()) }).map_err(|e| e.words()),
+        ("place-remove", _) => cfg.phone_tunnels.change_rules(pairing, |r| { r.remove(place); Ok(()) }).map_err(|e| e.words()),
+        ("outside", _) if v["on"].is_boolean() => cfg.phone_tunnels.change_rules(pairing, |r| { r.outside = v["on"] == true; Ok(()) }).map_err(|e| e.words()),
+        _ => Err(ODD),
+    }
+}
+
 fn trust_list_json(ui: &UiSession, cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>>) -> String {
     let (devices, notice) = cfg.phone_tunnels.trusted_devices();
     let st = status.read().unwrap_or_else(|p| p.into_inner()).clone();
@@ -2140,6 +2159,7 @@ fn trust_list_json(ui: &UiSession, cfg: &UsbBridgeConfig, status: &Arc<RwLock<Us
                 "code": d.code,
                 "allow": d.allow.iter().map(|w| w.word()).collect::<Vec<_>>(),
                 "away_key": d.away_key,
+                "rules": Some(d).filter(|d| d.state == crate::trust::PairState::Approved).map(|d| crate::rules::for_window(&d.rules, &cfg.shared_root.read().unwrap())),
                 "connected": connected,
             });
             if let (Some(row), Some(trust)) = (row.as_object_mut(), trust.as_object()) { row.extend(trust.clone()); }
@@ -7215,6 +7235,70 @@ mod tests {
         assert_eq!((code, &list["devices"][0]["allow"]), (200, &serde_json::json!([])));
     }
 
+    /// Build 87: the window approves with a level, and changes the folders of a device. Without a level it is the least, and what isn't clear changes nothing.
+    #[test]
+    fn b87_the_window_sets_the_folders_of_a_device() {
+        let (cfg, st, ui, local, _phone) = ir_fixture();
+        let dir = std::env::temp_dir().join(format!("nx-window-rules-{}", crate::crypto::generate_hex_id().unwrap()));
+        for d in ["shared/inside", "Plans", "secret"] { fs::create_dir_all(dir.join(d)).unwrap(); }
+        let dir = fs::canonicalize(dir).unwrap();
+        *cfg.shared_root.write().unwrap() = dir.join("shared");
+        let addr = local.local_addr().unwrap();
+        let pairs = ["pair-a-000000000000000000000031", "pair-b-000000000000000000000031", "pair-c-000000000000000000000031"];
+        for (n, pair) in pairs.iter().enumerate() {
+            let info = crate::phone_tunnel::PhoneInfo { id: format!("P{n}"), name: "Phone".into(), key: Some(format!("{n}").repeat(43)), ..Default::default() };
+            cfg.phone_tunnels.offer_pairing(pair, &info).unwrap();
+        }
+        let ask = |cookie: &str, body: serde_json::Value| {
+            let (c, s, u) = (cfg.clone(), st.clone(), ui.clone());
+            thread::scope(|scope| {
+                let task = scope.spawn(|| handle_ui_connection(local.accept().unwrap().0, c, s, Default::default(), u).unwrap());
+                let answer = http_call(addr, "POST", "/_nx_ui/trust", &[("Cookie", cookie)], body.to_string().as_bytes());
+                task.join().unwrap();
+                (answer.0, serde_json::from_slice::<serde_json::Value>(&answer.1).unwrap_or_default())
+            })
+        };
+        let now = |list: &serde_json::Value, pair: &str| {
+            let d = list["devices"].as_array().unwrap().iter().find(|d| d["pairing_id"] == pair).unwrap().clone();
+            (d["rules"]["places"].as_array().cloned().unwrap_or_default().iter().map(|p| format!("{} {}", p["name"].as_str().unwrap(), p["level"].as_str().unwrap())).collect::<Vec<_>>().join(", "), d["rules"]["outside"] == true)
+        };
+        let of = |action: &str, more: serde_json::Value| { let mut v = serde_json::json!({ "action": action, "pairing_id": pairs[0] }); v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone()); v };
+        // The answer to the question of a new device: what was chosen, or looking only.
+        assert_eq!(now(&ask("nx_ui=test", of("approve", serde_json::json!({}))).1, pairs[0]), ("shared look".into(), false));
+        for (pair, level, expected) in [(pairs[1], "all", "shared all"), (pairs[2], "nothing", "shared look")] {
+            assert_eq!(now(&ask("nx_ui=test", serde_json::json!({ "action": "approve", "pairing_id": pair, "level": level })).1, pair).0, expected);
+        }
+        // A folder more, its level, the switch for outside, and away again.
+        let plans = dir.join("Plans");
+        let list = ask("nx_ui=test", of("place-add", serde_json::json!({ "folder": plans, "level": "look" }))).1;
+        assert_eq!(now(&list, pairs[0]).0, "shared look, Plans look");
+        let place = list["devices"].as_array().unwrap().iter().find(|d| d["pairing_id"] == pairs[0]).unwrap()["rules"]["places"][1].clone();
+        assert_eq!((&place["there"], &place["counts"], place["path"].as_str()), (&serde_json::json!(true), &serde_json::json!("look"), Some(strip_verbatim_prefix(&plans).as_str())));
+        let id = place["id"].as_str().unwrap().to_string();
+        assert_eq!(now(&ask("nx_ui=test", of("place-level", serde_json::json!({ "place": id, "level": "all" }))).1, pairs[0]).0, "shared look, Plans all");
+        assert!(now(&ask("nx_ui=test", of("outside", serde_json::json!({ "on": true }))).1, pairs[0]).1);
+        // The others stay as they are.
+        let list = ask("nx_ui=test", of("outside", serde_json::json!({ "on": false }))).1;
+        assert_eq!((now(&list, pairs[0]).1, now(&list, pairs[1])), (false, ("shared all".into(), false)));
+        // What can't be: said with words, and nothing changes.
+        for (body, words) in [
+            (of("place-add", serde_json::json!({ "folder": dir.join("shared/inside"), "level": "all" })), "already has this folder"),
+            (of("place-add", serde_json::json!({ "level": "all" })), "already has this folder"),
+            (of("place-add", serde_json::json!({ "folder": dir.join("nowhere"), "level": "all" })), "can't be opened"),
+            (of("place-add", serde_json::json!({ "folder": dir.join("secret") })), "can't be done"),
+            (of("place-level", serde_json::json!({ "place": id, "level": "more" })), "can't be done"),
+            (of("outside", serde_json::json!({ "on": "yes" })), "can't be done"),
+        ] {
+            let (code, v) = ask("nx_ui=test", body.clone());
+            assert!(code == 409 && v["error"].as_str().unwrap().contains(words), "{body}: {code} {v}");
+        }
+        assert_ne!(ask("nx_ui=other", of("place-level", serde_json::json!({ "place": "shared", "level": "all" }))).0, 200);
+        assert_eq!(ask("nx_ui=test", serde_json::json!({ "action": "place-remove", "pairing_id": "pair-x-000000000000000000000031", "place": "shared" })).0, 409);
+        let list = ask("nx_ui=test", of("place-remove", serde_json::json!({ "place": "shared" }))).1;
+        assert_eq!(now(&list, pairs[0]), ("Plans all".into(), false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Build 85: the page of an iPhone asks for its details, and text goes both ways only with the word. What the iPhone
     /// says beyond the known fields, and the text itself, are nowhere but where they belong.
     #[test]
@@ -7653,7 +7737,7 @@ mod tests {
             gate: crate::server::Gate::Open,
             cable: Some(cable.clone()),
             road: Default::default(),
-            visit: None,
+            visit: None, reach: Default::default(), shared: None,
         };
         let dav_srv = CompanionServer::bind("127.0.0.1:0", dav_cfg).unwrap();
         let dav_addr = dav_srv.local_addr();
@@ -8206,7 +8290,7 @@ mod tests {
                 gate: crate::server::Gate::Open,
                 cable: Some(cable.clone()),
                 road: Default::default(),
-                visit: None,
+                visit: None, reach: Default::default(), shared: None,
             },
         )
         .unwrap();

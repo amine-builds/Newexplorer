@@ -9,6 +9,7 @@ use std::io::{self, Read};
 use std::time::{Duration, Instant};
 
 use crate::crypto::constant_time_eq;
+use crate::rules::Level;
 use crate::trust::Word;
 
 /// The way of a connection.
@@ -166,52 +167,58 @@ struct Row {
     who: Who,
     /// The word that opens the row for a paired iPhone from outside the home network. None: closed there.
     away: Option<Word>,
+    /// Build 87: what the place of the request has to let through at least (`rules.rs`). Nothing: the row has to do with no folder. Where
+    /// it depends on the request whether more is needed, `server.rs` asks again right before the change.
+    needs: Level,
 }
 
-const fn row(methods: &'static [&'static str], at: At, who: Who) -> Row {
-    Row { methods, at, who, away: None }
+const fn row(methods: &'static [&'static str], at: At, who: Who, needs: Level) -> Row {
+    Row { methods, at, who, away: None, needs }
 }
 
 /// Build 86: a row that is open from outside too, for an iPhone with the word `away`. Only what looks and copies is. What such a request
 /// may do to files that are there already stands in `server.rs` (`only_looks_and_copies`).
-const fn both(methods: &'static [&'static str], at: At, who: Who) -> Row {
-    Row { methods, at, who, away: Some(Word::Away) }
+const fn both(methods: &'static [&'static str], at: At, who: Who, needs: Level) -> Row {
+    Row { methods, at, who, away: Some(Word::Away), needs }
 }
 
 pub const API: &str = "/_nx/v1/";
 
 /// Every request that this Companion serves. What isn't here never reaches the code behind the check.
 const TABLE: &[Row] = &[
-    both(&["OPTIONS"], At::Files, Who::Everybody),
-    both(&["GET"], At::Is("caps"), Who::Everybody),
-    row(&["POST"], At::Is("phone-key"), Who::Everybody),
-    row(&["GET", "POST"], At::Is("pairing"), Who::Everybody),
-    row(&["POST"], At::Is("pairing/revoke"), Who::Everybody),
-    row(&["POST"], At::Is("phone-tunnel"), Who::Everybody),
-    // DELETE and MOVE from outside: only for the app's own unfinished files.
-    both(&["PROPFIND", "GET", "HEAD", "PUT", "MKCOL", "DELETE", "MOVE"], At::Files, Who::Share),
-    row(&["COPY"], At::Files, Who::Share),
-    both(&["GET"], At::Is("list"), Who::Share),
-    both(&["GET"], At::Is("stat"), Who::Share),
-    both(&["GET"], At::Is("measure"), Who::Share),
-    both(&["GET"], At::Is("search"), Who::Share),
-    both(&["GET"], At::Is("thumb"), Who::Share),
-    both(&["GET"], At::Is("preview"), Who::Share),
-    row(&["GET"], At::Is("diagnostics"), Who::Share),
-    both(&["POST"], At::Is("transfer/status"), Who::Share),
-    both(&["POST"], At::Is("upload/init"), Who::Share),
-    both(&["GET"], At::Between("upload/", "/status"), Who::Share),
-    both(&["POST"], At::Between("upload/", "/commit"), Who::Share),
-    both(&["PUT", "DELETE"], At::OneUnder("upload/"), Who::Share),
-    both(&["POST"], At::Is("copy"), Who::Share),
-    both(&["GET", "DELETE"], At::OneUnder("copy/"), Who::Share),
-    row(&["POST"], At::Is("diagnostics/report"), Who::NoSharedPassword),
-    row(&["POST"], At::Is("companion/update"), Who::CableOnly),
-    both(&["GET"], At::Is("device"), Who::Paired),
-    row(&["POST"], At::Is("clipboard"), Who::With(Word::Clipboard)),
+    both(&["OPTIONS"], At::Files, Who::Everybody, Level::Nothing),
+    both(&["GET"], At::Is("caps"), Who::Everybody, Level::Nothing),
+    row(&["POST"], At::Is("phone-key"), Who::Everybody, Level::Nothing),
+    row(&["GET", "POST"], At::Is("pairing"), Who::Everybody, Level::Nothing),
+    row(&["POST"], At::Is("pairing/revoke"), Who::Everybody, Level::Nothing),
+    row(&["POST"], At::Is("phone-tunnel"), Who::Everybody, Level::Nothing),
+    both(&["PROPFIND", "GET", "HEAD"], At::Files, Who::Share, Level::Look),
+    // Replace needs everything, and so do DELETE and MOVE, but for the app's own unfinished files: asked again in `server.rs`.
+    both(&["PUT", "MKCOL", "DELETE", "MOVE"], At::Files, Who::Share, Level::Add),
+    row(&["COPY"], At::Files, Who::Share, Level::Add),
+    both(&["GET"], At::Is("list"), Who::Share, Level::Look),
+    both(&["GET"], At::Is("stat"), Who::Share, Level::Look),
+    both(&["GET"], At::Is("measure"), Who::Share, Level::Look),
+    both(&["GET"], At::Is("search"), Who::Share, Level::Look),
+    both(&["GET"], At::Is("thumb"), Who::Share, Level::Look),
+    both(&["GET"], At::Is("preview"), Who::Share, Level::Look),
+    row(&["GET"], At::Is("diagnostics"), Who::Share, Level::Nothing),
+    both(&["POST"], At::Is("transfer/status"), Who::Share, Level::Nothing),
+    both(&["POST"], At::Is("upload/init"), Who::Share, Level::Add),
+    both(&["GET"], At::Between("upload/", "/status"), Who::Share, Level::Nothing),
+    both(&["POST"], At::Between("upload/", "/commit"), Who::Share, Level::Add),
+    both(&["PUT"], At::OneUnder("upload/"), Who::Share, Level::Add),
+    // Stopping its own upload takes only its own unfinished file away.
+    both(&["DELETE"], At::OneUnder("upload/"), Who::Share, Level::Nothing),
+    both(&["POST"], At::Is("copy"), Who::Share, Level::Add),
+    both(&["GET", "DELETE"], At::OneUnder("copy/"), Who::Share, Level::Nothing),
+    row(&["POST"], At::Is("diagnostics/report"), Who::NoSharedPassword, Level::Nothing),
+    row(&["POST"], At::Is("companion/update"), Who::CableOnly, Level::Nothing),
+    both(&["GET"], At::Is("device"), Who::Paired, Level::Nothing),
+    row(&["POST"], At::Is("clipboard"), Who::With(Word::Clipboard), Level::Nothing),
     // Build 86: how an iPhone gets its key for the way in from outside. Never from outside itself.
-    row(&["GET", "POST", "DELETE"], At::Is("away-key"), Who::Paired),
-    row(&["POST"], At::Is("away-key/done"), Who::Paired),
+    row(&["GET", "POST", "DELETE"], At::Is("away-key"), Who::Paired, Level::Nothing),
+    row(&["POST"], At::Is("away-key/done"), Who::Paired, Level::Nothing),
 ];
 
 impl Row {
@@ -228,20 +235,38 @@ impl Row {
     }
 }
 
-/// The one check: may a request with this method and path be served, when it comes on this way from this sender,
-/// whose iPhone has these words? It changes nothing. A request without a row is refused on every way.
-pub fn may(road: Road, access: Access, words: &[Word], method: &str, path: &str) -> bool {
-    let Some(row) = TABLE.iter().find(|row| row.takes(method, path)) else { return false };
-    if road == Road::Away {
-        return access == Access::Grant && row.away.is_some_and(|word| words.contains(&word));
+/// The answer of the one check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Yes,
+    /// Build 87: only the place of the request doesn't let it through.
+    NotInThisPlace,
+    No,
+}
+
+/// The one check: may a request with this method and path be served, when it comes on this way from this sender, whose iPhone has these
+/// words, in a place with this level? It changes nothing. A request without a row is refused on every way.
+pub fn may(road: Road, access: Access, words: &[Word], level: Level, method: &str, path: &str) -> Verdict {
+    match TABLE.iter().find(|row| row.takes(method, path)) {
+        Some(row) if row.opens(road, access, words) => if level >= row.needs { Verdict::Yes } else { Verdict::NotInThisPlace },
+        _ => Verdict::No,
     }
-    match row.who {
-        Who::Everybody => true,
-        Who::Share => access != Access::PairingOnly,
-        Who::NoSharedPassword => !matches!(access, Access::PairingOnly | Access::Shared),
-        Who::CableOnly => access != Access::PairingOnly && road == Road::Cable,
-        Who::Paired => access == Access::Grant,
-        Who::With(word) => access == Access::Grant && words.contains(&word),
+}
+
+impl Row {
+    /// For this sender on this way, whatever the place says.
+    fn opens(&self, road: Road, access: Access, words: &[Word]) -> bool {
+        if road == Road::Away {
+            return access == Access::Grant && self.away.is_some_and(|word| words.contains(&word));
+        }
+        match self.who {
+            Who::Everybody => true,
+            Who::Share => access != Access::PairingOnly,
+            Who::NoSharedPassword => !matches!(access, Access::PairingOnly | Access::Shared),
+            Who::CableOnly => access != Access::PairingOnly && road == Road::Cable,
+            Who::Paired => access == Access::Grant,
+            Who::With(word) => access == Access::Grant && words.contains(&word),
+        }
     }
 }
 
@@ -367,7 +392,7 @@ mod tests {
         for road in ROADS {
             for access in SENDERS {
                 for words in WORDS {
-                    let asks = |(method, path): (&str, &str)| may(road, access, words, method, path);
+                    let asks = |(method, path): (&str, &str)| may(road, access, words, Level::All, method, path) == Verdict::Yes;
                     let home = road != Road::Away;
                     let share = home && access != Access::PairingOnly;
                     // From outside only a paired iPhone's own grant, and only with the word `away`.
@@ -387,6 +412,41 @@ mod tests {
         }
     }
 
+    /// Build 87: every request that a folder lets through, with each level, on every way. What has to do with no folder goes without one.
+    #[test]
+    fn b87_every_request_with_every_level() {
+        const LOOK: &[(&str, &str)] = &[("PROPFIND", "/"), ("GET", "/a.txt"), ("HEAD", "/a.txt"), ("GET", "/_nx/v1/list"), ("GET", "/_nx/v1/stat"),
+            ("GET", "/_nx/v1/measure"), ("GET", "/_nx/v1/search"), ("GET", "/_nx/v1/thumb"), ("GET", "/_nx/v1/preview")];
+        const ADD: &[(&str, &str)] = &[("PUT", "/a.txt"), ("MKCOL", "/new"), ("DELETE", "/a.txt"), ("MOVE", "/a.txt"), ("COPY", "/a.txt"),
+            ("POST", "/_nx/v1/upload/init"), ("PUT", "/_nx/v1/upload/0123"), ("POST", "/_nx/v1/upload/0123/commit"), ("POST", "/_nx/v1/copy")];
+        const NONE: &[(&str, &str)] = &[("OPTIONS", "/"), ("GET", "/_nx/v1/caps"), ("GET", "/_nx/v1/device"), ("POST", "/_nx/v1/transfer/status"),
+            ("GET", "/_nx/v1/upload/0123/status"), ("DELETE", "/_nx/v1/upload/0123"), ("GET", "/_nx/v1/copy/0123"), ("DELETE", "/_nx/v1/copy/0123"),
+            ("POST", "/_nx/v1/pairing"), ("POST", "/_nx/v1/phone-key"), ("POST", "/_nx/v1/phone-tunnel"), ("POST", "/_nx/v1/pairing/revoke"),
+            ("POST", "/_nx/v1/away-key"), ("POST", "/_nx/v1/away-key/done"), ("GET", "/_nx/v1/diagnostics"), ("POST", "/_nx/v1/diagnostics/report"),
+            ("POST", "/_nx/v1/companion/update"), ("POST", "/_nx/v1/clipboard")];
+        let words = [Word::Clipboard, Word::Away];
+        for road in ROADS {
+            for level in [Level::Nothing, Level::Look, Level::Add, Level::All] {
+                for (requests, needs) in [(LOOK, Level::Look), (ADD, Level::Add), (NONE, Level::Nothing)] {
+                    for (method, path) in requests {
+                        let open = may(road, Access::Grant, &words, Level::All, method, path);
+                        assert_ne!(open, Verdict::NotInThisPlace);
+                        let now = may(road, Access::Grant, &words, level, method, path);
+                        let expected = if open == Verdict::Yes && level < needs { Verdict::NotInThisPlace } else { open };
+                        assert_eq!(now, expected, "{method} {path} {road:?} {level:?}");
+                        // Who isn't let through at all doesn't hear of a place.
+                        assert_eq!(may(Road::Away, Access::Shared, &words, level, method, path), Verdict::No);
+                    }
+                }
+            }
+        }
+        // Each row of the table stands in one of the three lists with one of its requests.
+        for r in TABLE {
+            let here = [(LOOK, Level::Look), (ADD, Level::Add), (NONE, Level::Nothing)];
+            assert!(here.iter().any(|(all, needs)| *needs == r.needs && all.iter().any(|(m, p)| r.takes(m, p))), "a row without a request here: {:?}", r.methods);
+        }
+    }
+
     #[test]
     fn b84_a_request_without_a_row_is_refused_on_every_way() {
         for (method, path) in [
@@ -402,7 +462,7 @@ mod tests {
             for road in ROADS {
                 for access in SENDERS {
                     for words in WORDS {
-                        assert!(!may(road, access, words, method, path), "{method} {path} {road:?} {access:?} {words:?}");
+                        assert_eq!(may(road, access, words, Level::All, method, path), Verdict::No, "{method} {path} {road:?} {access:?} {words:?}");
                     }
                 }
             }

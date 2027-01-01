@@ -28,7 +28,8 @@ use crate::self_update::{
     UpdateError, MAX_UPDATE_BYTES,
 };
 use crate::phone_tunnel::{self, SharedPhoneTunnels};
-use crate::road::{self, Access, CableSecret, Road};
+use crate::road::{self, Access, CableSecret, Road, Verdict};
+use crate::rules::{Closed, Level, Reach, Rules};
 use crate::thumbs::{self, ThumbError};
 use crate::tls::{CompanionTls, Conn, TLS_HANDSHAKE};
 use crate::trust::Word;
@@ -129,6 +130,10 @@ pub struct ServerConfig {
     pub road: Road,
     /// Build 86: who came through the door, set for each connection from outside. None on every other way.
     pub visit: Option<crate::away::door::Visit>,
+    /// Build 87: the place of the request being served and what may be done there (set for each request). `root` is its folder then, and
+    /// `shared` the shared folder of this PC.
+    pub reach: Reach,
+    pub shared: Option<Arc<RwLock<PathBuf>>>,
 }
 
 /// Build 76 review (B76-03): what one request may reach, and on whose behalf.
@@ -262,9 +267,8 @@ impl PreviewCache {
 }
 
 impl ServerConfig {
-    /// Build 76 review (B76-03): true while the request's access still holds. Checked again during
-    /// long downloads and right before an upload or a PUT is published.
-    pub(crate) fn access_live(&self) -> bool {
+    /// Build 76 review (B76-03): true while the request's access still holds.
+    fn access_live(&self) -> bool {
         // Build 86: what was begun from outside ends with this opening of the door, and with the word. A copy inside the PC too.
         if self.road == Road::Away {
             let Gate::Grant { pairing_id, grant } = &self.gate else { return false };
@@ -280,6 +284,28 @@ impl ServerConfig {
         }
     }
 
+    /// Asked during long downloads, copies and checksums, and right before something is published: why it may not go on. None: it may.
+    /// `needs`: what this work needs of its place. Build 87: a rule that gets narrower counts at once.
+    pub(crate) fn why_not(&self, needs: Level) -> Option<&'static str> {
+        if !self.access_live() { return Some(crate::fs_ops::WITHDRAWN); }
+        let Gate::Grant { pairing_id, grant } = &self.gate else { return None };
+        let now = self.phone_tunnels.rules_of(pairing_id, grant).map_or(Level::Nothing, |r| r.level(&self.reach.place, &self.shared_root(), self.road));
+        (now < needs).then_some(crate::fs_ops::NARROWED)
+    }
+
+    /// Build 87: the folder of a request and what may be done there. Only a trusted device has places of its own. Everybody else has the
+    /// shared folder, as before.
+    fn place_of(&self, gate: &Gate, road: Road, name: Option<&str>) -> (Reach, PathBuf) {
+        let shared = self.current_root();
+        let named = match gate {
+            Gate::Grant { pairing_id, grant } => self.phone_tunnels.rules_of(pairing_id, grant).unwrap_or(Rules { places: Vec::new(), outside: false }).open(name, &shared, road),
+            _ if name.is_none_or(|n| n == crate::rules::SHARED) => return (Reach::default(), shared),
+            _ => Err(Closed::NotYours),
+        };
+        // Without a place there is no folder, so nothing can come out of one.
+        named.unwrap_or_else(|why| (Reach::closed(why), PathBuf::new()))
+    }
+
     /// Build 84: what the iPhone behind this request may do beside files. Only a paired iPhone's own grant has words.
     fn words(&self, gate: &Gate) -> Vec<Word> {
         match gate {
@@ -288,9 +314,13 @@ impl ServerConfig {
         }
     }
 
+    /// The folder of the request that is being served: its place, or the shared folder.
     pub fn current_root(&self) -> PathBuf {
         self.root.read().unwrap().clone()
     }
+
+    /// The shared folder of this PC, whatever the place of the request is.
+    fn shared_root(&self) -> PathBuf { self.shared.as_ref().unwrap_or(&self.root).read().unwrap().clone() }
 
     /// The Fast Companion features this server offers, as advertised in OPTIONS and `/caps`.
     pub fn feature_list(&self) -> Vec<&'static str> {
@@ -320,6 +350,8 @@ impl ServerConfig {
             // Build 85: `GET /_nx/v1/device` for a paired iPhone, `POST /_nx/v1/clipboard` for one that may (`allowed`).
             crate::device::FEATURE,
             crate::clipboard::FEATURE,
+            // Build 87: `caps` says which places this device has and what it may do there, and `X-NX-Place` names one.
+            "places",
         ];
         if self.thumbnails {
             features.push("thumbnail");
@@ -334,22 +366,7 @@ impl ServerConfig {
         features
     }
 
-    pub fn current_root_name(&self) -> String {
-        let p = self.current_root();
-        p.file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| {
-                let raw = p.to_string_lossy();
-                let cleaned = raw.trim_start_matches(r"\\?\").trim_end_matches(['\\', '/']);
-                if cleaned.is_empty() {
-                    "Shared".to_string()
-                } else {
-                    cleaned.to_string()
-                }
-            })
-    }
+    pub fn current_root_name(&self) -> String { crate::rules::folder_name(&self.current_root()) }
 }
 
 /// Build 86: what the door leads to: the same shared folder, uploads and copies as at home.
@@ -792,7 +809,9 @@ fn answer_requests(
 
         // Build 84: the one check for everything (`road::may`). What it refuses gets its answer below and never reaches
         // the code that serves it.
-        let may = road::may(road, gate.access(), &config.words(&gate), &head.method, &head.path);
+        let (reach, folder) = config.place_of(&gate, road, head.header("x-nx-place"));
+        let verdict = road::may(road, gate.access(), &config.words(&gate), reach.level, &head.method, &head.path);
+        let may = verdict == Verdict::Yes;
 
         if may && head.method == "POST" && head.path == "/_nx/v1/phone-key" {
             // Build 76 (NX076-09): the iPhone asks to pair, with a new pairing id and key. The PC keeps
@@ -917,7 +936,7 @@ fn answer_requests(
         // B76-03: with the shared password and the switch off, only the Companion's description is
         // served; the share needs this iPhone's own grant (pair it first) or the switch on.
         let answered_below = head.method == "OPTIONS" || (head.method == "GET" && head.path == "/_nx/v1/pairing/revoke");
-        if !may && gate == Gate::PairingOnly && !answered_below {
+        if verdict == Verdict::No && gate == Gate::PairingOnly && !answered_below {
             write_simple_response(
                 &mut writer,
                 403,
@@ -930,7 +949,7 @@ fn answer_requests(
             finish_denial(&mut reader, &mut writer, fixed_len)?;
             return Ok(());
         }
-        let request_config = ServerConfig { gate, road, ..(*config).clone() };
+        let request_config = ServerConfig { gate, road, reach, root: Arc::new(RwLock::new(folder)), shared: Some(config.root.clone()), ..(*config).clone() };
 
         let started = std::time::Instant::now();
         let body_start = HttpInput::position(&reader);
@@ -942,7 +961,7 @@ fn answer_requests(
             uploads,
             copies,
             keep_alive,
-            may,
+            verdict,
         ) {
             Ok(done) => done,
             Err(e) => {
@@ -1197,10 +1216,11 @@ fn refuse_request(
     }
 }
 
-/// Build 86: from outside NewExplorer looks and copies. What changes or takes away something that is there already is refused here, on
-/// the PC, whatever the app shows. DELETE and MOVE serve only a copy's own unfinished file: it gets its real name, or it goes when the
-/// copy didn't work. A copy with a name that is taken is refused where it is served (`replaces`).
-fn only_looks_and_copies(head: &HttpRequestHead, config: &ServerConfig) -> bool {
+/// Build 86: from outside NewExplorer looks and copies. Build 87: and so in every place without "everything". What changes or takes away
+/// something that is there already is refused here, on the PC, whatever the app shows. DELETE and MOVE serve only a copy's own unfinished
+/// file: it gets its real name, or it goes when the copy didn't work. A copy with a name that is taken is refused where it is served
+/// (`replaces`).
+fn only_adds(head: &HttpRequestHead, config: &ServerConfig) -> bool {
     let unfinished = |path: &str| {
         let (norm, full) = resolve_jailed_path(&config.current_root(), path).ok()?;
         let (folder, name) = norm.rsplit_once('/')?;
@@ -1234,6 +1254,20 @@ fn refuse_outside(writer: &mut Conn, keep_alive: bool) -> io::Result<(bool, u64)
     Ok((keep_alive, 0))
 }
 
+/// Build 87: the place of the request doesn't let it through. `keep_alive` as above.
+fn refuse_place(writer: &mut Conn, head: &HttpRequestHead, config: &ServerConfig, keep_alive: bool) -> io::Result<(bool, u64)> {
+    let (code, reason, word, words) = match config.reach {
+        Reach { closed: Some(Closed::NotYours), .. } => (403, "Forbidden", "place-closed", "This PC doesn't open this folder for this device any more."),
+        Reach { closed: Some(Closed::NotThere), .. } => (404, "Not Found", "place-gone", "This folder isn't on the PC now. Its drive may not be connected, or it was moved or deleted."),
+        Reach { home, level, .. } if level < home => return refuse_outside(writer, keep_alive),
+        Reach { level: Level::Add, .. } => (403, "Forbidden", "level", "In this folder of the PC, this device may look, copy and add. What is there already stays as it is."),
+        _ => (403, "Forbidden", "level", "In this folder of the PC, this device may only look and copy."),
+    };
+    crate::nxlog::event("filesystem_error", head.header("x-nx-operation").unwrap_or(""), serde_json::json!({ "status": code, "reason": word }));
+    write_simple_response(writer, code, reason, "text/plain; charset=utf-8", words.as_bytes(), keep_alive, &[(REFUSAL_HEADER, word)])?;
+    Ok((keep_alive, 0))
+}
+
 const NO_UPDATE_HERE: &str = "This Companion can't be updated from the phone.";
 
 fn unknown_endpoint(head: &HttpRequestHead, writer: &mut Conn, keep_alive: bool) -> io::Result<(bool, u64)> {
@@ -1252,7 +1286,7 @@ fn unknown_endpoint(head: &HttpRequestHead, writer: &mut Conn, keep_alive: bool)
     Ok((keep_alive, 0))
 }
 
-/// Returns `Ok((can_keep_alive, payload_bytes))` for keep-alive rotation accounting. `may` is the answer of the one check.
+/// Returns `Ok((can_keep_alive, payload_bytes))` for keep-alive rotation accounting. `verdict` is the answer of the one check.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_request(
     head: &HttpRequestHead,
@@ -1262,9 +1296,12 @@ fn dispatch_request(
     uploads: &UploadManager,
     copies: &Arc<crate::server_copy::CopyManager>,
     keep_alive: bool,
-    may: bool,
+    verdict: Verdict,
 ) -> io::Result<(bool, u64)> {
     OPERATION.with(|o| *o.borrow_mut() = head.header("x-nx-operation").unwrap_or("").to_string());
+    let may = verdict == Verdict::Yes;
+    // Before the guard of the folder, so that a place that is closed or gone is said as that, and not as another folder.
+    if verdict == Verdict::NotInThisPlace && (config.fast_extensions || !head.path.starts_with(road::API)) { return refuse_place(writer, head, config, false); }
     let snapshot;
     let config = if head.header("x-nx-bench").is_some() {
         // Build 83 (section 6, rule 7): bench-v1 was removed; never let a stale X-NX-Bench header touch the shared folder.
@@ -1303,8 +1340,7 @@ fn dispatch_request(
     if !may {
         return refuse_request(head, reader, writer, config, keep_alive);
     }
-    let from_outside = config.road == Road::Away;
-    if from_outside && !only_looks_and_copies(head, config) { return refuse_outside(writer, false); }
+    if config.reach.only_adds() && !only_adds(head, config) { return refuse_place(writer, head, config, false); }
     match head.method.as_str() {
         "OPTIONS" => {
             let _ = read_small_body(reader, head);
@@ -1400,7 +1436,7 @@ fn dispatch_request(
                 return Ok((keep_alive, 0));
             };
             let dest_path = extract_destination_path(dest_hdr);
-            let overwrite = !from_outside && head
+            let overwrite = !config.reach.only_adds() && head
                 .header("overwrite")
                 .map(|v| !v.trim().eq_ignore_ascii_case("F"))
                 .unwrap_or(true);
@@ -1485,8 +1521,17 @@ fn handle_fast_api(
             .map(|f| json_escape(f))
             .collect::<Vec<_>>()
             .join(",");
+        let rules = match &config.gate {
+            Gate::Grant { pairing_id, grant } => config.phone_tunnels.rules_of(pairing_id, grant),
+            _ => None,
+        };
+        let shared = config.shared_root();
+        let places = rules.map_or(serde_json::Value::Null, |r| r.named(&shared).into_iter().map(|(id, name, _)| {
+            let level = r.level(&id, &shared, config.road);
+            serde_json::json!({ "id": id, "name": name, "level": level.word() })
+        }).collect());
         let body = format!(
-            "{{\"protocol\":1,\"version\":{},\"hostname\":{},\"root_name\":{},\"peer_id\":{},\"root_id\":{},\"max_streams\":{},\"chunk_size\":{},\"features\":[{}],\"allowed\":[{}],\"road\":\"{}\"}}",
+            "{{\"protocol\":1,\"version\":{},\"hostname\":{},\"root_name\":{},\"peer_id\":{},\"root_id\":{},\"max_streams\":{},\"chunk_size\":{},\"features\":[{}],\"allowed\":[{}],\"road\":\"{}\",\"place\":{},\"level\":\"{}\",\"places\":{places}}}",
             json_escape(COMPANION_VERSION),
             json_escape(&config.hostname),
             json_escape(&config.current_root_name()),
@@ -1496,7 +1541,9 @@ fn handle_fast_api(
             DEFAULT_UPLOAD_CHUNK_SIZE,
             features,
             config.words(&config.gate).iter().map(|w| json_escape(w.word())).collect::<Vec<_>>().join(","),
-            config.road.word()
+            config.road.word(),
+            json_escape(&config.reach.place),
+            config.reach.level.word()
         );
         write_simple_response(
             writer,
@@ -1707,7 +1754,7 @@ fn handle_fast_api(
                         return Ok((false, 0));
                     }
                     match sha256_reader_until(&mut f, || {
-                        copies.is_shutting_down() || !config.access_live() || peer_disconnected(writer)
+                        copies.is_shutting_down() || config.why_not(Level::Look).is_some() || peer_disconnected(writer)
                     }) {
                         Ok((hex, hashed_len)) => {
                             let fd_after = match f.metadata() {
@@ -1906,12 +1953,14 @@ fn handle_fast_api(
                 return Ok((keep_alive, 0));
             }
         };
-        if config.road == Road::Away && replaces(config, to, overwrite, revision) { return refuse_outside(writer, keep_alive); }
-        let overwrite = overwrite && config.road != Road::Away;
+        if config.reach.only_adds() && replaces(config, to, overwrite, revision) { return refuse_place(writer, head, config, keep_alive); }
+        let overwrite = overwrite && !config.reach.only_adds();
+        let needs = if overwrite { Level::All } else { Level::Add };
         let owner = config.gate.client_owner();
         let live_cfg = config.clone();
         let op = head.header("x-nx-operation").unwrap_or("");
-        match copies.start_copy(
+        match copies.start_copy_in(
+            config.reach.place.is_empty() || config.reach.place == crate::rules::SHARED,
             id,
             &owner,
             &config.current_root(),
@@ -1920,7 +1969,7 @@ fn handle_fast_api(
             overwrite,
             revision,
             op,
-            Arc::new(move || live_cfg.access_live()),
+            Arc::new(move || live_cfg.why_not(needs)),
         ) {
             Ok(snap) => {
                 if snap.state == "failed" {
@@ -2045,8 +2094,8 @@ fn handle_fast_api(
                 return Ok((keep_alive, 0));
             }
         };
-        if config.road == Road::Away && replaces(config, path, overwrite, revision) { return refuse_outside(writer, keep_alive); }
-        let overwrite = overwrite && config.road != Road::Away;
+        if config.reach.only_adds() && replaces(config, path, overwrite, revision) { return refuse_place(writer, head, config, keep_alive); }
+        let overwrite = overwrite && !config.reach.only_adds();
         crate::nxlog::event("upload_init",head.header("x-nx-operation").unwrap_or(""),serde_json::json!({"expected":size,"overwrite":overwrite,"pinned":revision.is_some()}));
         match uploads.init_upload_expecting(&config.current_root(), path, size, overwrite, revision) {
             Ok(id) => {
@@ -2078,6 +2127,11 @@ fn handle_fast_api(
     }
 
     if let Some(rest) = sub.strip_prefix("upload/") {
+        // Build 87: an upload belongs to the place in which it began, so no other place can end it with its own level.
+        if !config.reach.place.is_empty() && !uploads.is_in(rest.split('/').next().unwrap_or(""), &config.current_root()) {
+            write_simple_response(writer, 404, "Not Found", "text/plain; charset=utf-8", b"No such upload here.", false, &[])?;
+            return Ok((false, 0));
+        }
         // Build 75 (NX075-04): what this Companion has of an upload, so a sender that lost its route or
         // the commit's answer sends only what is missing, or learns that the file is already published.
         if head.method == "GET" && rest.ends_with("/status") {
@@ -2102,12 +2156,14 @@ fn handle_fast_api(
                 _ => None,
             });
             // Build 86: "Replace" was chosen at home and the copy goes on from outside. It stays open, so it can end at home.
-            if config.road == Road::Away && uploads.replaces(id) { return refuse_outside(writer, keep_alive); }
+            // Build 87: the same when the rule of the place got narrower meanwhile.
+            let needs = if uploads.replaces(id) { Level::All } else { Level::Add };
+            if config.reach.level < needs { return refuse_place(writer, head, config, keep_alive); }
             let op = head.header("x-nx-operation").unwrap_or("");
             let timer=std::time::Instant::now();
             crate::nxlog::event("commit_hash",op,serde_json::json!({}));
             // B76-03: published only while the sender's access still holds.
-            let result=uploads.commit_upload_if(id, want_sha.as_deref(), &|| config.access_live());
+            let result=uploads.commit_upload_if(id, want_sha.as_deref(), &|| config.why_not(needs));
             crate::nxlog::event(if result.is_ok() {"committed"} else {"commit_failed"},op,
                 serde_json::json!({"ms":timer.elapsed().as_millis() as u64,"bytes":result.as_ref().ok().map(|r|r.0)}));
             match result {
@@ -2699,8 +2755,9 @@ fn handle_get_or_head(
     while remaining > 0 {
         // Build 76 review (B76-03): a revocation or Disconnect ends a download in progress (every 4 MiB).
         pieces = pieces.wrapping_add(1);
-        if pieces % 16 == 0 && !config.access_live() {
-            crate::nxlog::event("access_withdrawn", head.header("x-nx-operation").unwrap_or(""), serde_json::json!({"sent": length - remaining}));
+        if let Some(why) = (pieces % 16 == 0).then(|| config.why_not(Level::Look)).flatten() {
+            let stage = if why == crate::fs_ops::NARROWED { "rule_changed" } else { "access_withdrawn" };
+            crate::nxlog::event(stage, head.header("x-nx-operation").unwrap_or(""), serde_json::json!({"sent": length - remaining, "reason": stage}));
             return Ok((false, length.saturating_sub(remaining)));
         }
         let to_read = (remaining as usize).min(buf.len());
@@ -2766,8 +2823,8 @@ fn handle_webdav_put(
         return Ok((false, 0));
     }
 
-    // Build 86: from outside a name that is taken meanwhile stays as it is.
-    let overwrite = config.road != Road::Away && head
+    // Build 86: from outside a name that is taken meanwhile stays as it is. Build 87: and wherever nothing may be replaced.
+    let overwrite = !config.reach.only_adds() && head
         .header("overwrite")
         .map(|v| !v.trim().eq_ignore_ascii_case("F"))
         .unwrap_or(true);
@@ -2844,9 +2901,9 @@ fn handle_webdav_put(
     }
 
     // Build 76 review (B76-03): a revocation or Disconnect during the upload leaves nothing published.
-    if !config.access_live() {
+    if let Some(why) = config.why_not(if existed { Level::All } else { Level::Add }) {
         let _ = fs::remove_file(&staged);
-        write_fs_error(writer, FsError::Forbidden(said(crate::fs_ops::WITHDRAWN)), false)?;
+        write_fs_error(writer, FsError::Forbidden(said(why)), false)?;
         return Ok((false, written));
     }
     // Build 85: as in an upload in pieces and in a copy inside this PC. Neither the new file nor the old one was changed meanwhile.
@@ -3123,6 +3180,8 @@ mod tests {
             cable: None,
             road: Road::default(),
             visit: None,
+            reach: Default::default(),
+            shared: None,
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap().with_connection_limit(1);
         let addr = server.local_addr();
@@ -3202,6 +3261,8 @@ mod tests {
             cable: None,
             road: Road::default(),
             visit: None,
+            reach: Default::default(),
+            shared: None,
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
         let addr = server.local_addr();
@@ -3250,6 +3311,8 @@ mod tests {
             cable: None,
             road: Road::default(),
             visit: None,
+            reach: Default::default(),
+            shared: None,
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
         let addr = server.local_addr();
@@ -3438,6 +3501,8 @@ mod tests {
             cable: Some(CableSecret::new().unwrap()),
             road: Road::default(),
             visit: None,
+            reach: Default::default(),
+            shared: None,
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
         let addr = server.local_addr();
@@ -3555,6 +3620,8 @@ mod tests {
                 cable: None,
                 road: Road::default(),
             visit: None,
+            reach: Default::default(),
+            shared: None,
             },
         )
         .unwrap();
@@ -4992,6 +5059,8 @@ mod tests {
             cable: Some(CableSecret::new().unwrap()),
             road: Road::default(),
             visit: None,
+            reach: Default::default(),
+            shared: None,
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
         let addr = server.local_addr();
@@ -5102,6 +5171,317 @@ mod tests {
         drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&tls_dir);
+    }
+
+    const PAIR_A: &str = "pair-a-000000000000000000000001";
+
+    /// Build 87: the folders of this device and what it may do in each.
+    fn set_rules(tunnels: &SharedPhoneTunnels, pairing: &str, rules: Rules) { tunnels.change_rules(pairing, |r| { *r = rules.clone(); Ok(()) }).unwrap(); }
+
+    fn refusal(headers: &str) -> String { headers.lines().find_map(|l| l.strip_prefix("X-NX-Refusal: ")).unwrap_or("").to_string() }
+
+    fn files_under(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut all = std::collections::BTreeMap::new();
+        for e in fs::read_dir(dir).unwrap().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if e.path().is_dir() {
+                all.insert(format!("{name}/"), Vec::new());
+                all.extend(files_under(&e.path()).into_iter().map(|(n, v)| (format!("{name}/{n}"), v)));
+            } else { all.insert(name, fs::read(e.path()).unwrap()); }
+        }
+        all
+    }
+
+    /// Build 87: every kind of change with every level, as real requests. What a level doesn't allow changes nothing on the disk.
+    #[test]
+    fn b87_each_level_with_real_requests() {
+        let (dir, addr, shutdown, tunnels, _switch, fp, tls_dir) = start_gated_server(false);
+        let grant = pair_and_approve(addr, &tunnels, "PHONE-A", &"a".repeat(43), PAIR_A);
+        let bearer = format!("Bearer {grant}");
+        let go = |method: &str, path: &str, more: &[(&str, &str)], body: &[u8]| {
+            let mut all = vec![("Authorization", bearer.as_str())];
+            all.extend_from_slice(more);
+            raw_request(addr, method, path, &all, body)
+        };
+        let fill = || {
+            for e in fs::read_dir(&dir).unwrap().flatten() { if e.path().is_dir() { fs::remove_dir_all(e.path()).unwrap() } else { fs::remove_file(e.path()).unwrap() } }
+            fs::create_dir(dir.join("folder")).unwrap();
+            fs::write(dir.join("a.txt"), b"hello").unwrap();
+            fs::write(dir.join("b.txt"), b"other").unwrap();
+        };
+        let copy = |to: &str, overwrite: bool| serde_json::json!({ "id": generate_hex_id().unwrap(), "from": "/a.txt", "to": to, "overwrite": overwrite }).to_string();
+        // What is asked, the level it needs, and the code when it is allowed.
+        type Ask<'a> = (&'a str, &'a str, &'a str, Vec<(&'a str, &'a str)>, Vec<u8>);
+        let asks: Vec<(Level, u16, Ask)> = vec![
+            (Level::Look, 200, ("a file", "GET", "/a.txt", vec![], vec![])),
+            (Level::Look, 207, ("a folder", "PROPFIND", "/", vec![("Depth", "1")], vec![])),
+            (Level::Look, 200, ("the fast list", "GET", "/_nx/v1/list?path=/", vec![], vec![])),
+            (Level::Look, 200, ("size and checksum", "GET", "/_nx/v1/stat?path=/a.txt&sha256=1", vec![], vec![])),
+            (Level::Look, 200, ("the size of a folder", "GET", "/_nx/v1/measure?path=/folder", vec![], vec![])),
+            (Level::Look, 200, ("search", "GET", "/_nx/v1/search?path=/&q=a", vec![], vec![])),
+            (Level::Add, 201, ("a new folder", "MKCOL", "/new", vec![], vec![])),
+            (Level::Add, 201, ("a file with a free name", "PUT", "/new.txt", vec![], b"new".to_vec())),
+            (Level::Add, 201, ("the app's own unfinished file", "PUT", "/.NX-put-1", vec![], b"new".to_vec())),
+            (Level::Add, 201, ("pieces with a free name", "POST", "/_nx/v1/upload/init", vec![], br#"{"path":"/big.bin","size":6}"#.to_vec())),
+            (Level::Add, 202, ("a copy inside the PC", "POST", "/_nx/v1/copy", vec![], copy("/c.txt", false).into_bytes())),
+            (Level::All, 204, ("a file with a name that is taken", "PUT", "/a.txt", vec![], b"new".to_vec())),
+            (Level::All, 204, ("delete", "DELETE", "/a.txt", vec![], vec![])),
+            (Level::All, 204, ("delete a folder", "DELETE", "/folder", vec![], vec![])),
+            (Level::All, 201, ("rename", "MOVE", "/a.txt", vec![("Destination", "/c.txt"), ("Overwrite", "F")], vec![])),
+            (Level::All, 201, ("move", "MOVE", "/a.txt", vec![("Destination", "/folder/a.txt"), ("Overwrite", "F")], vec![])),
+            (Level::All, 204, ("move over a file", "MOVE", "/a.txt", vec![("Destination", "/b.txt"), ("Overwrite", "T")], vec![])),
+            (Level::All, 201, ("pieces over a file", "POST", "/_nx/v1/upload/init", vec![], br#"{"path":"/a.txt","size":6,"overwrite":true}"#.to_vec())),
+            (Level::All, 202, ("a copy over a file", "POST", "/_nx/v1/copy", vec![], copy("/b.txt", true).into_bytes())),
+        ];
+        for level in [Level::Look, Level::Add, Level::All] {
+            set_rules(&tunnels, PAIR_A, Rules::shared(level));
+            let caps: serde_json::Value = serde_json::from_slice(&go("GET", "/_nx/v1/caps", &[], b"").2).unwrap();
+            assert_eq!((&caps["place"], &caps["level"], caps["places"].as_array().unwrap().len()), (&serde_json::json!("shared"), &serde_json::json!(level.word()), 1));
+            assert_eq!(caps["places"][0]["level"], level.word());
+            for (needs, good, (what, method, path, more, body)) in &asks {
+                fill();
+                let before = files_under(&dir);
+                let (code, headers, words) = go(method, path, more, body);
+                if level >= *needs {
+                    // A small copy inside the PC can be done before the answer goes out.
+                    assert!(code == *good || (*good == 202 && code == 200), "{what} with {level:?}: {code} {}", String::from_utf8_lossy(&words));
+                    // A copy inside the PC goes on by itself.
+                    if path.ends_with("/copy") { std::thread::sleep(Duration::from_millis(120)); }
+                    if path.ends_with("/init") {
+                        let id = serde_json::from_slice::<serde_json::Value>(&words).unwrap()["id"].as_str().unwrap().to_string();
+                        assert!(go("DELETE", &format!("/_nx/v1/upload/{id}"), &[], b"").0 < 300);
+                    }
+                } else {
+                    assert_eq!((code, refusal(&headers).as_str()), (403, "level"), "{what} with {level:?}");
+                    assert!(String::from_utf8_lossy(&words).starts_with("In this folder of the PC, this device may"), "{what}");
+                    assert_eq!(files_under(&dir), before, "{what} with {level:?}");
+                    // The same over Wi-Fi.
+                    if more.is_empty() && body.is_empty() { assert!(tls_status(addr, &fp, method, path, &grant).contains(" 403 "), "{what}"); }
+                }
+            }
+        }
+        // Also add: an unfinished file of the app gets its name and may go again. Nothing else.
+        set_rules(&tunnels, PAIR_A, Rules::shared(Level::Add));
+        fill();
+        assert_eq!(go("PUT", "/.NX-put-1", &[], b"new").0, 201);
+        assert_eq!(go("MOVE", "/.NX-put-1", &[("Destination", "/c.txt"), ("Overwrite", "F")], b"").0, 201);
+        assert_eq!(go("PUT", "/.NX-put-2", &[], b"half").0, 201);
+        assert_eq!(go("MOVE", "/.NX-put-2", &[("Destination", "/a.txt"), ("Overwrite", "T")], b"").0, 403);
+        assert_eq!(go("DELETE", "/.NX-put-2", &[], b"").0, 204);
+        assert_eq!(files_under(&dir), [("a.txt", &b"hello"[..]), ("b.txt", b"other"), ("c.txt", b"new"), ("folder/", b"")].into_iter().map(|(n, v)| (n.to_string(), v.to_vec())).collect());
+
+        drop(shutdown);
+        let _ = (fs::remove_dir_all(&dir), fs::remove_dir_all(&tls_dir));
+    }
+
+    /// Build 87: two places with different levels, and every way out of one.
+    #[test]
+    fn b87_no_way_leads_out_of_a_place() {
+        let (dir, addr, shutdown, tunnels, _switch, _fp, tls_dir) = start_gated_server(false);
+        let base = std::env::temp_dir().join(format!("nx-places-{}", generate_hex_id().unwrap()));
+        let (plans, secret) = (base.join("Plans"), base.join("Secret"));
+        for d in [&plans, &secret] { fs::create_dir_all(d).unwrap(); }
+        fs::write(dir.join("shared.txt"), b"shared").unwrap();
+        fs::write(plans.join("plan.txt"), b"plan").unwrap();
+        fs::write(secret.join("secret.txt"), b"SECRET").unwrap();
+        let grant = pair_and_approve(addr, &tunnels, "PHONE-A", &"a".repeat(43), PAIR_A);
+        let other = pair_and_approve(addr, &tunnels, "PHONE-B", &"b".repeat(43), "pair-b-000000000000000000000001");
+        let (bearer, second) = (format!("Bearer {grant}"), format!("Bearer {other}"));
+        let go = |place: Option<&str>, method: &str, path: &str, more: &[(&str, &str)], body: &[u8]| {
+            let mut all = vec![("Authorization", bearer.as_str())];
+            all.extend(place.map(|p| ("X-NX-Place", p)));
+            all.extend_from_slice(more);
+            raw_request(addr, method, path, &all, body)
+        };
+        tunnels.change_rules(PAIR_A, |r| r.add(Some(&plans), Level::Look, &dir)).unwrap();
+        let caps: serde_json::Value = serde_json::from_slice(&go(None, "GET", "/_nx/v1/caps", &[], b"").2).unwrap();
+        let id = caps["places"][1]["id"].as_str().unwrap().to_string();
+        assert_eq!((&caps["places"][1]["name"], &caps["places"][1]["level"]), (&serde_json::json!("Plans"), &serde_json::json!("look")));
+        assert!(!caps.to_string().contains("nx-places"), "no path of the PC");
+        let plan = Some(id.as_str());
+        // Each place has its own root, its own ID and its own level.
+        assert_eq!(go(plan, "GET", "/plan.txt", &[], b"").2, b"plan");
+        assert_eq!(go(None, "GET", "/shared.txt", &[], b"").2, b"shared");
+        assert_eq!(go(plan, "GET", "/shared.txt", &[], b"").0, 404);
+        let own: serde_json::Value = serde_json::from_slice(&go(plan, "GET", "/_nx/v1/caps", &[], b"").2).unwrap();
+        assert_eq!((&own["place"], &own["level"]), (&serde_json::json!(id), &serde_json::json!("look")));
+        assert_ne!(own["root_id"], caps["root_id"]);
+        assert_eq!(refusal(&go(plan, "DELETE", "/plan.txt", &[], b"").1), "level");
+
+        // Out of it, by every kind of path.
+        let (up, whole) = (secret.join("secret.txt"), dir.join("shared.txt"));
+        let mut ways = vec!["/../Secret/secret.txt".to_string(), "/%2e%2e/Secret/secret.txt".into(), "/..%5cSecret%5csecret.txt".into(), "/x/../../Secret/secret.txt".into(),
+            up.to_string_lossy().into_owned(), format!("/{}", up.to_string_lossy()), whole.to_string_lossy().into_owned()];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret, plans.join("link")).unwrap();
+            ways.extend(["/link/secret.txt".into(), "/link/".into()]);
+        }
+        ways.push("/../PLANS/../secret/SECRET.TXT".into());
+        for way in &ways {
+            let seen = go(plan, "GET", way, &[], b"");
+            assert!(seen.0 >= 400 && !String::from_utf8_lossy(&seen.2).contains("SECRET"), "{way}: {}", seen.0);
+            let list = go(plan, "GET", &format!("/_nx/v1/list?path={}", way.replace('\\', "%5c")), &[], b"");
+            assert!(list.0 >= 400 || !String::from_utf8_lossy(&list.2).contains("secret.txt"), "{way}");
+            // With everything allowed in this place it still ends at its edge.
+            set_level(&tunnels, &id, Level::All);
+            assert!(go(plan, "PUT", way, &[], b"over").0 >= 400, "{way}");
+            assert!(go(plan, "DELETE", way, &[], b"").0 >= 400, "{way}");
+            assert!(go(plan, "MOVE", "/plan.txt", &[("Destination", way), ("Overwrite", "T")], b"").0 >= 400, "{way}");
+            set_level(&tunnels, &id, Level::Look);
+        }
+        assert_eq!((fs::read(&up).unwrap(), fs::read(&whole).unwrap(), fs::read(plans.join("plan.txt")).unwrap()), (b"SECRET".to_vec(), b"shared".to_vec(), b"plan".to_vec()));
+
+        // A place of another device, one that nobody has, and nonsense.
+        let as_other = |place: &str| raw_request(addr, "GET", "/plan.txt", &[("Authorization", second.as_str()), ("X-NX-Place", place)], b"");
+        assert_eq!((as_other(&id).0, refusal(&as_other(&id).1)), (403, "place-closed".into()));
+        for odd in ["", "x", "SHARED", "/", "../", &id.to_uppercase()] {
+            assert_eq!(go(Some(odd), "GET", "/shared.txt", &[], b"").0, 403, "{odd:?}");
+        }
+        // An upload belongs to the place where it began, also with the same device.
+        let (code, _, body) = go(None, "POST", "/_nx/v1/upload/init", &[], br#"{"path":"/up.bin","size":4}"#);
+        assert_eq!(code, 201);
+        let up = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
+        set_level(&tunnels, &id, Level::All);
+        assert_eq!(go(plan, "PUT", &format!("/_nx/v1/upload/{up}?offset=0"), &[], b"data").0, 404);
+        assert_eq!(go(plan, "POST", &format!("/_nx/v1/upload/{up}/commit"), &[], b"{}").0, 404);
+        assert_eq!(go(None, "PUT", &format!("/_nx/v1/upload/{up}?offset=0"), &[], b"data").0, 200);
+        assert_eq!(go(None, "POST", &format!("/_nx/v1/upload/{up}/commit"), &[], b"{}").0, 200);
+        assert_eq!(fs::read(dir.join("up.bin")).unwrap(), b"data");
+
+        // The folder goes, as with a drive that is pulled out: this place answers so, and the other one works.
+        fs::rename(&plans, base.join("away")).unwrap();
+        let gone = go(plan, "GET", "/plan.txt", &[], b"");
+        assert_eq!((gone.0, refusal(&gone.1).as_str()), (404, "place-gone"));
+        assert_eq!(go(plan, "PUT", "/new.txt", &[], b"x").0, 404);
+        assert_eq!(go(plan, "MKCOL", "/", &[], b"").0, 404);
+        assert!(!plans.exists());
+        assert_eq!(go(None, "GET", "/shared.txt", &[], b"").0, 200);
+        // It is taken away in the window.
+        tunnels.change_rules(PAIR_A, |r| { r.remove(&id); Ok(()) }).unwrap();
+        fs::rename(base.join("away"), &plans).unwrap();
+        assert_eq!(refusal(&go(plan, "GET", "/plan.txt", &[], b"").1), "place-closed");
+
+        drop(shutdown);
+        for d in [&dir, &base, &tls_dir] { let _ = fs::remove_dir_all(d); }
+    }
+
+    /// Build 87: Windows also knows a file by a short name, such as `PROGRA~1`, and doesn't tell capitals apart. Neither gives a second place or
+    /// gets round a name that is taken.
+    #[cfg(windows)]
+    #[test]
+    fn b87_a_short_name_or_other_capitals_change_nothing() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        #[link(name = "kernel32")]
+        extern "system" { fn GetShortPathNameW(long: *const u16, short: *mut u16, len: u32) -> u32; }
+        let short = |path: &Path| {
+            let (long, mut out) = (path.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>(), [0u16; 1024]);
+            let n = unsafe { GetShortPathNameW(long.as_ptr(), out.as_mut_ptr(), out.len() as u32) } as usize;
+            PathBuf::from(std::ffi::OsString::from_wide(&out[..n.min(1023)]))
+        };
+        let (dir, addr, shutdown, tunnels, _switch, _fp, tls_dir) = start_gated_server(false);
+        let base = std::env::temp_dir().join(format!("nx-short-{}", generate_hex_id().unwrap()));
+        let long = base.join("Long name of a folder");
+        fs::create_dir_all(long.join("inside")).unwrap();
+        fs::write(long.join("Long name of a file.txt"), b"hello").unwrap();
+        let grant = pair_and_approve(addr, &tunnels, "PHONE-A", &"a".repeat(43), PAIR_A);
+        tunnels.change_rules(PAIR_A, |r| r.add(Some(&long), Level::Add, &dir)).unwrap();
+        let other_case = PathBuf::from(long.to_string_lossy().to_uppercase());
+        let brief = short(&long);
+        // A drive can be set up without short names. Then this is the long one once more.
+        for again in [&brief, &other_case, &brief.join("inside"), &other_case.join("INSIDE")] {
+            assert!(tunnels.change_rules(PAIR_A, |r| r.add(Some(again), Level::All, &dir)).is_err(), "{}", again.display());
+        }
+        let bearer = format!("Bearer {grant}");
+        let id = tunnels.trusted_devices().0[0].rules.places[1].id();
+        let file = short(&long.join("Long name of a file.txt"));
+        for name in [file.file_name().unwrap().to_str().unwrap().replace(' ', "%20"), "LONG%20NAME%20OF%20A%20FILE.TXT".into()] {
+            let go = |method: &str, body: &[u8]| raw_request(addr, method, &format!("/{name}"), &[("Authorization", bearer.as_str()), ("X-NX-Place", id.as_str())], body).0;
+            assert_eq!((go("GET", b""), go("PUT", b"over"), go("DELETE", b"")), (200, 403, 403), "{name}");
+        }
+        assert_eq!(fs::read(long.join("Long name of a file.txt")).unwrap(), b"hello");
+        drop(shutdown);
+        for d in [&dir, &base, &tls_dir] { let _ = fs::remove_dir_all(d); }
+    }
+
+    fn set_level(tunnels: &SharedPhoneTunnels, place: &str, level: Level) { tunnels.change_rules(PAIR_A, |r| { r.set_level(place, level); Ok(()) }).unwrap(); }
+
+    /// Build 87: a level that goes down counts at once, also for what runs already: pieces of an upload, a copy inside the PC, a file on its way
+    /// to the device. What was there stays.
+    #[test]
+    fn b87_a_rule_that_gets_narrower_holds_for_what_runs() {
+        let (dir, addr, shutdown, tunnels, _switch, _fp, tls_dir) = start_gated_server(false);
+        fs::write(dir.join("a.txt"), b"hello").unwrap();
+        let grant = pair_and_approve(addr, &tunnels, "PHONE-A", &"a".repeat(43), PAIR_A);
+        let bearer = format!("Bearer {grant}");
+        let go = |method: &str, path: &str, body: &[u8]| raw_request(addr, method, path, &[("Authorization", bearer.as_str())], body);
+        let begin = |body: &[u8]| {
+            let (code, _, v) = go("POST", "/_nx/v1/upload/init", body);
+            assert_eq!(code, 201);
+            serde_json::from_slice::<serde_json::Value>(&v).unwrap()["id"].as_str().unwrap().to_string()
+        };
+        // Everything when it began, "also add" at its end: it may not replace any more, and with a free name it may still end.
+        let (over, free) = (begin(br#"{"path":"/a.txt","size":3,"overwrite":true}"#), begin(br#"{"path":"/new.txt","size":3}"#));
+        for id in [&over, &free] { assert_eq!(go("PUT", &format!("/_nx/v1/upload/{id}?offset=0"), b"new").0, 200); }
+        set_rules(&tunnels, PAIR_A, Rules::shared(Level::Add));
+        let end = go("POST", &format!("/_nx/v1/upload/{over}/commit"), b"{}");
+        assert_eq!((end.0, refusal(&end.1).as_str(), fs::read(dir.join("a.txt")).unwrap()), (403, "level", b"hello".to_vec()));
+        assert_eq!(go("POST", &format!("/_nx/v1/upload/{free}/commit"), b"{}").0, 200);
+        // Down to looking: neither a piece more nor the end.
+        let late = begin(br#"{"path":"/late.txt","size":6}"#);
+        assert_eq!(go("PUT", &format!("/_nx/v1/upload/{late}?offset=0"), b"one").0, 200);
+        set_rules(&tunnels, PAIR_A, Rules::shared(Level::Look));
+        assert_eq!(go("PUT", &format!("/_nx/v1/upload/{late}?offset=3"), b"two").0, 403);
+        assert_eq!(go("POST", &format!("/_nx/v1/upload/{late}/commit"), b"{}").0, 403);
+        assert!(!dir.join("late.txt").exists());
+        // Its own unfinished file may still go.
+        assert!(matches!(go("DELETE", &format!("/_nx/v1/upload/{late}"), b"").0, 200 | 204));
+
+        // A file of the PC that is on its way while the place is taken away stops.
+        let size = 96 * 1024 * 1024;
+        fs::write(dir.join("big.bin"), vec![5u8; size]).unwrap();
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(format!("GET /big.bin HTTP/1.1\r\nHost: x\r\nAuthorization: {bearer}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+        let (mut piece, mut got) = (vec![0u8; 256 * 1024], 0);
+        while got < 1024 * 1024 { got += s.read(&mut piece).unwrap(); }
+        tunnels.change_rules(PAIR_A, |r| { r.remove(crate::rules::SHARED); Ok(()) }).unwrap();
+        loop { match s.read(&mut piece) { Ok(0) | Err(_) => break, Ok(n) => got += n } }
+        assert!(got < size, "{got}");
+        let closed = go("GET", "/a.txt", b"");
+        assert_eq!((closed.0, refusal(&closed.1).as_str()), (403, "place-closed"));
+        // A device without a place can still ask how things are, and hears that there is none.
+        let caps: serde_json::Value = serde_json::from_slice(&go("GET", "/_nx/v1/caps", b"").2).unwrap();
+        assert_eq!((&caps["places"], &caps["level"]), (&serde_json::json!([]), &serde_json::json!("nothing")));
+
+        drop(shutdown);
+        let _ = (fs::remove_dir_all(&dir), fs::remove_dir_all(&tls_dir));
+    }
+
+    /// Build 87: a large file that is being written in one piece stops too, with words, and nothing of it stays.
+    #[test]
+    fn b87_a_file_that_is_written_stops_when_the_rule_gets_narrower() {
+        let (dir, addr, shutdown, tunnels, _switch, _fp, tls_dir) = start_gated_server(false);
+        let grant = pair_and_approve(addr, &tunnels, "PHONE-A", &"a".repeat(43), PAIR_A);
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+        let size = 64 * 1024 * 1024;
+        s.write_all(format!("PUT /big.bin HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {grant}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+        let piece = vec![7u8; 1024 * 1024];
+        for _ in 0..4 { s.write_all(&piece).unwrap(); }
+        set_rules(&tunnels, PAIR_A, Rules::shared(Level::Look));
+        // It may close the line before everything is sent.
+        for _ in 4..64 { if s.write_all(&piece).is_err() { break; } }
+        let mut answer = Vec::new();
+        let _ = s.read_to_end(&mut answer);
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        assert!(!answer.contains(" 201 "), "{answer}");
+        if !answer.is_empty() { assert!(answer.starts_with("HTTP/1.1 403"), "{answer}"); }
+        assert!(files_under(&dir).is_empty(), "{:?}", files_under(&dir).keys());
+
+        drop(shutdown);
+        let _ = (fs::remove_dir_all(&dir), fs::remove_dir_all(&tls_dir));
     }
 
     /// Build 76 review (B76-03): a download that started before Revoke stops within a few MiB.

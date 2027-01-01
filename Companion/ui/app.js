@@ -2481,7 +2481,7 @@ $("#cRootBtn", sp).addEventListener("click", async () => {
    Settings (Build 76, NX076-09): a phone asks from its app and shows a code, you check the same code here and approve.
    Revoke ends the trust on both sides. Never shows a key. */
 const dvMain = pages.devices, dvList = $("#dvList", dvMain), dvPage = $("#dvPage", dvMain), trustNote = $("#trustNote", dvMain);
-const DV = { devs: [], sel: "", sig: "", asked: {}, busy: false, write: "", parts: [], told: new Set() };
+const DV = { devs: [], sel: "", sig: "", asked: {}, busy: false, write: "", parts: [], told: new Set(), level: {} };
 
 /* The drawings are ours: the shape comes from the table of models in the engine (phone_model.rs). */
 const PHONE_SHAPE = {
@@ -2576,13 +2576,25 @@ const DV_SVG = {
 };
 const dvIcon = n => `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${DV_SVG[n]}</svg>`;
 const dvBtn = (act, label, cls = "gray", icon = "", off = "") => `<button type="button" class="btn ${cls}" data-act="${act}"${off ? ` disabled title="${esc(off)}"` : ""}>${icon}${label}</button>`;
+/* Build 87: the folders of this PC that a device may open, each with one of three levels. The engine decides (rules.rs); this only asks for it. */
+const DV_LEVEL = { look: "Look and copy", add: "Also add", all: "Everything" };
+const DV_LEVELS = "Look and copy changes nothing on this PC. Also add puts new files and folders in. Everything also replaces, renames, moves and deletes.";
+const dvLevel = (act, now, of, place = "") => `<div class="awseg wide" role="group" aria-label="What is allowed in ${esc(of)}">${Object.entries(DV_LEVEL).map(([k, t]) => `<button type="button" data-act="${act}" data-level="${k}"${place ? ` data-place="${esc(place)}"` : ""} aria-pressed="${k === now}">${t}</button>`).join("")}</div>`;
+// A new device: looking is set already.
+const dvPicked = d => DV.level?.[d.pairing_id] || "look";
+function dvRules(d) {
+  const r = d.rules; if (!r) return "";
+  const row = p => `<div class="dvplace${p.there ? "" : " off"}"><span class="dvi">${dvIcon("folder")}</span><div class="dvgrow"><b>${esc(p.name)}</b><small class="dvcut" title="${esc(p.path)}">${p.there ? esc(p.path) : `Not there now · ${esc(p.path)}`}</small>${p.counts !== p.level ? `<small>${DV_LEVEL[p.counts] || "Nothing"} counts, because another folder here lies inside it or around it.</small>` : ""}</div><button type="button" class="dvlink" data-act="place-remove" data-place="${esc(p.id)}" aria-label="Remove ${esc(p.name)}">Remove</button>${dvLevel("level", p.level, p.name, p.id)}</div>`;
+  const open = typeof ST !== "undefined" && ST && ST.allow_shared_webdav ? `<small class="warn">“Allow other WebDAV apps” is on, so the shared folder is open to everybody who knows the shared password.</small>` : "";
+  return `<h3>Folders on this PC</h3>${r.places.map(row).join("") || `<p class="dvp">This ${dvKind(d)} opens no folder on this PC.</p>`}<div class="dvbtns">${dvBtn("place-add", "Add a folder")}${r.places.some(p => p.shared) ? "" : dvBtn("place-shared", "Add the shared folder")}</div><small>${DV_LEVELS}</small>${open}`;
+}
 function dvParts(d, asked, write) {
   const kind = dvKind(d), name = esc(dvName(d)), here = dvHere(d), l = d.last || {}, off = !here && d.state !== "pending", then = dvThen(d, asked), at = then && " · " + then;
   const chip = d.state === "pending" ? "Asks to be trusted" : here ? (d.way === "usb" ? "Connected · Cable" : "Connected · Wi-Fi")
     : d.state !== "approved" ? DV_STATE[d.state](d) : d.paused ? "Disconnected here" : d.seen ? `Last seen ${dvWhen(d.seen)}${d.last_way ? (d.last_way === "usb" ? ", over the cable" : ", over Wi-Fi") : ""}` : "Not seen yet";
   const parts = [["hero", `<div class="dvhero"><span class="dvpic big${off ? " off" : ""}">${phoneSvg(d.shape, 56, off)}</span><div><h2>${name}</h2><div class="dvsub">${esc(d.title || "")}</div><span class="dvchip${here ? " here" : ""}">${esc(chip)}</span></div></div>`]];
   if (d.state === "pending") {
-    parts.push(["ask", `<p class="dvp">Is this code on the ${kind} too?</p><b class="tcode">${esc(d.code || "")}</b><div class="dvbtns">${dvBtn("approve", "Approve", "blue")}${dvBtn("decline", "Decline")}</div>`]);
+    parts.push(["ask", `<p class="dvp">Is this code on the ${kind} too?</p><b class="tcode">${esc(d.code || "")}</b><div class="dvask"><h3>What it may do in the shared folder</h3>${dvLevel("pick", dvPicked(d), "the shared folder")}<small>${DV_LEVELS} You can change it later.</small></div><div class="dvbtns">${dvBtn("approve", "Approve", "blue")}${dvBtn("decline", "Decline")}</div>`]);
     return parts;
   }
   if (d.state !== "approved") {
@@ -2604,8 +2616,11 @@ function dvParts(d, asked, write) {
   const none = here && (!l.at || then) ? `<p class="dvp">${asked === "older" ? `Update NewExplorer on this ${kind} to see its storage and battery here.` : asked === "not_here" ? `This ${kind} didn't answer. It's asked again in a moment.` : `Asking the ${kind}…`}</p>` : "";
   const shares = here && l.shares ? `<div><h3>Shares with this PC</h3><div>${esc(dvAnd(places) || "Nothing")}</div><small>You change it on the ${kind}.</small></div>` : "";
   parts.push(["facts", `${none}<div class="dvtwo">${ways}${details ? `<div><h3>Details${at}</h3>${details}</div>` : ""}${storage ? `<div><h3>Storage${at}</h3>${storage}</div>` : ""}${shares}</div>`]);
+  if (d.rules) parts.push(["rules", `<div class="dvrules">${dvRules(d)}</div>`]);
   parts.push(["may", `<label class="dvln dvmay"><span>Text in both directions<small>Off: no text can go between this PC and this ${kind}. On: only what somebody sends with a tap.</small></span><span class="sw"><input type="checkbox" data-word="clipboard"${may ? " checked" : ""} aria-label="Text in both directions"><span></span></span></label>`]);
   if (awBuilt()) parts.push(["from", `<label class="dvln dvmay"><span>Let in from outside<small>${awMay(d) && !d.away_key ? `Tap Set up on this ${kind} at home, then it gets in while Away is open.` : `On: this ${kind} gets in while Away is open. Off: only at home.`}</small></span><span class="sw"><input type="checkbox" data-word="away"${awMay(d) ? " checked" : ""} aria-label="Let in from outside"><span></span></span></label>`]);
+  // Only what a folder allows at home can go from outside too, so the switch stands here once the device gets in at all.
+  if (awBuilt() && awMay(d) && d.rules) parts.push(["change", `<label class="dvln dvmay"><span>Change files from outside too<small>Off: from outside it looks, copies and adds at most. On: it may replace, rename, move and delete where a folder allows everything.</small></span><span class="sw"><input type="checkbox" data-outside${d.rules.outside ? " checked" : ""} aria-label="Change files from outside too"><span></span></span></label>`]);
   parts.push(["last", `<div class="dvend">${here || d.paused ? '<button type="button" class="dvred" data-act="revoke">Revoke trust</button>' : `<button type="button" class="dvred" data-act="remove">Remove this ${kind}</button>`}</div>`]);
   return parts;
 }
@@ -2666,6 +2681,8 @@ dvPage.addEventListener("click", async e => {
   if (act === "way-usb" || act === "way-wifi") { dvSwitch(act.slice(4)); return; }
   if (act === "copy") { dvCopy(d, b.dataset.id); return; }
   if (act === "send") { dvSend(d); return; }
+  if (act === "pick") { DV.level[pid] = b.dataset.level; dvDraw(); dvPage.querySelector(`[data-act="pick"][data-level="${b.dataset.level}"]`)?.focus(); return; }
+  if (act === "level" || act.startsWith("place-")) { dvPlace(d, act, b); return; }
   const running = d.connected && trustRunning() ? `\nA transfer is running now and will stop.` : "";
   if ((act === "revoke" || act === "remove") && !(await confirmDlg(act === "revoke" ? `Revoke trust for ${name}?` : `Remove ${name}?`,
     `${name} can no longer reach this PC with its key, and its links end now. The ${kind} is told the next time it connects.${running}\nIt can still open this PC's shared folder with the Wi-Fi pairing code or a cable until you change the shared password.`, act === "revoke" ? "Revoke" : "Remove"))) return;
@@ -2674,7 +2691,7 @@ dvPage.addEventListener("click", async e => {
   DV.busy = true; b.disabled = true;
   try {
     let j;
-    for (const action of act === "remove" ? ["revoke", "forget"] : [act]) j = await api("/_nx_ui/trust", { method: "POST", json: { action, pairing_id: pid } });
+    for (const action of act === "remove" ? ["revoke", "forget"] : [act]) j = await api("/_nx_ui/trust", { method: "POST", json: { action, pairing_id: pid, ...(action === "approve" ? { level: dvPicked(d) } : {}) } });
     trustRender(j);
     const said = { approve: `${name} is trusted`, decline: "Request declined", revoke: `Trust for ${name} revoked`, remove: `${name} removed`, disconnect: `${name} disconnected`, connect: `${name} can connect again`, forget: `${name} forgotten` }[act];
     if (said) toast("ok", said);
@@ -2686,10 +2703,24 @@ dvPage.addEventListener("click", async e => {
     if (["revoke", "remove", "disconnect"].includes(act) && d.connected && (vItem || vFiles)) closeViewer();
   }
 });
+/* Build 87: one change of the folders of a device. Less counts at once, also for a copy that runs. */
+async function dvPlace(d, act, b) {
+  const json = { pairing_id: d.pairing_id, place: b.dataset.place }, { level } = b.dataset;
+  if (act === "level") { if (b.getAttribute("aria-pressed") === "true") return; Object.assign(json, { action: "place-level", level }); }
+  else if (act === "place-remove") json.action = act;
+  else {
+    Object.assign(json, { action: "place-add", level: "look" });
+    if (act === "place-add") { json.folder = await pickFolder(`A folder that ${dvName(d)} may open`); if (!json.folder) return; }
+  }
+  if (DV.busy) return; DV.busy = true;
+  try { trustRender(await api("/_nx_ui/trust", { method: "POST", json })); sfx("sel"); if (act === "level") dvPage.querySelector(`[data-level="${level}"][data-place="${CSS.escape(json.place)}"]`)?.focus(); }
+  catch (err) { fail(err, "Couldn't change the folders"); }
+  finally { DV.busy = false; trustLoad(); }
+}
 dvPage.addEventListener("change", async e => {
-  const w = e.target.dataset.word; if (!w || DV.busy) return;
-  const pid = DV.sel; DV.busy = true;
-  try { const j = await api("/_nx_ui/trust", { method: "POST", json: { action: e.target.checked ? "allow" : "deny", pairing_id: pid, word: w } }); DV.parts = DV.parts.map(p => p[0] === pid + "may" || p[0] === pid + "from" ? [p[0], ""] : p); trustRender(j); }
+  const w = e.target.dataset.word, outside = "outside" in e.target.dataset; if (!(w || outside) || DV.busy) return;
+  const pid = DV.sel, json = outside ? { action: "outside", on: e.target.checked } : { action: e.target.checked ? "allow" : "deny", word: w }; DV.busy = true;
+  try { const j = await api("/_nx_ui/trust", { method: "POST", json: { ...json, pairing_id: pid } }); DV.parts = DV.parts.map(p => ["may", "from", "change"].some(k => p[0] === pid + k) ? [p[0], ""] : p); trustRender(j); }
   catch (err) { e.target.checked = !e.target.checked; fail(err, "Couldn't change that"); }
   finally { DV.busy = false; }
 });
