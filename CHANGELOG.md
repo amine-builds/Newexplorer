@@ -20,6 +20,7 @@ Development build. Paired device testing is pending. Both the iPhone app and the
 - **Keep screen awake** stands in the three dashes now.
 - **Home** in the Companion shows Away in one line, one row for each device that is here with **Open files** and **Send text**, the drives with their free space, your pinned folders, and copies while they run. Right-click a folder in This PC and choose **Pin to Home**.
 - The switches for Wi-Fi, the start with Windows and other WebDAV apps stand in the Settings under **Connections**. **Photos** and **iPhone Files** show at the left only while a phone is there.
+- **Name already exists** shows size and date of both files, in the app and in the Companion. **Keep both**, **Skip** and **Replace** have one switch, **Do this for all**, which is off each time. **Stop** ends the copy.
 - Replacing, renaming, moving and deleting from outside is one switch for each device. It is off at first, and it never allows more than at home.
 
 ### 2.0.86 (build 86)

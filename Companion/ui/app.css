@@ -489,6 +489,8 @@ html.noanim *,html.noanim *::before,html.noanim *::after{transition:none!importa
 .viewer img.vlow{filter:blur(6px);transform:scale(1.002)}
 .viewer .vbar #vFull{flex-shrink:0}
 .conflict p b{color:#12223b}
+.askrows{display:grid;grid-template-columns:auto 1fr;gap:5px 14px;margin:-4px 0 20px;font-size:13px}.askrows dt{color:#485c76}.askrows dd{margin:0;color:#12223b;font-weight:600}
+.dlg.conflict{width:410px;max-width:calc(100% - 32px);box-sizing:border-box}.conflict .acts{justify-content:flex-start}
 .dlg .acts.wrap{flex-wrap:wrap}
 .dlg label.all{display:flex;align-items:center;gap:8px;font-size:13px;color:#485c76;margin:-8px 0 16px}
 .qr{width:180px;height:180px;border-radius:18px;background:#fff;padding:10px;box-shadow:inset 0 0 0 1px rgba(18,34,59,.06)}

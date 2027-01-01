@@ -18,6 +18,9 @@ final class QuestionTouchTests: XCTestCase {
             for choice in ["Replace", "Keep both", "Skip", "Stop"] {
                 XCTAssertTrue(waitUntil { self.app.buttons[choice].exists && self.app.buttons[choice].isHittable }, "\(choice) can be tapped. " + app.debugDescription)
             }
+            // Build 87: size and date of both, and no switch for all with one file.
+            for side in ["name-new", "name-there"] { XCTAssertTrue(app.descendants(matching: .any)[side].exists, app.debugDescription) }
+            XCTAssertFalse(app.switches["name-for-all"].exists, app.debugDescription)
             close()
             XCTAssertTrue(waitUntil { !question.exists && !self.app.buttons["transfer-cancel"].exists }, "the copy has ended. " + app.debugDescription)
         }

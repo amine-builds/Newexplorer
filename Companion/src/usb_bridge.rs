@@ -5026,6 +5026,25 @@ fn start_send_to_iphone(
     started(&id)
 }
 
+/// Build 87: the question "Name already exists" for a file that goes to the phone, from what the phone says about the one that is there.
+/// The phone says its level here too. An older app says neither level nor date, and refuses a Replace that it doesn't allow itself.
+fn phone_clash(name: &str, dest: &str, size: u64, changed: f64, stat: &serde_json::Value) -> crate::jobs::Conflict {
+    let dst_is_dir = stat["folder"].as_bool() != Some(false);
+    let adds = stat["level"].as_str().is_some_and(|level| level != "all");
+    crate::jobs::Conflict {
+        name: name.into(),
+        dest_dir: dest.into(),
+        is_dir: false,
+        dst_is_dir,
+        src_size: size,
+        dst_size: stat["size"].as_u64().unwrap_or(0),
+        src_mtime: changed,
+        dst_mtime: stat["mtime"].as_f64().unwrap_or(0.0),
+        no_replace: if adds { "On this device, this PC may look, copy and add. What is there already stays as it is." }
+            else { crate::jobs::Conflict::no_replace(false, dst_is_dir, !dst_is_dir) },
+    }
+}
+
 /// Starts the copy job and returns its id. The same code runs a normal copy and a benchmark trial.
 #[allow(clippy::too_many_arguments)]
 fn spawn_send_to_iphone(
@@ -5120,6 +5139,7 @@ fn spawn_send_to_iphone(
                 job.set_item(&name, i + 1);
                 let upload_job = &job.id;
                 crate::nxlog::event("phone_prepare",&job.id,serde_json::json!({"item":i+1,"bytes":size,"transport":transport_token(router.link())}));
+                let changed = crate::pc_files::epoch(fs::metadata(path).and_then(|m| m.modified()));
                 let mut candidate = name.clone();
                 let mut suffix = 1;
                 let target = loop {
@@ -5135,10 +5155,7 @@ fn spawn_send_to_iphone(
                     let version = stat["version"].as_str().ok_or("Missing iPhone file version.")?;
                     if version.is_empty() { reserved.insert(path.to_lowercase()); break Some((format!("{params}&overwrite=0"), params)); }
                     let choice = if suffix > 1 || reserved.contains(&path.to_lowercase()) { crate::jobs::Choice::KeepBoth } else {
-                        job.ask(crate::jobs::Conflict {
-                            name: name.clone(), dest_dir: dest.clone(), is_dir: false, src_size: *size,
-                            dst_size: stat["size"].as_u64().unwrap_or(0), src_mtime: 0.0, dst_mtime: 0.0,
-                        }).map_err(|_| SEND_CANCELLED.to_string())?
+                        job.ask(phone_clash(&name, dest, *size, changed, &stat)).map_err(|_| SEND_CANCELLED.to_string())?
                     };
                     match choice {
                         crate::jobs::Choice::Skip => { job.add_bytes(*size); break None; }
@@ -7260,6 +7277,24 @@ mod tests {
         assert_ne!(ask("POST", "nx_ui=other", serde_json::json!({"action": "allow", "pairing_id": pair, "word": "away"})).0, 200);
         let (code, list) = ask("POST", "nx_ui=test", serde_json::json!({"action": "deny", "pairing_id": pair, "word": "clipboard"}));
         assert_eq!((code, &list["devices"][0]["allow"]), (200, &serde_json::json!([])));
+    }
+
+    /// Build 87: the question for a file that goes to the phone says size and date of both, and Replace isn't offered where the phone
+    /// doesn't allow it or a folder is there. An app of Build 86 says neither level nor date.
+    #[test]
+    fn b87_the_question_for_the_phone_goes_by_what_the_phone_says() {
+        let of = |stat: serde_json::Value| { let c = phone_clash("a.txt", "/Plans", 5, 100.0, &stat); (c.dst_size, c.dst_mtime, c.dst_is_dir, c.no_replace) };
+        assert_eq!(of(serde_json::json!({ "version": "v", "folder": false, "size": 7, "mtime": 50.5, "level": "all" })), (7, 50.5, false, ""));
+        assert_eq!(of(serde_json::json!({ "version": "v", "folder": false, "size": 7 })), (7, 0.0, false, ""), "an older app");
+        for level in ["add", "look", "a word of a later app"] {
+            assert!(of(serde_json::json!({ "version": "v", "folder": false, "size": 7, "level": level })).3.contains("stays as it is"), "{level}");
+        }
+        for folder in [serde_json::json!({ "version": "v", "folder": true, "level": "all" }), serde_json::json!({ "version": "v" })] {
+            let (_, _, is_dir, why) = of(folder);
+            assert!(is_dir && why.contains("a file can't replace it"));
+        }
+        let c = phone_clash("a.txt", "/Plans", 5, 100.0, &serde_json::json!({}));
+        assert_eq!((c.name.as_str(), c.dest_dir.as_str(), c.src_size, c.src_mtime), ("a.txt", "/Plans", 5, 100.0));
     }
 
     /// Build 87: the window approves with a level, and changes the folders of a device. Without a level it is the least, and what isn't clear changes nothing.

@@ -181,6 +181,10 @@ final class Build87SharesTests: XCTestCase {
         TrustedPCShares.shared.set([one: share(.add)])
         codes = try await changes()
         XCTAssertEqual(codes, [201, 201, 201, 403, 403, 403, 403, 403, 403])
+        // The PC's question "Name already exists" goes by this answer: no Replace with "add", and the date of what is there.
+        let check = try await ask("GET", "/_nx_usb/files/check?root=app_files&path=/\(old)").json
+        XCTAssertEqual(check["level"] as? String, "add")
+        XCTAssertNotNil(check["mtime"] as? Double)
         XCTAssertEqual(bytes(new), Data("new".utf8))
         XCTAssertEqual(bytes(old), Data("old".utf8))
 

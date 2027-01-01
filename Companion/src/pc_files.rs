@@ -922,10 +922,12 @@ impl<'a> Copier<'a> {
                     name: name.clone(),
                     dest_dir: shown(dest_dir),
                     is_dir,
+                    dst_is_dir: existing.is_dir(),
                     src_size: meta.len(),
                     dst_size: existing.len(),
                     src_mtime: epoch(meta.modified()),
                     dst_mtime: epoch(existing.modified()),
+                    no_replace: Conflict::no_replace(is_dir, existing.is_dir(), existing.is_file()),
                 };
                 match self.job.ask(c).map_err(|_| "Cancelled".to_string())? {
                     Choice::Skip => {
@@ -1718,7 +1720,7 @@ pub fn jobs_route(head: &HttpRequestHead, body: &[u8], jobs: &SharedJobs) -> Rep
                 Some("replace") => Choice::Replace,
                 Some("keep") => Choice::KeepBoth,
                 Some("skip") => Choice::Skip,
-                _ => return Reply::err(400, "Choose Replace, Keep both or Skip."),
+                _ => return Reply::err(400, "Choose Keep both, Skip or Replace."),
             };
             if jobs.answer(id, choice, v.get("all").and_then(|x| x.as_bool()).unwrap_or(false)) {
                 Reply::json(json!({ "ok": true }))
@@ -2103,6 +2105,79 @@ mod tests {
         assert_eq!(wait(&jobs, &id)["state"], "done");
         assert!(!src.exists());
         assert_eq!(fs::read(moved.join("src/inner/two.txt")).unwrap(), b"22");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Build 87: "Do this for all" with Replace. A file where a folder is can't be replaced, so that one is asked and says why, and the
+    /// answer before doesn't count for it. The files after it are replaced without a question.
+    #[test]
+    fn b87_replace_for_all_asks_where_replace_is_not_possible() {
+        let (jobs, d) = (new_jobs(), tmpdir("forall"));
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        for dir in [&src, &dst, &dst.join("b.txt")] { fs::create_dir(dir).unwrap(); }
+        for name in ["a.txt", "b.txt", "c.txt"] { fs::write(src.join(name), format!("new {name}")).unwrap(); }
+        for name in ["a.txt", "c.txt"] { fs::write(dst.join(name), "old").unwrap(); }
+        fs::write(dst.join("b.txt/inside"), "stays").unwrap();
+        let sources: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt"].iter().map(|n| src.join(n)).collect();
+        let body = json!({ "op": "copy", "sources": sources, "dest": dst }).to_string();
+        let r = route(&head("POST", "/_nx_ui/pc/transfer", &[]), body.as_bytes(), &jobs);
+        let id = serde_json::from_slice::<Value>(&r.body).unwrap()["id"].as_str().unwrap().to_string();
+        let answer = |choice: &str, all: bool| jobs_route(&head("POST", "/_nx_ui/jobs/answer", &[("id", &id)]), json!({ "choice": choice, "all": all }).to_string().as_bytes(), &jobs).code;
+        let j = wait(&jobs, &id);
+        assert_eq!((j["conflict"]["name"].as_str(), &j["conflict"]["no_replace"], j["count"].as_u64()), (Some("a.txt"), &Value::Null, Some(3)));
+        assert!(j["conflict"]["src_mtime"].as_f64().unwrap() > 0.0 && j["conflict"]["dst_mtime"].as_f64().unwrap() > 0.0);
+        assert_eq!(answer("replace", true), 200);
+        let j = wait(&jobs, &id);
+        assert_eq!(j["conflict"]["name"], "b.txt", "{j}");
+        assert!(j["conflict"]["no_replace"].as_str().unwrap().contains("a file can't replace it"));
+        assert_eq!(answer("replace", false), 409, "the window doesn't offer it, and the engine doesn't take it");
+        assert_eq!(answer("skip", false), 200);
+        let j = wait(&jobs, &id);
+        assert_eq!(j["state"], "done", "{j}");
+        for (name, now) in [("a.txt", "new a.txt"), ("b.txt/inside", "stays"), ("c.txt", "new c.txt")] { assert_eq!(fs::read_to_string(dst.join(name)).unwrap(), now, "{name}"); }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Build 87: each file is looked at again at its turn, also with "Do this for all". One that another program changes while its
+    /// copy is on the way stays as the other program left it.
+    #[test]
+    fn b87_replace_for_all_keeps_a_file_that_changes_in_between() {
+        let (jobs, d) = (new_jobs(), tmpdir("between"));
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        for dir in [&src, &dst] { fs::create_dir(dir).unwrap(); }
+        for name in ["a.txt", "b.txt"] {
+            fs::write(src.join(name), format!("new {name}")).unwrap();
+            fs::write(dst.join(name), "old").unwrap();
+        }
+        let job = jobs.start("copy", "Copying");
+        let control = |action: &str| jobs_route(&head("POST", "/_nx_ui/jobs/control", &[("id", &job.id), ("action", action)]), b"", &jobs).code;
+        let until = |state: &str| {
+            let state = format!("\"state\":\"{state}\"");
+            for _ in 0..1000 { if jobs.json().contains(&state) { return; } thread::sleep(Duration::from_millis(5)); }
+            panic!("never {state}: {}", jobs.json());
+        };
+        let ((first_done, first), (go, second)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let worker = {
+            let (job, src, dst) = (job.clone(), src.clone(), dst.clone());
+            thread::spawn(move || {
+                let mut copier = Copier { job: &job, moving: false, done_files: 0, skipped: 0, buf: vec![0u8; 1 << 16] };
+                first_done.send(copier.item(&src.join("a.txt"), &dst)).unwrap();
+                second.recv().unwrap();
+                copier.item(&src.join("b.txt"), &dst)
+            })
+        };
+        until("conflict");
+        assert!(jobs.answer(&job.id, Choice::Replace, true));
+        first.recv().unwrap().unwrap();
+        assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "new a.txt");
+        assert_eq!(control("pause"), 200);
+        go.send(()).unwrap();
+        until("paused");
+        fs::write(dst.join("b.txt"), "changed by another program").unwrap();
+        assert_eq!(control("resume"), 200);
+        assert_eq!(worker.join().unwrap().unwrap_err(), "Destination changed after confirmation.");
+        assert_eq!(fs::read_to_string(dst.join("b.txt")).unwrap(), "changed by another program");
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 2, "nothing is left behind");
         fs::remove_dir_all(&d).unwrap();
     }
 

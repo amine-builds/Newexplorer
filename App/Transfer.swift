@@ -278,6 +278,8 @@ struct TransferHooks {
     var resolveClash: (@MainActor (ClashQuestion) async -> ConflictChoice)?
     /// Build 84: asked instead of `resolve` on a network drive. The list that the question is based on goes along with it.
     var resolveListed: (@MainActor (ListedClash) async -> ConflictChoice)?
+    /// Build 87: told right before each of these questions: size and date of both. Only words, nothing is decided by them.
+    var sides: (@MainActor (NameSides) -> Void)?
     // Replace all: the revision this final name had when Replace all was chosen, or nil when the name
     // wasn't approved then. Never refreshed after the choice.
     var approvedRevision: (@MainActor (String) -> String?)?
@@ -376,6 +378,45 @@ final class WriteMark: @unchecked Sendable {
     var usedServerCopy: Bool { lock.lock(); defer { lock.unlock() }; return serverCopy }
     func mark() { lock.lock(); value = true; lock.unlock() }
     func setServerCopy(_ on: Bool) { lock.lock(); serverCopy = on; lock.unlock() }
+}
+
+/// Build 87: what "Name already exists" says about the two, as far as it is known.
+struct NameSides: Sendable, Equatable {
+    struct Side: Sendable, Equatable {
+        var kind = ServerLook.Kind.file
+        var bytes: Int64?
+        var date: Date?
+
+        init(_ entry: Entry) { self.init(kind: entry.isFolder ? .folder : .file, bytes: entry.bytes, date: entry.date) }
+        /// What a server has told about it.
+        init(_ row: ListedName) {
+            self.init(kind: row.look?.kind ?? (row.isFolder ? .folder : .file), bytes: row.look?.size, date: row.look?.date.map(Date.init(timeIntervalSince1970:)))
+        }
+        init(kind: ServerLook.Kind = .file, bytes: Int64? = nil, date: Date? = nil) {
+            self.kind = kind
+            self.bytes = bytes
+            self.date = date
+        }
+        /// A file on this iPhone.
+        init(at url: URL) {
+            let all = try? Files.fm.attributesOfItem(atPath: url.path)
+            let type = all?[.type] as? FileAttributeType
+            self.init(kind: type == .typeDirectory ? .folder : type == .typeSymbolicLink ? .link : .file,
+                      bytes: (all?[.size] as? NSNumber)?.int64Value, date: all?[.modificationDate] as? Date)
+        }
+        /// "1.2 MB · 3 Jan 2027 at 14:05". A folder has no size of its own.
+        var text: String {
+            let size: String? = switch kind {
+            case .folder: "Folder"
+            case .link: "Link"
+            case .file: bytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
+            }
+            let known = [size, date.map { $0.formatted(date: .abbreviated, time: .shortened) }].compactMap { $0 }
+            return known.isEmpty ? "Size and date aren’t known" : known.joined(separator: " · ")
+        }
+    }
+    var new: Side
+    var there: Side
 }
 
 // A name clash in a folder on the PC.
@@ -658,7 +699,10 @@ enum Transfer {
             let question = ClashQuestion(name: wanted, replaceUnavailable: current == nil ? NXProblem.text(LocalRevision.refused, doing: .copy, at: .iphone) : nil)
             let choice: ConflictChoice
             if pinned != nil { choice = .replace }
-            else { choice = try await clash(hooks, question) }
+            else {
+                await hooks.sides?(NameSides(new: .init(entry), there: .init(at: target)))
+                choice = try await clash(hooks, question)
+            }
             switch choice {
             case .replace:
                 guard let current else { throw LocalRevision.refused }
@@ -749,6 +793,7 @@ enum Transfer {
         // What the question is about.
         let there = existingRows.first { $0.name.caseInsensitiveCompare(wanted) == .orderedSame }
         if let there {
+            await hooks.sides?(NameSides(new: .init(entry), there: .init(there)))
             switch try await ask(hooks, wanted, for: entry, among: existingRows.map(ListedName.init), in: folder) {
             case .replace:
                 if there.isFolder != entry.isFolder { throw ExplorerError("A file and folder cannot replace one another.") }
@@ -827,7 +872,8 @@ enum Transfer {
         var replacing = false
         // What the question is about.
         let there = existingRows.first { $0.name == wanted }
-        if there != nil {
+        if let there {
+            await hooks.sides?(NameSides(new: .init(entry), there: .init(there)))
             switch try await ask(hooks, wanted, for: entry, among: existingRows.map(ListedName.init), in: folder) {
             case .replace:
                 if existingRows.contains(where: { $0.name.caseInsensitiveCompare(wanted) == .orderedSame && $0.isFolder != entry.isFolder }) {
@@ -944,6 +990,10 @@ enum Transfer {
         var approved: String?
         // Build 84: what the question is about, for a folder and for a file on another server than the PC.
         var asked: ServerLook?
+        /// Build 87: size and date of both, for the question.
+        func tellSides() async {
+            if let there = existingRows.first(where: { $0.name == wanted }) { await hooks.sides?(NameSides(new: .init(entry), there: .init(there))) }
+        }
         // A file going to a PC running NewExplorer: Replace is bound to the file the person saw.
         // A file moved within the PC is bound to it too, below. Folders keep their own backup renames.
         let guarded = !entry.isFolder && !(move && sameServerItem != nil) && session.capabilities.isCompanion
@@ -986,6 +1036,7 @@ enum Transfer {
             // Build 86: from outside nothing on the PC is replaced. Build 87: nor where the PC lets this iPhone only add.
             if let no = session.rules.whyNot(.all) { question?.replaceUnavailable = no }
             if let question {
+                await tellSides()
                 switch try await clash(hooks, question) {
                 case .replace:
                     replacing = true
@@ -1007,6 +1058,7 @@ enum Transfer {
             }
             if !bound { asked = try await folder.whatIsThere(wanted, asked: existingRows.first { $0.name == wanted }?.look) }
             try hooks.meter.check()
+            await tellSides()
             let choice: ConflictChoice
             if let question = questionWithoutReplace(wanted, session.rules) { choice = try await clash(hooks, question) }
             else if session.capabilities.isCompanion { choice = try await ask(hooks, wanted) }

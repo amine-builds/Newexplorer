@@ -618,6 +618,8 @@ function fmtDate(sec) {
   if (diff > 1 && diff < 7) return d.toLocaleDateString([], { weekday: "short" });
   return d.toLocaleDateString([], d.getFullYear() === now.getFullYear() ? { month: "short", day: "numeric" } : { month: "short", day: "numeric", year: "numeric" });
 }
+// Build 87: day and time in full, to compare two files. Empty: not known.
+const fmtWhen = sec => sec ? new Date(sec * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "";
 const baseName = p => String(p || "").replace(/[\\/]+$/, "").split(/[\\/]/).pop() || p;
 
 /* ================= TRANSFERS (Home) and the operation bar (This PC) ================= */
@@ -823,17 +825,23 @@ async function pollTransfers() {
 /* conflicts: the engine waits until you choose */
 const askEl = $("#ask"); let asking = null;
 function askConflict(t) {
-  if (asking || !t.conflict) return; asking = t.id; const c = t.conflict;
-  $("#askT").textContent = c.is_dir ? `“${c.name}” is already there` : `Replace “${c.name}”?`;
-  $("#askP").innerHTML = c.is_dir ? `A folder with this name is already in <b>${esc(baseName(c.dest_dir))}</b>. Replace merges the two folders.` :
-    `<b>${esc(baseName(c.dest_dir))}</b> already has a file with this name. Yours: ${fmtSize(c.src_size)}, ${fmtDate(c.src_mtime)}. There: ${fmtSize(c.dst_size)}, ${fmtDate(c.dst_mtime)}.`;
-  $("#askAll").checked = false;
-  askEl.hidden = false; requestAnimationFrame(() => askEl.classList.add("on")); $("[data-c=replace]", askEl).focus();
+  if (asking || !t.conflict) return; asking = t.id; const c = t.conflict, where = /^[\\/]*$/.test(c.dest_dir) ? "this place" : baseName(c.dest_dir);
+  $("#askT").textContent = "Name already exists";
+  $("#askP").innerHTML = `“${esc(c.name)}” already exists in <b>${esc(where)}</b>. ${esc(c.no_replace || "Replace overwrites it.")} Keep both adds a number to the new copy.`;
+  $("#askRows").innerHTML = [["New", c.is_dir, c.src_size, c.src_mtime], ["There", c.dst_is_dir, c.dst_size, c.dst_mtime]]
+    .map(([a, dir, size, sec]) => `<dt>${a}</dt><dd>${esc([dir ? "Folder" : fmtSize(size), fmtWhen(sec)].filter(Boolean).join(" · "))}</dd>`).join("");
+  $("[data-c=replace]", askEl).hidden = !!c.no_replace;
+  // Off each time it asks, and not there when this is the only file.
+  $("#askAll").checked = false; $("#askAllRow").hidden = !(t.count > 1);
+  askEl.hidden = false; requestAnimationFrame(() => askEl.classList.add("on")); $("[data-c=keep]", askEl).focus();
 }
 $$("[data-c]", askEl).forEach(b => b.addEventListener("click", async () => {
   const id = asking; if (!id) return;
   askEl.classList.remove("on"); setTimeout(() => { askEl.hidden = true; }, 220);
-  try { await api(`/_nx_ui/jobs/answer?id=${q(id)}`, { method: "POST", json: { choice: b.dataset.c, all: $("#askAll").checked } }); } catch (e) { fail(e); }
+  try {
+    if (b.dataset.c === "stop") await api(`/_nx_ui/jobs/control?id=${q(id)}&action=cancel`, { method: "POST" });
+    else await api(`/_nx_ui/jobs/answer?id=${q(id)}`, { method: "POST", json: { choice: b.dataset.c, all: $("#askAll").checked } });
+  } catch (e) { fail(e); }
   asking = null; pollSoon();
 }));
 

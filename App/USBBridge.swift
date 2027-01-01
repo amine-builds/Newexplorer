@@ -2012,9 +2012,12 @@ private final class USBHTTPServer: @unchecked Sendable {
             try validateScope(req, target: url)
             var dir: ObjCBool = false
             let exists = Files.fm.fileExists(atPath: url.path, isDirectory: &dir)
-            let size = (try? Files.fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
+            let all = try? Files.fm.attributesOfItem(atPath: url.path)
+            let size = (all?[.size] as? NSNumber)?.uint64Value ?? 0
             let revision = exists ? try stamp(url) : ""
-            var answer: [String: Any] = ["version": revision, "folder": dir.boolValue, "size": size]
+            // Build 87: date and level, for the PC's question "Name already exists".
+            var answer: [String: Any] = ["version": revision, "folder": dir.boolValue, "size": size, "level": share.level.rawValue]
+            if let date = all?[.modificationDate] as? Date { answer["mtime"] = date.timeIntervalSince1970 }
             // Build 74: after a lost answer the PC asks whether the file it sent arrived whole.
             if req.query["digest"] == "1", exists, !dir.boolValue {
                 answer["sha256"] = try USBUploadDigest.sha256Hex(of: url)

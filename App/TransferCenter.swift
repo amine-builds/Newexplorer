@@ -263,6 +263,10 @@ final class TransferCenter: ObservableObject {
         var canReplaceAll = true
         /// Build 86: this one isn't about a name. A copy that began at home asks whether it goes on from outside, with these words.
         var away: String?
+        /// Build 87: size and date of both.
+        var sides: NameSides?
+        /// "Replace" can be chosen now. With "Do this for all" it can't where each Replace is chosen one at a time.
+        func replaces(forAll: Bool) -> Bool { canReplace && (!forAll || canReplaceAll) }
     }
     struct Report {
         // Items handled (done or skipped) before the transfer ended; the rest weren't finished.
@@ -324,6 +328,8 @@ final class TransferCenter: ObservableObject {
     /// Build 84: Replace all on a network drive counts only for what stood in the list of its question.
     private var replaceAllList: ListedClash?
     private var pendingList: ListedClash?
+    /// Build 87: size and date of both, for the question that comes next.
+    private var pendingSides: NameSides?
     // The listing and revision checks made for earlier questions in this transfer, so later questions
     // don't repeat them. Never used to change a Replace all that was already chosen.
     private var baselineMemo = ReplaceBaselineMemo()
@@ -548,7 +554,7 @@ final class TransferCenter: ObservableObject {
                     await self?.askClash(question, place: place, more: more, remaining: remaining, destination: destination) ?? .stop
                 }, resolveListed: { [weak self] clash in
                     await self?.ask(clash.name, place: place, more: more, companion: false, listed: clash, note: note) ?? .stop
-                }, approvedRevision: { [weak self] name in
+                }, sides: { [weak self] in self?.pendingSides = $0 }, approvedRevision: { [weak self] name in
                     self?.approvedRevision(for: name)
                 }, listings: listings, written: written, replaced: { replaced.add($0, $1) })
                 do {
@@ -820,7 +826,7 @@ final class TransferCenter: ObservableObject {
             meter.pauseWaitClock()
             promptStartedAt = ProcessInfo.processInfo.systemUptime
             promptTitle = ConflictQuestion.title
-            prompt = Prompt(name: name, place: place, more: more, note: note?(name), canReplaceAll: !companion)
+            prompt = Prompt(name: name, place: place, more: more, note: note?(name), canReplaceAll: !companion, sides: pendingSides)
         }
     }
 
@@ -853,7 +859,7 @@ final class TransferCenter: ObservableObject {
             promptStartedAt = ProcessInfo.processInfo.systemUptime
             promptTitle = ConflictQuestion.title
             prompt = Prompt(name: question.name, place: place, more: more,
-                            canReplace: question.replaceUnavailable == nil, note: question.replaceUnavailable)
+                            canReplace: question.replaceUnavailable == nil, note: question.replaceUnavailable, sides: pendingSides)
         }
     }
 
@@ -1268,15 +1274,16 @@ struct TransferBar: View {
     }
 }
 
-// Asks once per name that already exists; the "all" choices answer the rest of the transfer.
+// Asks once per name that already exists; with "Do this for all" a choice answers the rest of the transfer.
 // Build 81: it belongs to the bar of its transfer, because since iOS 26 a question points to the view it belongs to. While a
 // viewer is open, only the viewer's own bar asks: the main screen can't show a question under it.
 // A page that lies over the bar (Settings, the page of a PC, Info, a share sheet …) stays open. The transfer waits, and the
 // question comes when the page is closed. The same goes for a menu, another question, and an app that isn't in front. Only a
 // question that was on the screen counts as Stop when it is closed. A question that goes away together with its viewer isn't
 // Stop: the main screen asks it again.
+// Build 87: it is a small page now (NameQuestion), because a question of iOS can't hold a switch. The one of Build 86, whether a
+// copy goes on from outside, is a question of iOS as before.
 struct ConflictQuestion: ViewModifier {
-    /// Its title and one of its choices. No other question of the app has them, so QuestionPlace knows it by them.
     static let title = "Name already exists", keepBoth = "Keep both"
     @ObservedObject var center: TransferCenter
     let inViewer: Bool
@@ -1288,8 +1295,8 @@ struct ConflictQuestion: ViewModifier {
     /// That question really was on the screen.
     @State private var seen = false
     private var isItsTurn: Bool { inViewer == (center.viewers > 0) }
-    private var asking: Binding<Bool> {
-        Binding(get: { center.asking && open != nil && open == center.prompt?.id && isItsTurn },
+    private func asking(away: Bool) -> Binding<Bool> {
+        Binding(get: { center.asking && open != nil && open == center.prompt?.id && (center.prompt?.away != nil) == away && isItsTurn },
                 set: { shown in
                     guard !shown, let id = open, id == center.prompt?.id else { return }
                     open = nil
@@ -1299,6 +1306,11 @@ struct ConflictQuestion: ViewModifier {
                     let wasSeen = seen || (isItsTurn && place.over == .question)
                     if QuestionTurn.stops(seen: wasSeen, active: QuestionPlace.isAppActive) { center.asking = false }
                 })
+    }
+    /// The page with the question keeps its words while it closes.
+    private var page: Binding<TransferCenter.Prompt?> {
+        let isAsked = asking(away: false)
+        return Binding(get: { isAsked.wrappedValue ? center.prompt : nil }, set: { if $0 == nil { isAsked.wrappedValue = false } })
     }
     /// Asks as soon as nothing lies over the bar, and looks after the question until it is answered.
     @MainActor private func askUntilAnswered() async {
@@ -1316,43 +1328,97 @@ struct ConflictQuestion: ViewModifier {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
     }
-    /// Since iOS 26 a question doesn't show a choice with the role "cancel", and Stop has to be seen. A tap beside the
-    /// question stops too, in every iOS.
-    private static var stop: ButtonRole? { if #available(iOS 26, *) { return nil } else { return .cancel } }
     func body(content: Content) -> some View {
         content
         .background { QuestionPlace.Marker(place: place).accessibilityHidden(true).allowsHitTesting(false) }
         .task(id: center.prompt?.id) { await askUntilAnswered() }
+        .sheet(item: page) { prompt in
+            NameQuestion(prompt: prompt) { choice, forAll in
+                // A second tap while the page closes doesn't answer the next question.
+                if center.prompt?.id == prompt.id { center.choose(choice, forAll: forAll) }
+            }
+            .accentOnEveryPage()
+        }
         .accentOnEveryPage()
         .confirmationDialog(
             center.promptTitle,
-            isPresented: asking,
+            isPresented: asking(away: true),
             titleVisibility: .visible, presenting: center.prompt
-        ) { prompt in
-            if prompt.away != nil {
-                Button(AwayWords.goOn) { center.goOnFromOutside(true) }
-                Button(AwayWords.wait) { center.goOnFromOutside(false) }
-            } else {
-                if prompt.canReplace { Button("Replace") { center.choose(.replace, forAll: false) } }
-                Button(Self.keepBoth) { center.choose(.keepBoth, forAll: false) }
-                Button("Skip") { center.choose(.skip, forAll: false) }
-                if prompt.more {
-                    if prompt.canReplace && prompt.canReplaceAll { Button("Replace all") { center.choose(.replace, forAll: true) } }
-                    Button("Keep both for all") { center.choose(.keepBoth, forAll: true) }
-                    Button("Skip all") { center.choose(.skip, forAll: true) }
-                }
-                Button("Stop", role: Self.stop) { center.choose(.stop, forAll: false) }
-            }
+        ) { _ in
+            Button(AwayWords.goOn) { center.goOnFromOutside(true) }
+            Button(AwayWords.wait) { center.goOnFromOutside(false) }
         } message: { prompt in
-            if let away = prompt.away {
-                Text(away)
-            } else if let note = prompt.note {
-                Text("“\(prompt.name)” already exists in \(prompt.place). \(note) Keep both adds a number to the new copy.")
-            } else {
-                Text("“\(prompt.name)” already exists in \(prompt.place). Replace overwrites it; Keep both adds a number to the new copy.")
-            }
+            Text(prompt.away ?? "")
         }
         .questionWords()
+    }
+}
+
+/// Build 87: the question "Name already exists": size and date of both, the choices, one switch for all that come after, and Stop.
+/// The switch is off each time it asks. To pull the page down, or a tap beside it, is Stop, as before.
+struct NameQuestion: View {
+    let prompt: TransferCenter.Prompt
+    let answer: (ConflictChoice, Bool) -> Void
+    @State private var forAll = false
+    @State private var height: CGFloat = 400
+
+    static func words(_ prompt: TransferCenter.Prompt) -> String {
+        "“\(prompt.name)” already exists in \(prompt.place). \(prompt.note ?? "Replace overwrites it.") Keep both adds a number to the new copy."
+    }
+    static let oneAtATime = "Replace can only be chosen one at a time here."
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(ConflictQuestion.title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
+                Text(Self.words(prompt)).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if let sides = prompt.sides {
+                    VStack(alignment: .leading, spacing: 6) {
+                        side("New", sides.new, "name-new")
+                        side("There", sides.there, "name-there")
+                    }
+                }
+                if prompt.more {
+                    Toggle("Do this for all", isOn: $forAll).accessibilityIdentifier("name-for-all")
+                    if forAll && prompt.canReplace && !prompt.canReplaceAll {
+                        Text(Self.oneAtATime).font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) { choices }
+                    VStack(spacing: 10) { choices }
+                }
+                choice("Stop") { answer(.stop, false) }
+            }
+            .padding(20)
+            .padding(.top, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .background { QuestionPlace.Own().accessibilityHidden(true).allowsHitTesting(false) }
+        .presentationDetents([.height(height)])
+        .presentationDragIndicator(.visible)
+    }
+
+    @ViewBuilder private var choices: some View {
+        choice(ConflictQuestion.keepBoth) { answer(.keepBoth, forAll) }
+        choice("Skip") { answer(.skip, forAll) }
+        if prompt.canReplace { choice("Replace") { answer(.replace, forAll) }.disabled(!prompt.replaces(forAll: forAll)) }
+    }
+    private func choice(_ title: String, _ tap: @escaping () -> Void) -> some View {
+        Button(action: tap) { Text(title).lineLimit(1).fixedSize().frame(maxWidth: .infinity) }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+    }
+    private func side(_ title: String, _ side: NameSides.Side, _ id: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(title).foregroundStyle(.secondary).frame(minWidth: 48, alignment: .leading)
+            Text(side.text).monospacedDigit()
+        }
+        .font(.callout)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier(id)
     }
 }
 
@@ -1377,6 +1443,8 @@ struct QuestionTurn {
         case .question:
             again = 0
             return .seen
+        // Build 87: a page that is just opening. In a moment it says whether it is the question.
+        case .opening: return .wait
         // iOS may need a moment to show it, but not a second.
         case .nothing where missing < 10: return .wait
         // It didn't come, or something else came first, so iOS didn't show the question.
@@ -1399,6 +1467,8 @@ struct QuestionTurn {
         case question
         /// Only something else: a page, a menu or another question.
         case other
+        /// A page that is just opening and hasn't said yet what it is.
+        case opening
     }
     private weak var view: UIView?
     static var isAppActive: Bool { UIApplication.shared.applicationState == .active }
@@ -1420,16 +1490,34 @@ struct QuestionTurn {
         guard let (pages, own) = place else { return .other }
         let above = pages[(own + 1)...]
         if above.contains(where: { Self.isTheQuestion($0) }) { return .question }
+        if let last = above.last, last.isBeingPresented, !(last is UIAlertController) { return .opening }
         return above.isEmpty && !pages[own].isBeingPresented && !pages[own].isBeingDismissed ? .nothing : .other
     }
     /// Another page lies over the view and isn't just closing. Questions don't count.
     var isUnderPage: Bool {
         guard let (pages, own) = place else { return false }
-        return pages[(own + 1)...].contains { !($0 is UIAlertController) && !$0.isBeingDismissed }
+        return pages[(own + 1)...].contains { !($0 is UIAlertController) && !Self.isTheQuestion($0) && !$0.isBeingDismissed }
     }
+    /// The page with "Name already exists" is known by the sign that lies in it (Own), the question about outside by its words. No other
+    /// question of the app has them.
     static func isTheQuestion(_ page: UIViewController) -> Bool {
-        guard let page = page as? UIAlertController else { return false }
-        return [ConflictQuestion.title, AwayWords.title].contains(page.title) || page.actions.contains { [ConflictQuestion.keepBoth, AwayWords.wait].contains($0.title) }
+        if let page = page as? UIAlertController {
+            return page.title == AwayWords.title || page.actions.contains { $0.title == AwayWords.wait }
+        }
+        guard let view = page.viewIfLoaded else { return false }
+        return signs.allObjects.contains { $0.isDescendant(of: view) }
+    }
+    private static let signs = NSHashTable<UIView>.weakObjects()
+
+    /// Build 87: lies in the page "Name already exists" and tells it from every other page.
+    struct Own: UIViewRepresentable {
+        func makeUIView(context: Context) -> UIView {
+            let view = UIView()
+            view.isUserInteractionEnabled = false
+            QuestionPlace.signs.add(view)
+            return view
+        }
+        func updateUIView(_ view: UIView, context: Context) {}
     }
 
     /// Lies behind the view and says where it is.

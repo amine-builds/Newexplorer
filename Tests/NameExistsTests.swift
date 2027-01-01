@@ -101,7 +101,9 @@ final class NameExistsTests: XCTestCase {
         XCTAssertEqual(next(false, .other), .wait)
         XCTAssertEqual(next(true, .question), .seen)
         XCTAssertEqual(next(true, .other), .askAgain)
-        for over in [QuestionPlace.Over.nothing, .question, .other] {
+        // Build 87: a page that is just opening says in a moment what it is. Until then nothing is asked and nothing is closed.
+        for open in [false, true] { for _ in 0..<30 { XCTAssertEqual(next(open, .opening), .wait) } }
+        for over in [QuestionPlace.Over.nothing, .question, .other, .opening] {
             XCTAssertEqual(next(true, over, isItsTurn: false), .askAgain, "the other bar asks, and what lies there is its question")
         }
 
@@ -115,7 +117,7 @@ final class NameExistsTests: XCTestCase {
         for _ in 1..<10 { XCTAssertEqual(next(true, .nothing), .wait) }
 
         // The app isn't active: nothing happens, however long, and the second doesn't count.
-        for over in [QuestionPlace.Over.nothing, .question, .other] {
+        for over in [QuestionPlace.Over.nothing, .question, .other, .opening] {
             for open in [true, false] {
                 for _ in 0..<30 { XCTAssertEqual(next(open, over, active: false), .wait) }
             }
@@ -158,22 +160,27 @@ final class NameExistsTests: XCTestCase {
         XCTAssertFalse(QuestionTurn.stops(seen: false, active: false))
     }
 
-    /// Only a question with this title or this choice is the bar's own.
+    /// Only the page with its own sign, and the question about outside, are the bar's own.
     @MainActor func testOtherQuestionsArentTheQuestion() {
         func question(_ title: String?, _ choices: [String], _ style: UIAlertController.Style = .actionSheet) -> UIAlertController {
             let question = UIAlertController(title: title, message: nil, preferredStyle: style)
             for choice in choices { question.addAction(UIAlertAction(title: choice, style: .default)) }
             return question
         }
-        XCTAssertTrue(QuestionPlace.isTheQuestion(question("Name already exists", ["Replace", "Keep both", "Skip", "Stop"])))
-        XCTAssertTrue(QuestionPlace.isTheQuestion(question("Name already exists", [])))
-        XCTAssertTrue(QuestionPlace.isTheQuestion(question(nil, ["Keep both", "Stop"])))
+        XCTAssertTrue(QuestionPlace.isTheQuestion(question(AwayWords.title, [AwayWords.goOn, AwayWords.wait])))
+        XCTAssertTrue(QuestionPlace.isTheQuestion(question(AwayWords.title, [])))
+        XCTAssertTrue(QuestionPlace.isTheQuestion(question(nil, [AwayWords.wait])))
         XCTAssertFalse(QuestionPlace.isTheQuestion(question("New folder", ["Cancel", "Create"], .alert)))
         XCTAssertFalse(QuestionPlace.isTheQuestion(question("Delete “note.txt”?", ["Delete"])))
         XCTAssertFalse(QuestionPlace.isTheQuestion(question(nil, [])))
         let page = UIViewController()
         page.title = "Name already exists"
-        XCTAssertFalse(QuestionPlace.isTheQuestion(page))
+        XCTAssertFalse(QuestionPlace.isTheQuestion(page), "the words alone don't count")
+        // Build 87: a page without its view yet, and one with the sign of another page.
+        XCTAssertFalse(QuestionPlace.isTheQuestion(UIViewController()))
+        let other = UIHostingController(rootView: Text("Name already exists"))
+        other.loadViewIfNeeded()
+        XCTAssertFalse(QuestionPlace.isTheQuestion(other))
     }
 
     /// Another question opens in the same moment, 0 to 200 ms after the transfer began to ask, and closes half a second later.

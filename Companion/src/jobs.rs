@@ -11,16 +11,33 @@ use std::time::{Duration, Instant};
 use crate::crypto::generate_hex_id;
 use crate::protocol::json_escape;
 
-/// A name clash the job is waiting on: the window asks Replace, Keep both or Skip.
+/// A name clash the job is waiting on: the window asks Keep both, Skip, Replace or Stop.
 #[derive(Clone, Debug)]
 pub struct Conflict {
     pub name: String,
     pub dest_dir: String,
     pub is_dir: bool,
+    /// Build 87: what is there is a folder.
+    pub dst_is_dir: bool,
     pub src_size: u64,
     pub dst_size: u64,
+    /// 0: not known, the window leaves it out.
     pub src_mtime: f64,
     pub dst_mtime: f64,
+    /// Build 87: why Replace isn't offered for this one. Empty: it is.
+    pub no_replace: &'static str,
+}
+
+impl Conflict {
+    /// Build 87: a file and a folder never replace one another, and nothing replaces a link. Empty: both are files.
+    pub fn no_replace(is_dir: bool, there_is_dir: bool, there_is_file: bool) -> &'static str {
+        match (is_dir, there_is_dir, there_is_file) {
+            (false, _, true) => "",
+            (false, true, _) => "A folder with this name is there, so a file can't replace it.",
+            (true, _, true) => "A file with this name is there, so a folder can't replace it.",
+            _ => "What is there can't be replaced.",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,7 +245,8 @@ impl Job {
     /// Asks the window what to do about a clash and waits for the answer.
     pub fn ask(&self, conflict: Conflict) -> Result<Choice, Stop> {
         let mut i = self.info.lock().unwrap();
-        if let Some(all) = i.answer_all {
+        // "Do this for all" with Replace doesn't answer for something that can't be replaced: that one is asked.
+        if let Some(all) = i.answer_all.filter(|all| *all != Choice::Replace || conflict.no_replace.is_empty()) {
             return Ok(all);
         }
         i.answer = None;
@@ -286,14 +304,16 @@ impl Job {
         let i = self.info.lock().unwrap();
         let conflict = match &i.conflict {
             Some(c) => format!(
-                "{{\"name\":{},\"dest_dir\":{},\"is_dir\":{},\"src_size\":{},\"dst_size\":{},\"src_mtime\":{},\"dst_mtime\":{}}}",
+                "{{\"name\":{},\"dest_dir\":{},\"is_dir\":{},\"dst_is_dir\":{},\"src_size\":{},\"dst_size\":{},\"src_mtime\":{},\"dst_mtime\":{},\"no_replace\":{}}}",
                 json_escape(&c.name),
                 json_escape(&c.dest_dir),
                 c.is_dir,
+                c.dst_is_dir,
                 c.src_size,
                 c.dst_size,
                 c.src_mtime,
-                c.dst_mtime
+                c.dst_mtime,
+                if c.no_replace.is_empty() { "null".into() } else { json_escape(c.no_replace) }
             ),
             None => "null".into(),
         };
@@ -469,7 +489,8 @@ impl Jobs {
     pub fn answer(&self, id: &str, choice: Choice, all: bool) -> bool {
         let Some(job) = self.get(id) else { return false };
         let mut i = job.info.lock().unwrap();
-        if i.conflict.is_none() {
+        let Some(asked) = &i.conflict else { return false };
+        if choice == Choice::Replace && !asked.no_replace.is_empty() {
             return false;
         }
         i.answer = Some(choice);
@@ -497,7 +518,7 @@ mod tests {
         let worker = {
             let job = job.clone();
             std::thread::spawn(move || {
-                let c = Conflict { name: "a".into(), dest_dir: "/".into(), is_dir: false, src_size: 1, dst_size: 2, src_mtime: 0.0, dst_mtime: 0.0 };
+                let c = Conflict { name: "a".into(), dest_dir: "/".into(), is_dir: false, dst_is_dir: false, src_size: 1, dst_size: 2, src_mtime: 0.0, dst_mtime: 0.0, no_replace: "" };
                 let first = job.ask(c.clone()).unwrap();
                 let second = job.ask(c).unwrap(); // "for all" answers the next clash by itself
                 (first, second)
