@@ -3,7 +3,7 @@ import XCTest
 @testable import Newexplorer
 
 /// A made-up Companion of Build 87 with two folders. It writes down what it was asked.
-final class MadeUpPC: @unchecked Sendable {
+final class PCWithFolders: @unchecked Sendable {
     struct Folder { var id: String; var name: String; var level: String; var home: String? = nil; var isThere = true }
     static let peer = String(repeating: "AB", count: 32)
     private let listener: NWListener
@@ -123,7 +123,7 @@ final class Build87PlacesTests: MadeUpCableTestCase {
 
     /// A session stays in its folder: every request names it, also when it was opened without a name.
     func testB87EveryRequestNamesItsFolder() async throws {
-        let pc = try MadeUpPC()
+        let pc = try PCWithFolders()
         let url = try pc.start()
         defer { pc.stop() }
         let first = try await WebDAVSession.connect(url: url, link: .usb, auth: .none, displayName: "MSI")
@@ -158,7 +158,7 @@ final class Build87PlacesTests: MadeUpCableTestCase {
 
     /// What was changed on the PC shows with the next list, and at the latest when the PC says no.
     func testB87ANewRuleOnThePCShowsAtOnce() async throws {
-        let pc = try MadeUpPC()
+        let pc = try PCWithFolders()
         let session = try await WebDAVSession.connect(url: try pc.start(), link: .usb, auth: .none)
         defer { session.disconnect(); pc.stop() }
         XCTAssertEqual(session.rules.level, .all)
@@ -174,7 +174,7 @@ final class Build87PlacesTests: MadeUpCableTestCase {
 
     /// A folder that was saved with a pane. Another one never takes its place.
     func testB87AFolderThatIsClosedOrGoneOpensNoOther() async throws {
-        let pc = try MadeUpPC(), older = try MadeUpPC(knowsFolders: false)
+        let pc = try PCWithFolders(), older = try PCWithFolders(knowsFolders: false)
         let url = try pc.start(), olderURL = try older.start()
         defer { pc.stop(); older.stop() }
         func words(_ url: String, _ place: String) async -> String? {
@@ -199,7 +199,7 @@ final class Build87PlacesTests: MadeUpCableTestCase {
     /// Grey or missing in the app, and a copy says it before anything is sent.
     @MainActor
     func testB87WhatIsNotAllowedIsGreyAndNothingIsSent() async throws {
-        let pc = try MadeUpPC()
+        let pc = try PCWithFolders()
         let session = try await WebDAVSession.connect(url: try pc.start(), link: .usb, auth: .none, place: plans)
         defer { session.disconnect(); pc.stop() }
         let here = Location.webdav(session, "/"), disk = FileManager.default.temporaryDirectory, row = Entry(id: "a.txt", name: "a.txt", isFolder: false, bytes: 5, date: nil)
