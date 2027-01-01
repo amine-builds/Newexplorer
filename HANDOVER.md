@@ -144,6 +144,7 @@ Tests: `Tests/Build87DevicesTests.swift`, `testB87AServerOnAPCStandsOnThePageOfT
 | A date that is wrong for a while could change the certificate too early or too late. | The date alone decided. | It decides only after it has gone along with the running clock for an hour (`DATE_IS_STEADY_AFTER`), and a day planned with a wrong date is planned again. |
 | Two taps while Face ID asks opened a PC twice. | `opening` begins after the yes. | `AwayOpening.isBusy` begins with the tap. The second tap does nothing. |
 | "This iPhone isn't on Wi-Fi" stayed in a pane after the iPhone had come into a Wi-Fi. | The words were written once, at the start. | `Pane.infoNow`, `NotHereLine`: then it says that the PC wasn't here when the app opened. |
+| When the PC said no to an upload over Wi-Fi or from outside, the iPhone could see a broken line instead of the reason. Found by a test that failed once on Windows and passed when repeated. | The PC closed the line while the file still came. That resets it, and Windows throws away what the iPhone hasn't read yet. Over the cable the PC waited already. | `finish_denial` in `server.rs` takes the rest over TLS too, for 150 ms and 256 KB at most. Test: `b87_a_refusal_over_tls_is_heard_while_the_body_still_comes`. On Linux the test that failed can't be made to fail, so this cause is likely and not proven. |
 
 A PC that answers just too late no longer changes where the link goes. That was repaired in Build 86 already: only an answer in time leads to the link (`getsReady`).
 

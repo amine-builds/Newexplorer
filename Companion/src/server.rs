@@ -642,31 +642,34 @@ fn finish_denial(reader: &mut BufReader<HttpInput>, writer: &mut Conn, length: u
 
     checked("flush", writer.flush())?;
     writer.finish();
-    if let Conn::Plain(socket) = writer {
-        // Flush the complete response first, but keep our write half open
-        // while setting read timeouts. With peer FIN already received, Darwin
-        // can reject setsockopt after SHUT_WR because both halves are closed.
-        let deadline = Instant::now() + Duration::from_millis(150);
-        let mut remaining = length.min(MAX_DENIAL_DRAIN_BYTES as u64) as usize;
-        let buffered = remaining.min(reader.buffer().len());
-        reader.consume(buffered);
-        remaining -= buffered;
-        let mut buffer = [0u8; 4096];
-        while remaining != 0 {
-            let Some(wait) = deadline.checked_duration_since(Instant::now()) else { break };
-            if wait.is_zero() { break; }
-            checked("set_read_timeout", reader.get_ref().conn.with_socket(|s| s.set_read_timeout(Some(wait))))?;
-            let len = remaining.min(buffer.len());
-            // The buffer is empty. Read directly to avoid prefetch past the cap.
-            match reader.get_mut().read(&mut buffer[..len]) {
-                Ok(0) => break,
-                Ok(n) => remaining -= n,
-                Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => break,
-                Err(e) => return checked("read", Err(e)),
-            }
+    // Flush the complete response first, but keep our write half open
+    // while setting read timeouts. With peer FIN already received, Darwin
+    // can reject setsockopt after SHUT_WR because both halves are closed.
+    // Build 87: over TLS too. A body that still comes to a closed socket resets the connection, and Windows then throws away the
+    // answer that the iPhone hasn't read yet: it saw a broken line instead of the reason.
+    let plain = matches!(writer, Conn::Plain(_));
+    let deadline = Instant::now() + Duration::from_millis(150);
+    let mut remaining = length.min(MAX_DENIAL_DRAIN_BYTES as u64) as usize;
+    let buffered = remaining.min(reader.buffer().len());
+    reader.consume(buffered);
+    remaining -= buffered;
+    let mut buffer = [0u8; 4096];
+    while remaining != 0 {
+        let Some(wait) = deadline.checked_duration_since(Instant::now()) else { break };
+        if wait.is_zero() { break; }
+        checked("set_read_timeout", reader.get_ref().conn.with_socket(|s| s.set_read_timeout(Some(wait))))?;
+        let len = remaining.min(buffer.len());
+        // The buffer is empty. Read directly to avoid prefetch past the cap.
+        match reader.get_mut().read(&mut buffer[..len]) {
+            Ok(0) => break,
+            Ok(n) => remaining -= n,
+            Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => break,
+            // The answer is out, and an iPhone may close without the last word of TLS.
+            Err(_) if !plain => break,
+            Err(e) => return checked("read", Err(e)),
         }
-        checked("shutdown_write", finish_write(socket.shutdown(Shutdown::Write)))?;
     }
+    if let Conn::Plain(socket) = writer { checked("shutdown_write", finish_write(socket.shutdown(Shutdown::Write)))?; }
     Ok(())
 }
 
@@ -3566,7 +3569,11 @@ mod tests {
         tls_request_over(None, addr, fingerprint, request)
     }
 
-    fn tls_request_over(line: Option<&[u8]>, addr: SocketAddr, fingerprint: &str, request: &[u8]) -> io::Result<String> {
+    fn tls_line(addr: SocketAddr, fingerprint: &str) -> io::Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
+        tls_line_over(None, addr, fingerprint)
+    }
+
+    fn tls_line_over(line: Option<&[u8]>, addr: SocketAddr, fingerprint: &str) -> io::Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -3582,7 +3589,11 @@ mod tests {
         if let Some(line) = line {
             sock.write_all(line)?;
         }
-        let mut tls = rustls::StreamOwned::new(conn, sock);
+        Ok(rustls::StreamOwned::new(conn, sock))
+    }
+
+    fn tls_request_over(line: Option<&[u8]>, addr: SocketAddr, fingerprint: &str, request: &[u8]) -> io::Result<String> {
+        let mut tls = tls_line_over(line, addr, fingerprint)?;
         tls.write_all(request)?;
         tls.flush()?;
         let mut resp = Vec::new();
@@ -4178,6 +4189,35 @@ mod tests {
         assert!(!root.join("denied").exists());
         assert!(!root.join("_nx").exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Build 87: the same over Wi-Fi and from outside. The reason comes first, then the rest of the body, and nothing breaks. A very busy PC can
+    /// need longer than the server waits, so one of a few tries is enough. Without the repair none of them works.
+    #[test]
+    fn b87_a_refusal_over_tls_is_heard_while_the_body_still_comes() {
+        let (dir, addr, shutdown, tunnels, _switch, fp, tls_dir) = start_gated_server(false);
+        let grant = pair_and_approve(addr, &tunnels, "PHONE-A", &"a".repeat(43), PAIR_A);
+        set_rules(&tunnels, PAIR_A, Rules::shared(Level::Look));
+        let one = || -> io::Result<String> {
+            let mut tls = tls_line(addr, &fp)?;
+            write!(tls, "PUT /new.txt HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {grant}\r\nContent-Length: 65536\r\n\r\n")?;
+            tls.flush()?;
+            let mut first = [0; 1];
+            tls.read_exact(&mut first)?;
+            for _ in 0..16 {
+                tls.write_all(&[7; 4096])?;
+                thread::sleep(Duration::from_millis(1));
+            }
+            let mut reply = first.to_vec();
+            tls.read_to_end(&mut reply)?;
+            Ok(String::from_utf8_lossy(&reply).into_owned())
+        };
+        let tries: Vec<io::Result<String>> = (0..5).map(|_| one()).collect();
+        let heard = tries.iter().flatten().filter(|r| r.contains(" 403 ") && refusal(r) == "level" && r.contains("may only look and copy")).count();
+        assert!(heard > 0, "{tries:?}");
+        assert!(!dir.join("new.txt").exists());
+        drop(shutdown);
+        let _ = (fs::remove_dir_all(&dir), fs::remove_dir_all(&tls_dir));
     }
 
     #[test]
