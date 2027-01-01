@@ -109,7 +109,7 @@ final class Build86KeyTests: XCTestCase {
         made.forget()
         let waits = setUp.begin(pc) { try made.hears($0) }
         while made.heard.count < 3 { await Task.yield() }
-        await setUp.cancel(pc) { try made.hears($0) }?.value
+        await setUp.cancel(pc)?.value
         await waits?.value
         XCTAssertNil(setUp.states[pc])
         XCTAssertEqual(made.words.last, "DELETE away-key")
@@ -135,6 +135,71 @@ final class Build86KeyTests: XCTestCase {
         let second = try XCTUnwrap(trust.records[pc]?.awayKey)
         XCTAssertNotEqual(first.number, second.number)
         XCTAssertEqual(keys.numbers, [second.number])
+    }
+
+    /// "Away is set up" comes when the PC itself says "done", and not because it has answered something.
+    @MainActor
+    func testB86SetUpIsDoneWhenThePCSaysSo() async throws {
+        let keys = MadeUpKeys(), trust = try trusted(keys), made = MadeUpPC(field), setUp = AwaySetUp(trust: trust, pause: 100_000)
+        // The answer gets lost twice.
+        made.answers = [.yes]
+        made.atTheEnd = [.noAnswer, .status(500)]
+        await setUp.begin(pc) { try made.hears($0) }?.value
+        XCTAssertEqual(setUp.states[pc], .done)
+        XCTAssertEqual(made.words, ["POST away-key", "POST away-key/done", "POST away-key/done", "POST away-key/done"])
+        // Somebody has ended it on the PC in between, so the PC doesn't know the key. Then it isn't kept here either.
+        made.answers = [.yes]
+        made.atTheEnd = [.unknown]
+        made.forget()
+        await setUp.begin(pc) { try made.hears($0) }?.value
+        XCTAssertEqual(setUp.states[pc], .failed(AwayWords.tryAgain))
+        XCTAssertNil(trust.records[pc]?.awayKey)
+        XCTAssertEqual(keys.numbers, [])
+        XCTAssertEqual(made.words.last, "DELETE away-key")
+        // It stops answering. That is said, and the key stays, because the PC has it.
+        made.answers = [.yes]
+        made.atTheEnd = Array(repeating: .noAnswer, count: 40)
+        made.forget()
+        await setUp.begin(pc) { try made.hears($0) }?.value
+        XCTAssertEqual(setUp.states[pc], .failed(AwayWords.notSaidYet))
+        XCTAssertEqual(made.words.filter { $0.hasSuffix("done") }.count, AwaySetUp.mostMisses)
+        XCTAssertNotNil(trust.records[pc]?.awayKey)
+    }
+
+    /// "Turn off", "Disconnect" and "Revoke trust" call `cancel` first. Whatever the PC says after that, no key comes back.
+    @MainActor
+    func testB86WhatEndsAwayEndsASetUpToo() async throws {
+        let keys = MadeUpKeys(), trust = try trusted(keys), made = MadeUpPC(field), setUp = AwaySetUp(trust: trust, pause: 100_000)
+        // In the middle of the last step, when the key is there already.
+        made.answers = [.yes]
+        made.atTheEnd = Array(repeating: .noAnswer, count: 100_000)
+        let ends = setUp.begin(pc) { try made.hears($0) }
+        while trust.records[pc]?.awayKey == nil { await Task.yield() }
+        let told = setUp.cancel(pc)
+        trust.turnOffAway(pc)
+        await told?.value
+        await ends?.value
+        XCTAssertNil(trust.records[pc]?.awayKey)
+        XCTAssertEqual(keys.numbers, [])
+        XCTAssertNil(setUp.states[pc], "no word about it any more")
+        XCTAssertEqual(made.words.last, "DELETE away-key")
+        // The yes of the PC is on its way while somebody presses Disconnect.
+        made.answers = [.yes]
+        made.atTheEnd = []
+        made.forget()
+        let server = SavedWebDAVServer(urlString: "https://192.168.1.50:8443", authKind: .token, username: "", pinnedCertSHA256: pc, isCompanion: true)
+        let late = setUp.begin(pc) { step in
+            if case .ask = step {
+                setUp.cancel(self.pc)
+                trust.setDisconnected(true, for: server)
+            }
+            return try made.hears(step)
+        }
+        await late?.value
+        XCTAssertNil(trust.records[pc]?.awayKey)
+        XCTAssertEqual(keys.numbers, [])
+        XCTAssertFalse(made.words.contains("POST away-key/done"))
+        XCTAssertFalse(trust.took(AwayKey(number: "m", certificate: Data([1]), at: start), try XCTUnwrap(PCAway(field, now: start)), of: pc), "disconnected here")
     }
 
     // MARK: What ends it
@@ -224,7 +289,7 @@ final class Build86KeyTests: XCTestCase {
         XCTAssertEqual(row().outside(built: false, now: now), .nothing)
         XCTAssertEqual(row { $0.wifi = true }.outside(built: true, now: now), .nothing, "it is here")
         XCTAssertEqual(row { $0.record?.disconnected = true }.outside(built: true, now: now), .nothing)
-        XCTAssertEqual(row().outside(built: true, now: until), .nothing, "its time is over")
+        XCTAssertEqual(row().outside(built: true, now: until), .mayBeOpen, "its time is over, as far as this iPhone knows")
         trust.outside(.noAnswer, of: pc, now: now)
         XCTAssertEqual(row().outside(built: true, now: now), .didntAnswer)
         XCTAssertEqual(AwayRow(row().record?.away, inUse: false, built: true, now: now), .unanswered)
@@ -245,6 +310,86 @@ final class Build86KeyTests: XCTestCase {
         XCTAssertTrue(open.here && !open.atHome && !open.canConnect)
         XCTAssertEqual(open.line(), "Away")
         XCTAssertEqual(row { $0.away = true; $0.wifi = true }.inUse, .wifi, "home again")
+    }
+
+    /// Somebody opens Away on the PC and leaves, and the iPhone has last heard that it's closed. The PC decides, so it can be tried.
+    @MainActor
+    func testB86ClosedWhenItWasHeardLastCanBeTried() throws {
+        let trust = try trusted(MadeUpKeys()), now = start.addingTimeInterval(5), closed = field.merging(["open": false, "left": 0]) { $1 }
+        let server = SavedWebDAVServer(urlString: "https://192.168.1.50:8443", authKind: .token, username: "", pinnedCertSHA256: pc, isCompanion: true)
+        func outside() -> PCRow.Outside {
+            var row = PCRow(server: server, fingerprint: pc, title: "Workshop PC")
+            row.record = trust.records[pc]
+            return row.outside(built: true, now: now)
+        }
+        trust.heard(PCAway(closed, now: start), of: pc)
+        XCTAssertEqual(outside(), .nothing, "without a key")
+        XCTAssertTrue(trust.took(AwayKey(number: "n", certificate: Data([1]), at: start), try XCTUnwrap(PCAway(closed, now: start)), of: pc))
+        XCTAssertEqual(outside(), .mayBeOpen)
+        trust.outside(.noAnswer, of: pc, now: now)
+        XCTAssertEqual(outside(), .didntAnswer, "and again")
+        trust.outside(.notLetIn, of: pc, now: now)
+        XCTAssertEqual(outside(), .turnedAway)
+        trust.turnOffAway(pc)
+        trust.heard(PCAway(closed, now: now.addingTimeInterval(61)), of: pc)
+        XCTAssertEqual(outside(), .nothing, "turned off here")
+    }
+
+    /// At home the PC is asked how its Away stands, also when nobody opens My devices. An Away that was turned off outside is told to it there.
+    @MainActor
+    func testB86AtHomeThePCIsAskedAndToldByItself() async throws {
+        let trust = try trusted(MadeUpKeys())
+        func row(_ change: (inout PCRow) -> Void = { _ in }) -> PCRow {
+            var row = PCRow(server: nil, fingerprint: pc, title: "Workshop PC", wifi: true)
+            row.record = trust.records[pc]
+            change(&row)
+            return row
+        }
+        func round(_ rows: [PCRow]) async -> [String] {
+            var calls: [String] = []
+            await AwayNews.round(rows, ask: { calls.append("ask " + $0.title) }, tellOff: { calls.append("off " + $0.prefix(1)) })
+            return calls
+        }
+        var calls = await round([row()])
+        XCTAssertEqual(calls, [], "never set up")
+        XCTAssertTrue(trust.took(AwayKey(number: "n", certificate: Data([1]), at: start), try XCTUnwrap(PCAway(field, now: start)), of: pc))
+        calls = await round([row(), row { $0.wifi = false; $0.cable = true }])
+        XCTAssertEqual(calls, ["ask Workshop PC", "ask Workshop PC"], "over Wi-Fi and over the cable")
+        calls = await round([row { $0.wifi = false }, row { $0.wifi = false; $0.away = true }, row { $0.record?.disconnected = true }])
+        XCTAssertEqual(calls, [], "only at home, and only while it is connected")
+        XCTAssertNil(row().awayCall(built: false))
+        trust.turnOffAway(pc)
+        calls = await round([row { $0.wifi = false }])
+        XCTAssertEqual(calls, [], "outside nobody can be told")
+        calls = await round([row()])
+        XCTAssertEqual(calls, ["off A"])
+        trust.awayOffWasTold(to: pc)
+        calls = await round([row()])
+        XCTAssertEqual(calls, [])
+    }
+
+    /// What the bar, the sign and My devices go by. An open folder alone doesn't count.
+    @MainActor
+    func testB86NothingShowsAwayAfterItsEnd() throws {
+        let doors = AwayDoors(), trust = try trusted(MadeUpKeys(), doors), now = start.addingTimeInterval(5), until = start.addingTimeInterval(43_200)
+        let server = SavedWebDAVServer(urlString: "https://192.168.1.50:8443", authKind: .token, username: "", pinnedCertSHA256: pc, isCompanion: true)
+        func setUp(_ number: String) throws {
+            XCTAssertTrue(trust.took(AwayKey(number: number, certificate: Data([1]), at: start), try XCTUnwrap(PCAway(field, now: start)), of: pc))
+            XCTAssertEqual(trust.awayUntil(pc.lowercased(), now: now), until)
+        }
+        XCTAssertNil(trust.awayUntil(pc, now: now))
+        XCTAssertNil(trust.awayUntil(nil, now: now))
+        try setUp("1")
+        XCTAssertNil(trust.awayUntil(pc, now: until), "its time is over")
+        trust.turnOffAway(pc)
+        XCTAssertNil(trust.awayUntil(pc, now: now), "Turn off")
+        try setUp("2")
+        trust.setDisconnected(true, for: server)
+        XCTAssertNil(trust.awayUntil(pc, now: now), "Disconnect")
+        trust.setDisconnected(false, for: server)
+        XCTAssertEqual(trust.awayUntil(pc, now: now), until, "Connect")
+        trust.revoke(server)
+        XCTAssertNil(trust.awayUntil(pc, now: now), "Revoke trust")
     }
 
     // MARK: The lock
@@ -314,32 +459,59 @@ final class Build86KeyTests: XCTestCase {
         XCTAssertEqual(person.asked, 1)
     }
 
-    /// A copy that began while it was open ends behind, however long it takes. Then the lock is shut.
+    /// A copy that began while it was open ends behind, however long it takes. It opens nothing for anybody else.
     func testB86ACopyMayEndBehind() async throws {
         let person = MadeUpPerson(), time = MadeUpClock(), lock = AwayLock(ask: { person.answers() }, clock: { time.now })
-        final class Copy {}
-        let copy = Copy(), film = Copy()
+        let copy = Copy86(), film = Copy86()
         lock.uses(copy, true)
-        XCTAssertFalse(lock.holds, "a copy opens nothing by itself")
+        XCTAssertFalse(lock.holds || copy.isLet(by: lock), "a copy opens nothing by itself")
         try await lock.open()
         lock.uses(copy, true)
         lock.wentBehind()
         time.pass(.seconds(3600))
-        XCTAssertTrue(lock.holds)
+        XCTAssertTrue(copy.isLet(by: lock))
+        try await copy.opens(lock)
+        XCTAssertFalse(lock.holds || film.isLet(by: lock), "only this copy")
         lock.uses(copy, false)
-        XCTAssertFalse(lock.holds)
+        XCTAssertFalse(copy.isLet(by: lock), "it has ended, and the next copy of the same bar is a new one")
         lock.cameBack()
         XCTAssertFalse(lock.holds)
+        XCTAssertEqual(person.asked, 1)
+    }
 
-        // The app comes back while it still runs: it may end, and then Face ID asks again.
+    /// The app comes back after more than 15 minutes while a copy still runs. The copy ends without Face ID. A folder, another PC, a new copy and
+    /// a new film need it, and one yes is enough for all of them.
+    func testB86AfterFifteenMinutesEverythingNewNeedsFaceID() async throws {
+        let person = MadeUpPerson(), time = MadeUpClock(), lock = AwayLock(ask: { person.answers() }, clock: { time.now })
+        let copy = Copy86(), new = Copy86()
         try await lock.open()
-        lock.uses(film, true)
+        lock.uses(copy, true)
         lock.wentBehind()
-        time.pass(.seconds(3600))
+        time.pass(.seconds(15 * 60))
+        lock.uses(new, true)
+        XCTAssertFalse(new.isLet(by: lock), "one that begins when the time is over")
+        // Behind nobody can be asked. The copy goes on.
+        await fails(AwayWords.locked) { try await lock.open() }
+        try await copy.opens(lock)
         lock.cameBack()
-        XCTAssertTrue(lock.holds)
-        lock.uses(film, false)
-        XCTAssertFalse(lock.holds)
+        XCTAssertFalse(lock.holds, "a folder")
+        lock.uses(new, true)
+        XCTAssertFalse(new.isLet(by: lock), "a new film")
+        XCTAssertTrue(copy.isLet(by: lock))
+        try await copy.opens(lock)
+        XCTAssertEqual(person.asked, 1, "the copy asks nobody")
+        // A no: everything new stays shut, and the copy still ends.
+        person.answer = .no
+        await fails(AwayWords.locked) { try await lock.open() }
+        XCTAssertTrue(copy.isLet(by: lock))
+        person.answer = .yes
+        try await new.opens(lock, byHand: true)
+        lock.uses(new, true)
+        XCTAssertTrue(lock.holds && new.isLet(by: lock))
+        XCTAssertEqual(person.asked, 3)
+        // Shut by hand: for everybody.
+        lock.close()
+        XCTAssertFalse(lock.holds || copy.isLet(by: lock) || new.isLet(by: lock))
     }
 
     private func fails(_ words: String, line: UInt = #line, _ body: () async throws -> Void) async {
@@ -443,12 +615,14 @@ private final class MadeUpKeys: AwayKeyStoring, @unchecked Sendable {
     func keepOnly(_ list: Set<String>) { numbers.formIntersection(list) }
 }
 
-/// Answers in order; "done" and the ends always work.
+/// Answers in order. "done" works, unless `atTheEnd` says otherwise, and the ends always do.
 @MainActor
 private final class MadeUpPC {
     enum Answer { case waiting, no, yes, unknown, noAnswer, status(Int) }
     static let certificate = Data([7, 7, 7])
     var answers: [Answer] = []
+    /// The answers to "done".
+    var atTheEnd: [Answer] = []
     private(set) var heard: [AwayKeyStep] = []
     private let field: [String: Any]
     init(_ field: [String: Any]) { self.field = field }
@@ -458,13 +632,14 @@ private final class MadeUpPC {
     func hears(_ step: AwayKeyStep) throws -> AwayKeyAnswer {
         heard.append(step)
         switch step {
-        case .done: return AwayKeyAnswer(state: .done)
+        case .done: return atTheEnd.isEmpty ? AwayKeyAnswer(state: .done) : try answer(atTheEnd.removeFirst())
         case .cancel: return AwayKeyAnswer(state: .cancelled)
         case .turnOff: return AwayKeyAnswer(state: .off)
-        case .ask, .look: break
+        case .ask, .look: return answers.isEmpty ? AwayKeyAnswer(state: .unknown) : try answer(answers.removeFirst())
         }
-        guard !answers.isEmpty else { return AwayKeyAnswer(state: .unknown) }
-        switch answers.removeFirst() {
+    }
+    private func answer(_ one: Answer) throws -> AwayKeyAnswer {
+        switch one {
         case .waiting: return AwayKeyAnswer(state: .waiting)
         case .no: return AwayKeyAnswer(state: .no)
         case .unknown: return AwayKeyAnswer(state: .unknown)
@@ -473,6 +648,12 @@ private final class MadeUpPC {
         case let .status(code): throw ExplorerError(AwayWords.tryAgain, status: code, why: .refused)
         }
     }
+}
+
+/// A copy or a film, as the lock knows it.
+private final class Copy86: Sendable {
+    func isLet(by lock: AwayLock) -> Bool { AwayLock.$user.withValue(ObjectIdentifier(self)) { lock.lets } }
+    func opens(_ lock: AwayLock, byHand: Bool = false) async throws { try await AwayLock.$user.withValue(ObjectIdentifier(self)) { try await lock.open(byHand: byHand) } }
 }
 
 private final class MadeUpPerson: @unchecked Sendable {

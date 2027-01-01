@@ -101,8 +101,9 @@ extension AwayLock {
 final class AwayPass: @unchecked Sendable {
     /// "AB:CD:…", as the app writes certificates of servers.
     let pin: String
-    let identity: SecIdentity
+    private let identity: SecIdentity
     private let lock = NSLock()
+    private var isRight = false
     private var shown = false
 
     init(pin: String, identity: SecIdentity) {
@@ -116,7 +117,16 @@ final class AwayPass: @unchecked Sendable {
 
     /// The right door has answered and got the key. What breaks after that is the door's no, or the network.
     var wasShown: Bool { lock.withLock { shown } }
-    func isShown() { lock.withLock { shown = true } }
+    /// It has shown the certificate that the PC has named at home.
+    func isRightDoor() { lock.withLock { isRight = true } }
+    /// The key, and only for the right door.
+    func show() -> SecIdentity? {
+        lock.withLock {
+            guard isRight else { return nil }
+            shown = true
+            return identity
+        }
+    }
 }
 
 enum AwayWay {
@@ -127,7 +137,7 @@ enum AwayWay {
 
     /// Opens the shared folder of this PC from outside. Only after `AwayLock`, and never by itself.
     static func open(_ server: SavedWebDAVServer) async throws -> WebDAVSession {
-        guard AwayLock.shared.holds else { throw ExplorerError(AwayWords.locked, why: .noAccess) }
+        guard AwayLock.shared.lets else { throw ExplorerError(AwayWords.locked, why: .noAccess) }
         guard let pc = CompanionPeer.normalized(server.pinnedCertSHA256), let door = AwayDoors.shared.door(to: pc),
               let grant = TrustedPCGrants.shared.grant(for: pc) else { throw ExplorerError(AwayWords.isOff, why: .notTrusted) }
         guard let address = door.address, let port = door.port, let pin = door.pin else { throw ExplorerError(AwayWords.noAddress, why: .cantConnect) }

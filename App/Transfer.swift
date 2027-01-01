@@ -875,7 +875,7 @@ enum Transfer {
 
     private static func toWebDAV(_ entry: Entry, from origin: Location, session: WebDAVSession, path: String, move: Bool, hooks: TransferHooks) async throws -> Bool {
         guard session.capabilities.isCompanion else {
-            let rows = try await session.entries(path).map(ListedName.init)
+            let rows = try await session.entries(path, meter: hooks.meter).map(ListedName.init)
             return try await toWebDAVOnce(entry, from: origin, session: session, path: path, move: move, hooks: hooks,
                                           existingRows: rows, mark: WriteMark()).done
         }
@@ -883,7 +883,7 @@ enum Transfer {
         let key = listings.map { _ in DestinationListings.key(session, path) }
         func listed(fresh: Bool) async throws -> [ListedName] {
             if !fresh, let listings, let key, let rows = await listings.rows(key) { return rows }
-            let rows = try await session.entries(path).map(ListedName.init)
+            let rows = try await session.entries(path, meter: hooks.meter).map(ListedName.init)
             if let listings, let key { await listings.store(key, rows) }
             return rows
         }
@@ -1004,8 +1004,10 @@ enum Transfer {
             }
             if !bound { asked = try await folder.whatIsThere(wanted, asked: existingRows.first { $0.name == wanted }?.look) }
             try hooks.meter.check()
-            let choice = session.capabilities.isCompanion ? try await ask(hooks, wanted)
-                : try await ask(hooks, wanted, for: entry, among: existingRows, in: folder)
+            let choice: ConflictChoice
+            if let question = questionOutside(wanted, over: session.activeLink) { choice = try await clash(hooks, question) }
+            else if session.capabilities.isCompanion { choice = try await ask(hooks, wanted) }
+            else { choice = try await ask(hooks, wanted, for: entry, among: existingRows, in: folder) }
             switch choice {
             case .replace:
                 if existingRows.contains(where: { $0.name.caseInsensitiveCompare(wanted) == .orderedSame && $0.isFolder != entry.isFolder }) {
@@ -1174,7 +1176,7 @@ enum Transfer {
               session.capabilities.isCompanion, session.capabilities.supportsDestRevision else { return nil }
         if meter.isCancelled { return nil }
         if !memo.listed {
-            let listing = try? await session.entries(path)
+            let listing = try? await session.entries(path, meter: meter)
             if meter.isCancelled { return nil }
             memo.listed = true
             // Indexed by name; a name listed twice keeps its first row, as the earlier search did.
@@ -1321,7 +1323,7 @@ enum Transfer {
                 NXDiagnostics.shared.event("source_kept")
                 throw ExplorerError("Copied, but could not verify every source item. The original was kept. Verify both locations.", why: .unverified)
             }
-            try verify(try await session.entries(path))
+            try verify(try await session.entries(path, meter: meter))
             try await session.remove(atPath: session.child(path, try safeName(entry.name)), revision: revision)
         default:
             guard let source = diskSource(entry, origin) else { return }
@@ -1352,6 +1354,12 @@ enum Transfer {
         return await resolve(ListedClash(name: name, isFolder: entry.isFolder, rows: rows.filter {
             hooks.written?.contains($0.name, ignoresCase: ignoresCase) != true
         }, ignoresCase: ignoresCase))
+    }
+
+    /// Build 86: a folder is there already, and from outside nothing on the PC is replaced. So the question offers Keep both, Skip and Stop,
+    /// as it does for a file, and the other folders are still copied. Nil: at home it is asked as before.
+    static func questionOutside(_ name: String, over link: CompanionLink) -> ClashQuestion? {
+        link == .away ? ClashQuestion(name: name, replaceUnavailable: AwayWords.onlyLooks) : nil
     }
 
     private static func clash(_ hooks: TransferHooks, _ question: ClashQuestion) async throws -> ConflictChoice {
@@ -1468,7 +1476,7 @@ enum Transfer {
         while !queue.isEmpty {
             try meter.check()
             let current = queue.removeFirst()
-            for child in try await session.entries(current.source) {
+            for child in try await session.entries(current.source, meter: meter) {
                 try meter.check()
                 let childName = try safeName(child.name)
                 let childSource = session.child(current.source, childName)
@@ -1519,7 +1527,7 @@ enum Transfer {
         let remotePath = session.child(parent, try safeName(entry.name))
         if entry.isFolder {
             try Files.fm.createDirectory(at: output, withIntermediateDirectories: false)
-            for child in try await session.entries(remotePath) {
+            for child in try await session.entries(remotePath, meter: meter) {
                 try await downloadWebDAV(child, session: session, from: remotePath,
                                          to: output.appendingPathComponent(try safeName(child.name)),
                                          meter: meter, verify: verify)

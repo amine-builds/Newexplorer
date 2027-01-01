@@ -413,7 +413,8 @@ private final class WebDAVSessionDelegate: NSObject, URLSessionDelegate, URLSess
     /// then this answer of the server is the last one (`httpError` says why).
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(PlainHTTP.mayGo(to: request.url) ? request : nil)
+        // The PC's door never sends the app on, so an answer that does isn't followed.
+        completionHandler(pass == nil && PlainHTTP.mayGo(to: request.url) ? request : nil)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
@@ -445,8 +446,12 @@ private final class WebDAVSessionDelegate: NSObject, URLSessionDelegate, URLSess
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
         if let pass, challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodClientCertificate {
-            pass.isShown()
-            return (.useCredential, URLCredential(identity: pass.identity, certificates: nil, persistence: .forSession))
+            // iOS asks for it after the door's certificate. Should that ever be otherwise, nobody gets to see the key.
+            guard let identity = pass.show() else {
+                NXDiagnostics.shared.event("away_key_kept")
+                return (.performDefaultHandling, nil)
+            }
+            return (.useCredential, URLCredential(identity: identity, certificates: nil, persistence: .forSession))
         }
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
               let trust = challenge.protectionSpace.serverTrust else {
@@ -460,6 +465,7 @@ private final class WebDAVSessionDelegate: NSObject, URLSessionDelegate, URLSess
         let der = SecCertificateCopyData(leaf) as Data
         let fp = Self.formatFingerprint(SHA256.hash(data: der))
         if WebDAVSession.accepts(systemAccepted: systemAccepted, fingerprint: fp, saved: pinnedCertSHA256) {
+            pass?.isRightDoor()
             return (.useCredential, URLCredential(trust: trust))
         }
         let host = challenge.protectionSpace.host
@@ -1260,8 +1266,9 @@ final class WebDAVSession: @unchecked Sendable {
         return (200...299).contains(http.statusCode)
     }
 
+    /// Build 86: from outside it never makes Face ID ask.
     func publishTransferStatus(_ query: [URLQueryItem]) async {
-        guard supportsTransferStatus else { return }
+        guard supportsTransferStatus, activeLink != .away || AwayLock.shared.lets else { return }
         let req = makeRequest(url: companionAPIURL("transfer/status", queryItems: query), method: "POST", timeout: 2, withMark: false)
         _ = try? await sendData(req, refreshRoot: false)
     }
@@ -2065,24 +2072,29 @@ final class WebDAVSession: @unchecked Sendable {
 
     // Startup owns its one retry so it can validate the grant before repeating the read.
     @TaskLocal static var restoringPane = false
-    func entries(_ path: String, mode: WebDAVTransportMode? = nil) async throws -> [Entry] {
-        if !Self.restoringPane { try await leaveDeadCable() }
-        do {
-            return try await entriesOnce(path, mode: mode)
-        } catch let error where Self.mayResume(error) {
-            // Build 75 (NX075-05): a listing is safe to ask for again, once, on the route that answers now.
-            guard !Self.restoringPane, try await settleRoute(meter: nil, newRun: true) else { throw error }
-            return try await entriesOnce(path, mode: mode)
+    /// `meter`: a copy reads this folder. Build 86: then it waits, asks and is cancelled here as it is while it reads a file.
+    func entries(_ path: String, mode: WebDAVTransportMode? = nil, meter: TransferMeter? = nil) async throws -> [Entry] {
+        if !Self.restoringPane { try await leaveDeadCable(meter: meter) }
+        // As often as a file goes on after a broken connection (`downloadFile`).
+        var left = meter == nil ? 1 : 2
+        while true {
+            do {
+                return try await entriesOnce(path, mode: mode, meter: meter)
+            } catch let error where Self.mayResume(error) {
+                // Build 75 (NX075-05): a listing is safe to ask for again, once, on the route that answers now.
+                guard left > 0, !Self.restoringPane, meter?.isCancelled != true, try await settleRoute(meter: meter, newRun: true) else { throw error }
+                left -= 1
+            }
         }
     }
 
-    private func entriesOnce(_ path: String, mode: WebDAVTransportMode?) async throws -> [Entry] {
+    private func entriesOnce(_ path: String, mode: WebDAVTransportMode?, meter: TransferMeter?) async throws -> [Entry] {
         let effective = mode ?? WebDAVSettings.currentMode()
         let norm = Self.normalizePath(path)
         if effective == .auto && capabilities.supportsFastList {
             let url = companionAPIURL("list", queryItems: [URLQueryItem(name: "path", value: companionPath(norm))])
             let req = makeRequest(url: url, method: "GET")
-            let (data, http) = try await sendData(req)
+            let (data, http) = try await sendData(req, meter: meter)
             try Self.checkHTTP(http, data: data)
             let decoded = try JSONDecoder().decode(CompanionListJSON.self, from: data)
             return decoded.entries.compactMap { row in
@@ -2113,7 +2125,7 @@ final class WebDAVSession: @unchecked Sendable {
           </D:prop>
         </D:propfind>
         """.utf8)
-        let (data, http) = try await sendData(req)
+        let (data, http) = try await sendData(req, meter: meter)
         try Self.checkHTTP(http, data: data, allowed: 200...299)
         return try WebDAVXMLParser.parse(data: data, requestedPath: norm, basePath: basePath)
     }
@@ -2523,10 +2535,11 @@ final class WebDAVSession: @unchecked Sendable {
                 ? [URLQueryItem(name: "known", value: "1")] : []
             let delReq = makeRequest(url: companionAPIURL("copy/\(jobID)", queryItems: known), method: "DELETE", timeout: 3, rootStamp: copyStamp)
             // On a detached task so a cancelled transfer task still waits up to 3 s for the PC's final answer.
+            let user = AwayLock.user
             return await Task.detached { [self] () -> CompanionCopyStatusJSON? in
                 await withTaskGroup(of: CompanionCopyStatusJSON?.self) { group in
                     group.addTask {
-                        guard let (data, http) = try? await self.sendData(delReq, refreshRoot: false),
+                        guard let (data, http) = try? await AwayLock.$user.withValue(user, operation: { try await self.sendData(delReq, refreshRoot: false) }),
                               (200...299).contains(http.statusCode) else { return nil }
                         return try? JSONDecoder().decode(CompanionCopyStatusJSON.self, from: data)
                     }
@@ -3667,7 +3680,8 @@ final class WebDAVSession: @unchecked Sendable {
     /// the clean-up runs on its own task. After Cancel the transfer doesn't wait for it; after any other
     /// failure it does, as before.
     static func cleanUp(_ work: @escaping @Sendable () async -> Void) async {
-        let task = Task.detached(operation: work)
+        let user = AwayLock.user
+        let task = Task.detached { await AwayLock.$user.withValue(user) { await work() } }
         if !Task.isCancelled { await task.value }
     }
 

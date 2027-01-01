@@ -60,6 +60,8 @@ struct MyDevicesHost: ViewModifier {
     /// The PCs that a pane has open over Wi-Fi, and from outside.
     let panes: () -> Set<String>
     let panesAway: () -> Set<String>
+    /// A copy runs, so the app goes on behind.
+    let copies: () -> Bool
     /// Brings the pane to the front that is going to open something.
     let show: (String) -> Void
 
@@ -97,6 +99,13 @@ struct MyDevicesHost: ViewModifier {
                 while scenePhase == .active, !Task.isCancelled {
                     devices.note()
                     try? await Task.sleep(nanoseconds: 15_000_000_000)
+                }
+            }
+            .task(id: scenePhase == .background) {
+                let news = AwayNews()
+                while !Task.isCancelled, scenePhase != .background || copies() {
+                    let found = await news.look()
+                    try? await Task.sleep(nanoseconds: found ? AwayNews.pause : AwayNews.untilOneIsHere)
                 }
             }
     }
@@ -493,10 +502,10 @@ struct DevicePage: View {
 
     private func isOpening(_ row: PCRow) -> Bool { outside.opening != nil && outside.opening == row.fingerprint }
 
-    /// Nothing answers at home, and Away was open when the PC said so last. The big one goes in from outside, the small one looks at home.
+    /// Nothing answers at home, and this iPhone has its key for this PC. The big one goes in from outside, the small one looks at home.
     @ViewBuilder private func buttonsOutside(_ row: PCRow) -> some View {
         let now = row.outside(), connects = Button { connect(row) } label: {
-            BigButton(title: connecting ? "Connecting…" : "Connect", symbol: "power", filled: now == .turnedAway)
+            BigButton(title: connecting ? "Connecting…" : "Connect", symbol: "power", filled: now == .turnedAway || now == .mayBeOpen)
         }
         .disabled(connecting || ways.trying != nil)
         .accessibilityIdentifier("pc-trust-disconnect")
@@ -508,7 +517,7 @@ struct DevicePage: View {
             } else {
                 if now != .turnedAway {
                     Button { Task { await outside.open(row) } } label: {
-                        BigButton(title: now == .didntAnswer ? AwayWords.again : AwayWords.open, symbol: "globe", filled: true)
+                        BigButton(title: now == .didntAnswer ? AwayWords.again : AwayWords.open, symbol: "globe", filled: now != .mayBeOpen)
                     }
                     .disabled(connecting)
                     .layoutPriority(1)
@@ -533,6 +542,7 @@ struct DevicePage: View {
         switch row.outside() {
         case .nothing: return ("", false)
         case let .shows(until): return (AwayWords.nothingAtHome(until: until), false)
+        case .mayBeOpen: return (AwayWords.mayBeOpen, false)
         case .didntAnswer: return (AwayWords.noAnswer, true)
         case .turnedAway: return (AwayWords.notLetIn, true)
         }
@@ -673,7 +683,7 @@ struct DevicePage: View {
         case .waiting:
             VStack(alignment: .leading, spacing: 6) {
                 Text(AwayWords.chooseAllow)
-                Button("Cancel") { if let pc = row.fingerprint { setUp.cancel(pc, talk: bridge.awayTalk(with: pc)) } }
+                Button("Cancel") { if let pc = row.fingerprint { setUp.cancel(pc) } }
                     .font(.body)
                     .frame(minHeight: 32)
                     .accessibilityIdentifier("device-away-cancel")

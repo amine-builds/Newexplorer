@@ -113,11 +113,12 @@ final class Build86Tests: XCTestCase {
         XCTAssertEqual(row(open), .open(until))
         XCTAssertEqual(row(open, after: 43_200), .closed, "by itself")
         XCTAssertEqual(row(open, inUse: true), .inUse(until))
+        XCTAssertEqual(row(open, inUse: true, after: 43_200), .closed, "its time is over, also while a folder of it is still open")
         XCTAssertEqual(row(open, unanswered: true), .unanswered)
         XCTAssertEqual(row(open, after: 43_200, unanswered: true), .closed, "its time is over, so nobody has to answer")
         XCTAssertEqual([AwayRow.older, .notSetUp, .closed, .open(until), .inUse(until), .unanswered].map(\.word),
                        [nil, nil, "Closed", "Open", "In use", "Didn’t answer"])
-        XCTAssertEqual([AwayRow.closed, .open(until), .inUse(nil), .unanswered].map(\.isGreen), [false, true, true, false])
+        XCTAssertEqual([AwayRow.closed, .open(until), .inUse(until), .unanswered].map(\.isGreen), [false, true, true, false])
         XCTAssertEqual(AwayRow.notSetUp.words(), "Reach this PC from outside")
         XCTAssertEqual(AwayRow.closed.words(), "You open it on the PC")
         XCTAssertTrue(AwayRow.open(until).words(now: start).hasPrefix("Until t"), "today or tomorrow")
@@ -137,7 +138,7 @@ final class Build86Tests: XCTestCase {
     func testB86TheReportHasOneWord() throws {
         let rows: [AwayRow] = [.closed, .open(start), .notSetUp, .unanswered]
         XCTAssertEqual([AwayRow.reportWord(rows)], ["open"])
-        XCTAssertEqual([AwayRow.reportWord([.notSetUp, .inUse(nil)])], ["in_use"])
+        XCTAssertEqual([AwayRow.reportWord([.notSetUp, .inUse(start)])], ["in_use"])
         XCTAssertNil(AwayRow.reportWord([.comes, .older]))
         XCTAssertNil(AwayRow.reportWord([]))
         for word in rows.compactMap(\.reportWord) { XCTAssertTrue(word.utf8.allSatisfy { (97...122).contains($0) || $0 == 95 }, word) }
@@ -154,11 +155,27 @@ final class Build86Tests: XCTestCase {
         XCTAssertEqual([ConnectionRoute.sftp, .away, .usb, .smb, .companionWiFi].sorted(), [.usb, .companionWiFi, .away, .smb, .sftp])
         let details = ConnectionIndicator.details([.away], active: [.away], panePeers: [(.away, "Workshop PC")])
         let until = start.addingTimeInterval(3600)
-        XCTAssertEqual(ConnectionIndicator.bubble(details, awayUntil: until, now: start),
+        XCTAssertEqual(ConnectionIndicator.bubble(details, awayUntil: ["Workshop PC": until], now: start),
                        .init(title: "Workshop PC", lines: ["Away, in use now. Open until \(Away.time(until, now: start))."]))
         XCTAssertEqual(ConnectionIndicator.bubble(details, now: start).lines, ["Away, in use now."])
         XCTAssertEqual(TransferWay(.away).text, "Away")
         XCTAssertEqual(TransferPhase.transferring(TransferWay(.away)).text, "Away")
+    }
+
+    /// Two PCs are open from outside. Each one has its own time, and one whose time isn't known says none.
+    func testB86TwoPCsOutsideEachWithItsOwnTime() {
+        let first = start.addingTimeInterval(3600), second = start.addingTimeInterval(7200)
+        let details = ConnectionIndicator.details([.away], active: [.away], panePeers: [(.away, "Workshop PC"), (.away, "Office PC"), (.away, "Old PC")])
+        XCTAssertEqual(ConnectionIndicator.bubble(details, awayUntil: ["Office PC": second, "Workshop PC": first], now: start),
+                       .init(title: "Connected", lines: ["Workshop PC: Away, in use now. Open until \(Away.time(first, now: start)).",
+                                                         "Office PC: Away, in use now. Open until \(Away.time(second, now: start)).",
+                                                         "Old PC: Away, in use now."]))
+    }
+
+    /// A folder with the same name is there on the PC. From outside the question offers Keep both, Skip and Stop, as for a file, and no Replace.
+    func testB86AFolderWithTheSameNameOutside() {
+        XCTAssertEqual(Transfer.questionOutside("Photos", over: .away), ClashQuestion(name: "Photos", replaceUnavailable: AwayWords.onlyLooks))
+        for link in [CompanionLink.usb, .wifi] { XCTAssertNil(Transfer.questionOutside("Photos", over: link), "at home as before") }
     }
 
     func testB86NoSmallPicturesByThemselvesOnMobileData() {
@@ -338,6 +355,64 @@ final class Build86Tests: XCTestCase {
         _ = await two.result
     }
 
+    /// "Wait for my Wi-Fi" goes on waiting when Away's time is over. Back at home it goes on, and "Go on now" is there only while it leads anywhere.
+    func testB86WaitForMyWiFiGoesOnWaitingWhenTheTimeIsOver() async throws {
+        let fake = FakeRoute(facts(.wifi)), meter = fromHome(), router = router(), isOpen = Flag86(), isHome = Flag86()
+        isOpen.set()
+        var target = outside(fake) { isOpen.value && !isHome.value }
+        target.hasLeft = { _ in !isHome.value }
+        let going = Task { [target] in try await router.settle(target, meter: meter) }
+        try await wait("it asks") { meter.away?.isAsking == true }
+        meter.away?.answer(goOn: false)
+        XCTAssertTrue(meter.away?.canGoOn == true)
+        isOpen.set(false)
+        // Three times as long as the 60 seconds of the test's clock.
+        try await Task.sleep(nanoseconds: 700_000_000)
+        XCTAssertTrue(meter.away?.isWaiting == true)
+        XCTAssertFalse(meter.away?.canGoOn == true)
+        isOpen.set()
+        try await wait("somebody has opened it again") { meter.away?.canGoOn == true }
+        XCTAssertTrue(meter.away?.isWaiting == true && meter.away?.isAsking == false, "and it doesn't ask again")
+        isHome.set()
+        fake.offer(.wifi, facts(.wifi))
+        try await going.value
+        XCTAssertEqual(fake.adopted, [.wifi])
+        // Nobody has chosen to wait: then it ends, as before.
+        let other = fromHome()
+        do {
+            try await self.router().settle({ var one = FakeRoute(facts(.wifi)).target; one.hasLeft = { _ in true }; return one }(), meter: other)
+            XCTFail("nothing answers")
+        } catch { XCTAssertEqual(error.localizedDescription, CompanionTransportRouter.lostMessage) }
+        // At home, and the PC is off: no waiting without an end.
+        let atHome = fromHome()
+        atHome.away?.answer(goOn: false)
+        do { try await self.router().settle(FakeRoute(facts(.wifi)).target, meter: atHome); XCTFail("nothing answers") }
+        catch { XCTAssertEqual(error.localizedDescription, CompanionTransportRouter.lostMessage) }
+    }
+
+    /// After 15 minutes behind, the way outside is looked for in the name of the copy that ran already, and never in that of a folder beside it.
+    func testB86TheWayOutsideIsLookedForInTheNameOfTheCopy() async throws {
+        final class Copy: Sendable {}
+        let fake = FakeRoute(facts(.away)), meter = fromHome(), router = router(), copy = Copy(), film = Copy(), runs = ObjectIdentifier(copy)
+        meter.away?.answer(goOn: true)
+        fake.offer(.away, facts(.away))
+        var target = fake.target
+        let candidate = target.candidate
+        target.lets = { $0 == runs }
+        target.candidate = { AwayLock.user == runs ? await candidate($0) : nil }
+        // A folder and a new film alone get no way.
+        do { try await router.settle(target, meter: nil); XCTFail("a folder") } catch { XCTAssertEqual(error.localizedDescription, AwayWords.noAnswer) }
+        do { try await AwayLock.$user.withValue(ObjectIdentifier(film)) { try await router.settle(target, meter: nil) }; XCTFail("a new film") }
+        catch { XCTAssertEqual(error.localizedDescription, AwayWords.noAnswer) }
+        XCTAssertEqual(fake.adopted, [])
+        // The folder came first, and the copy waits beside it.
+        let folder = Task { [target] in try await router.settle(target, meter: nil) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        try await AwayLock.$user.withValue(runs) { try await router.settle(target, meter: meter) }
+        XCTAssertEqual(fake.adopted, [.away])
+        _ = await folder.result
+    }
+
     /// Back at home a copy leaves Away by itself, for the cable first.
     func testB86FromAwayItGoesHomeByItself() async throws {
         let fake = FakeRoute(facts(.away)), one = router()
@@ -424,5 +499,5 @@ private final class Flag86: @unchecked Sendable {
     private let lock = NSLock()
     private var on = false
     var value: Bool { lock.withLock { on } }
-    func set(_ new: Bool) { lock.withLock { on = new } }
+    func set(_ new: Bool = true) { lock.withLock { on = new } }
 }

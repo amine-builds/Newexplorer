@@ -317,9 +317,10 @@ enum ConnectionIndicator {
         var failed = false
     }
 
-    /// `offline`: a saved PC and when it was here last, for when nothing is connected.
+    /// `offline`: a saved PC and when it was here last, for when nothing is connected. `awayUntil`: until when each PC stays open that is in
+    /// use from outside, by its name in `details`.
     static func bubble(_ details: [Detail], trying: WaySwitch.Try? = nil, no: WaySwitch.No? = nil, cableOnly: Bool = false, browsing: Bool = false,
-                       offline: (name: String, seen: Date?)? = nil, awayUntil: Date? = nil, now: Date = Date()) -> Bubble {
+                       offline: (name: String, seen: Date?)? = nil, awayUntil: [String: Date] = [:], now: Date = Date()) -> Bubble {
         if let trying { return Bubble(title: WaySwitch.tryingTitle(trying), lines: WaySwitch.stays(trying).map { [$0 + " until it works."] } ?? []) }
         if let no { return Bubble(title: WaySwitch.noTitle(no.of), lines: [WaySwitch.stays(no.of).map { $0 + ". Copies go on." } ?? WaySwitch.isItOn], failed: true) }
         if details.isEmpty {
@@ -341,7 +342,7 @@ enum ConnectionIndicator {
             let all = ways[name] ?? []
             var parts = all.filter(\.inUse).map { short($0.route) + ", in use now." }
             parts += all.filter { !$0.inUse }.map { short($0.route) + ($0.route == .smb || $0.route == .sftp ? " is open." : " is ready.") }
-            if let awayUntil, all.contains(where: { $0.route == .away }) { parts.append("Open until " + Away.time(awayUntil, now: now) + ".") }
+            if let until = awayUntil[name], all.contains(where: { $0.route == .away }) { parts.append("Open until " + Away.time(until, now: now) + ".") }
             return parts.joined(separator: " ")
         }
         var bubble = names.count == 1 ? Bubble(title: names[0], lines: [words(names[0])])
@@ -494,8 +495,8 @@ struct ConnectionIndicatorButton: View {
     /// The certificate of the PC that is there over the cable and over Wi-Fi.
     var bothWays: String?
     var offline: (name: String, seen: Date?)?
-    /// Build 86: how long the PC that is in use from outside stays open.
-    var awayUntil: Date?
+    /// Build 86: how long each PC that is in use from outside stays open, by its name.
+    var awayUntil: [String: Date] = [:]
 
     @ObservedObject private var ways = WaySwitch.shared
     @State private var showing = false

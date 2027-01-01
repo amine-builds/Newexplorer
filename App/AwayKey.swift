@@ -96,9 +96,11 @@ final class AwayDoors: @unchecked Sendable {
 }
 
 /// Face ID, or the iPhone's code, before anything of a PC is opened from outside. It holds while the app is in front and 15 minutes longer.
-/// A copy or a film that began while it was open may end behind.
+/// A copy or a film that began while it was open may end after that, and only this one: everything else needs Face ID again.
 final class AwayLock: @unchecked Sendable {
     enum Answer: Equatable, Sendable { case yes, no, noCode }
+    /// The copy or the film for which the work of this task is done. Nil: anything else, such as a folder that somebody opens.
+    @TaskLocal static var user: ObjectIdentifier?
     static let shared = AwayLock(ask: AwayLock.askThePerson)
     static let holdsBehind: Duration = .seconds(15 * 60)
 
@@ -108,9 +110,8 @@ final class AwayLock: @unchecked Sendable {
     private var isOpen = false
     /// When the app went behind. This clock also counts while the iPhone sleeps.
     private var left: ContinuousClock.Instant?
+    /// The copies and films that began while it was open.
     private var users = Set<ObjectIdentifier>()
-    /// The time was over while something still ran.
-    private var endsWithUsers = false
     /// Somebody said no. Then nothing asks again by itself until the app comes back or a person taps.
     private var saidNo = false
     private var asking: Task<Answer, Never>?
@@ -121,34 +122,35 @@ final class AwayLock: @unchecked Sendable {
     }
 
     private var isOverdue: Bool { left.map { clock() - $0 >= Self.holdsBehind } ?? false }
-    var holds: Bool { lock.withLock { isOpen && (!users.isEmpty || !isOverdue) } }
+    /// Open for everything.
+    var holds: Bool { lock.withLock { isOpen && !isOverdue } }
+    /// Open for the work of this task.
+    var lets: Bool {
+        let user = Self.user
+        return lock.withLock { (isOpen && !isOverdue) || user.map(users.contains) == true }
+    }
 
     func wentBehind() { lock.withLock { if left == nil { left = clock() } } }
     /// Also called when only iOS's own question was in front of the app. That is no coming back.
     func cameBack() {
         lock.withLock {
             guard left != nil else { return }
-            if isOverdue { if users.isEmpty { isOpen = false } else { endsWithUsers = true } }
+            if isOverdue { isOpen = false }
             left = nil
             saidNo = false
         }
     }
-    func close() { lock.withLock { isOpen = false; endsWithUsers = false } }
+    func close() { lock.withLock { isOpen = false; users = [] } }
 
-    /// A copy or a film that runs from outside.
+    /// A copy or a film runs from outside. One that begins when the time is over isn't taken: it needs its own yes first.
     func uses(_ who: AnyObject, _ on: Bool) {
         let id = ObjectIdentifier(who)
-        lock.withLock {
-            if on { if isOpen { users.insert(id) } } else if users.remove(id) != nil, users.isEmpty, endsWithUsers {
-                isOpen = false
-                endsWithUsers = false
-            }
-        }
+        lock.withLock { if !on { users.remove(id) } else if isOpen, !isOverdue { users.insert(id) } }
     }
 
-    /// Returns when it is open. `byHand`: a person has tapped something that says "away from home".
+    /// Returns when it is open for the work of this task. `byHand`: a person has tapped something that says "away from home".
     func open(byHand: Bool = false) async throws {
-        if holds { return }
+        if lets { return }
         let running: Task<Answer, Never>? = lock.withLock {
             // Behind, iOS shows no question.
             guard left == nil, byHand || !saidNo else { return nil }
@@ -163,7 +165,6 @@ final class AwayLock: @unchecked Sendable {
         lock.withLock {
             asking = nil
             isOpen = isOpen || answer == .yes
-            if answer == .yes { endsWithUsers = false }
             saidNo = answer != .yes
         }
         guard answer == .yes else { throw ExplorerError(answer == .noCode ? AwayWords.noCode : AwayWords.locked, why: .noAccess) }
@@ -181,7 +182,7 @@ final class AwaySetUp: ObservableObject {
     static let mostMisses = 15
 
     @Published private(set) var states: [String: State] = [:]
-    private var running: [String: (number: String, task: Task<Void, Never>)] = [:]
+    private var running: [String: (number: String, talk: Talk, task: Task<Void, Never>)] = [:]
     private let trust: TrustedPCs
     private let pause: UInt64
 
@@ -202,14 +203,15 @@ final class AwaySetUp: ObservableObject {
             running[pc] = nil
             states[pc] = end
         }
-        running[pc] = (number, task)
+        running[pc] = (number, talk, task)
         return task
     }
 
-    /// "Cancel" while it waits.
+    /// "Cancel" while it waits, and everything that ends Away for this PC: "Turn off", "Disconnect" and "Revoke trust". The PC is told on the
+    /// line that the questions went over, because a new one may not be possible any more.
     @discardableResult
-    func cancel(_ pc: String, talk: @escaping Talk) -> Task<Void, Never>? {
-        guard let (number, task) = running.removeValue(forKey: pc) else { return nil }
+    func cancel(_ pc: String) -> Task<Void, Never>? {
+        guard let (number, talk, task) = running.removeValue(forKey: pc) else { return nil }
         task.cancel()
         states[pc] = nil
         return Task {
@@ -228,7 +230,7 @@ final class AwaySetUp: ObservableObject {
         let publicKey: String
         do { publicKey = try trust.doorKeys.make(number) } catch { return .failed(NXProblem.text(error, doing: .trust, at: .pc(nil))) }
         do {
-            guard let answer = try await yes(from: talk, number, publicKey) else {
+            guard let answer = try await yes(from: talk, number, publicKey), !Task.isCancelled else {
                 trust.doorKeys.remove(number)
                 return nil
             }
@@ -241,12 +243,20 @@ final class AwaySetUp: ObservableObject {
             _ = try? await talk(.cancel(number))
             return .failed(NXProblem.text(error, doing: .trust, at: .pc(nil)))
         }
-        // Now the PC may forget the older key. When this gets lost, it does so at the first visit, or after 10 minutes.
-        for _ in 0..<3 {
-            if (try? await talk(.done(number))) != nil { break }
-            try? await Task.sleep(nanoseconds: pause)
+        // Now the PC may forget the older key. It is set up when the PC itself says "done", and not before.
+        for turn in 0..<Self.mostMisses {
+            if turn > 0 { try? await Task.sleep(nanoseconds: pause) }
+            // Somebody has ended it in the meantime.
+            guard !Task.isCancelled, trust.records[pc]?.awayKey?.number == number else { return nil }
+            guard let answer = try? await talk(.done(number)) else { continue }
+            if answer.state == .done { return .done }
+            // The PC doesn't know this key any more, so it opens nothing.
+            trust.dropAwayKey(number, of: pc)
+            _ = try? await talk(.cancel(number))
+            return .failed(AwayWords.tryAgain)
         }
-        return .done
+        // The key stays. The PC takes it at the first visit, or after 10 minutes, and at the next contact it says how it stands.
+        return .failed(AwayWords.notSaidYet)
     }
 
     /// Asks until there is a yes. The same number gets the same answer, so a lost answer does no harm. Nil: cancelled.

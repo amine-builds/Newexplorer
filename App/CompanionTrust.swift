@@ -352,7 +352,14 @@ final class TrustedPCs: ObservableObject {
     /// Build 86: how Away stands, for the report.
     func awayWord(inUse: Bool, now: Date = Date()) -> String? {
         AwayRow.reportWord(records.values.filter { $0.state == .trusted }.map { AwayRow($0.away, hasKey: $0.awayKey != nil, inUse: false, now: now) }
-                           + (inUse ? [.inUse(nil)] : []))
+                           + (inUse ? [.inUse(now)] : []))
+    }
+
+    /// Build 86: until when this PC stays open that is in use from outside. Nil: its time is over, or somebody has turned Away off on this
+    /// iPhone, disconnected it or ended the trust. Then nothing in the app shows Away for it any more, also while its folder is still open.
+    func awayUntil(_ pc: String?, now: Date = Date()) -> Date? {
+        guard let pc = CompanionPeer.normalized(pc), doors.door(to: pc) != nil, let until = records[pc]?.away?.until, until > now else { return nil }
+        return until
     }
 
     /// Build 86: the PC has said how its Away stands. Nil: its Companion has none.
@@ -364,14 +371,21 @@ final class TrustedPCs: ObservableObject {
         keep(r)
     }
 
-    /// Build 86: a new key and its certificate. False when the PC isn't trusted any more.
+    /// Build 86: a new key and its certificate. False when the PC isn't trusted any more, or somebody has pressed Disconnect here.
     func took(_ key: AwayKey, _ away: PCAway, of fingerprint: String) -> Bool {
-        guard var r = records[fingerprint], r.state == .trusted else { return false }
+        guard var r = records[fingerprint], r.state == .trusted, !r.disconnected else { return false }
         r.awayKey = key
         r.away = away
         r.awayIsOff = nil
         keep(r)
         return true
+    }
+
+    /// Build 86: the PC doesn't know this key, so it isn't kept here either.
+    func dropAwayKey(_ number: String, of fingerprint: String) {
+        guard var r = records[fingerprint], r.awayKey?.number == number else { return }
+        r.awayKey = nil
+        keep(r)
     }
 
     /// Build 86: "Turn off Away on this iPhone". At once, also outside; the PC is told when it is reached at home.

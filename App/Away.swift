@@ -76,14 +76,14 @@ struct PCAway: Codable, Equatable, Sendable {
 
 /// The row Away on the page of a PC: a line, and one word at the right.
 enum AwayRow: Equatable {
-    case comes, older, notSetUp, closed, open(Date), inUse(Date?), unanswered
+    case comes, older, notSetUp, closed, open(Date), inUse(Date), unanswered
 
-    /// `inUse`: something of this PC runs over Away now. `hasKey`: this iPhone has its key.
+    /// `inUse`: something of this PC runs over Away now. When its time is over, nothing does any more. `hasKey`: this iPhone has its key.
     init(_ away: PCAway?, hasKey: Bool = true, inUse: Bool, built: Bool = Away.isBuilt, now: Date = Date()) {
         guard built else { self = .comes; return }
         guard let away else { self = .older; return }
         let until = away.isOpen(now: now) ? away.until : nil
-        if inUse { self = .inUse(until) }
+        if inUse, let until { self = .inUse(until) }
         else if !away.allowed || !hasKey || away.key == false || away.turnedAway != nil { self = .notSetUp }
         else if away.unanswered != nil, until != nil { self = .unanswered }
         else { self = until.map(AwayRow.open) ?? .closed }
@@ -96,8 +96,7 @@ enum AwayRow: Equatable {
         case .older: return "Update NewExplorer Companion on this PC"
         case .notSetUp: return atHome ? "Reach this PC from outside" : "Not set up. You need to be at home."
         case .closed: return "You open it on the PC"
-        case let .open(until): return "Until " + Away.time(until, now: now)
-        case let .inUse(until): return until.map { "Until " + Away.time($0, now: now) } ?? "Its time is over"
+        case let .open(until), let .inUse(until): return "Until " + Away.time(until, now: now)
         case .unanswered: return "The PC may be off or asleep, or Away is closed"
         }
     }
@@ -152,6 +151,7 @@ final class AwayChoice: @unchecked Sendable {
     private let lock = NSLock()
     private var now = State.notAsked
     private var stuck = false
+    private var isShut = false
 
     init(began: String?) { self.began = began }
 
@@ -164,10 +164,25 @@ final class AwayChoice: @unchecked Sendable {
     func mayGoOn() -> Bool {
         lock.withLock {
             stuck = true
+            isShut = false
             if now == .notAsked { now = .asked }
             return now == .goesOn
         }
     }
+
+    /// Nothing at home answers, and the PC can't be reached from outside any more. True: somebody has chosen "Wait for my Wi-Fi", so the
+    /// copy waits all the same.
+    func keepsWaiting() -> Bool {
+        lock.withLock {
+            guard now == .waits else { return false }
+            stuck = true
+            isShut = true
+            return true
+        }
+    }
+
+    /// Whether "Go on now" leads anywhere.
+    var canGoOn: Bool { lock.withLock { !isShut } }
 
     func answer(goOn: Bool) { lock.withLock { now = goOn ? .goesOn : .waits } }
 
@@ -175,6 +190,7 @@ final class AwayChoice: @unchecked Sendable {
     func isOver() {
         lock.withLock {
             stuck = false
+            isShut = false
             if now == .asked { now = .notAsked }
         }
     }
@@ -192,11 +208,13 @@ enum AwayWords {
     static let noAddress = "The PC hasn’t said where it can be reached from outside. Type its address in NewExplorer on the PC, under Away, and connect once at home."
 
     static let open = "Open it away from home", again = "Try again away from home", connecting = "Connecting away from home…", seconds = "This can take some seconds."
+    static let mayBeOpen = "Nothing answers at home. As far as this iPhone knows, Away is closed. If you have opened it on the PC since, you can try."
     static func nothingAtHome(until: Date, now: Date = Date()) -> String { "Nothing answers at home. Away is open until \(Away.time(until, now: now))." }
 
     static let setUp = "Set up", waiting = "Waiting for the PC…", chooseAllow = "Choose Allow in NewExplorer on the PC."
     static let isSetUp = "Away is set up. Before you leave, open it on the PC."
     static let saidNo = "The PC said no. Tap Set up again, and choose Allow there.", tryAgain = "That didn’t work. Tap Set up again."
+    static let notSaidYet = "The PC stopped answering before it said that it’s done. Look here again when the PC is in reach."
     static let turnOff = "Turn off Away on this iPhone", turnOffShort = "Turn off"
     static func turnOffWords(_ pc: String) -> String { "It can’t open \(pc) from outside then. To use it again, set it up at home." }
 

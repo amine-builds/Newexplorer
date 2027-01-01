@@ -4107,6 +4107,7 @@ final class USBBridgeService: ObservableObject {
     /// "Revoke trust" here: nothing more is accepted from the PC at once, its Wi-Fi link stops and doesn't
     /// start by itself, and the PC is told now if it can be reached, else on the next sync.
     func revokeTrust(_ server: SavedWebDAVServer) {
+        if let pc = TrustedPCs.fingerprint(of: server) { AwaySetUp.shared.cancel(pc) }
         TrustedPCs.shared.revoke(server)
         trustChanged()
         Task { await syncTrust() }
@@ -4114,6 +4115,7 @@ final class USBBridgeService: ObservableObject {
 
     /// "Disconnect" (true) or "Connect" (false) here, for a trusted PC.
     func setTrustDisconnected(_ on: Bool, for server: SavedWebDAVServer) {
+        if on, let pc = TrustedPCs.fingerprint(of: server) { AwaySetUp.shared.cancel(pc) }
         TrustedPCs.shared.setDisconnected(on, for: server)
         trustChanged()
     }
@@ -4232,7 +4234,7 @@ struct USBCompanionRouteSource: CompanionRouteSource {
                                                     pinnedCertSHA256: found.0.pinnedCertSHA256, displayName: found.0.title)
         case .away:
             // Build 86: a copy that has been let go on from outside, or that began there. Nothing here asks for Face ID.
-            guard Away.isBuilt, AwayLock.shared.holds, let server = await MainActor.run(body: { Self.trustedServer(peerID: peerID) }) else { return nil }
+            guard Away.isBuilt, AwayLock.shared.lets, let server = await MainActor.run(body: { Self.trustedServer(peerID: peerID) }) else { return nil }
             return try? await AwayWay.open(server)
         }
     }

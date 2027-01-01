@@ -65,14 +65,25 @@ struct PCRow: Identifiable, Equatable {
     func detailsFrom(now: Date = Date()) -> String {
         last.at.flatMap { here && now.timeIntervalSince($0) < 120 ? nil : " · " + DeviceWords.time($0, now: now) } ?? ""
     }
-    /// The buttons and the words below them while the PC can't be reached at home (pictures 3 and 4). `shows`: open until then. `didntAnswer`:
-    /// the last try had no answer. `turnedAway`: the PC doesn't let this iPhone in, so only Connect is left.
-    enum Outside: Equatable { case nothing, shows(Date), didntAnswer, turnedAway }
+    /// The buttons and the words below them while the PC can't be reached at home (pictures 3 and 4). `shows`: open until then. `mayBeOpen`:
+    /// closed when the PC was heard last, or its time is over. Somebody can have opened it since, so it can be tried, and the PC decides.
+    /// `didntAnswer`: the last try had no answer. `turnedAway`: the PC doesn't let this iPhone in, so only Connect is left.
+    enum Outside: Equatable { case nothing, shows(Date), mayBeOpen, didntAnswer, turnedAway }
     func outside(built: Bool = Away.isBuilt, now: Date = Date()) -> Outside {
         guard built, open, !here, server != nil, let away = record?.away, away.allowed else { return .nothing }
         if away.turnedAway != nil { return .turnedAway }
-        guard record?.awayKey != nil, away.key != false, let until = away.until, until > now else { return .nothing }
-        return away.unanswered == nil ? .shows(until) : .didntAnswer
+        guard record?.awayKey != nil, away.key != false else { return .nothing }
+        if away.unanswered != nil { return .didntAnswer }
+        return away.isOpen(now: now) ? away.until.map(Outside.shows) ?? .mayBeOpen : .mayBeOpen
+    }
+
+    /// Build 86: what the app says to this PC while it is at home, also when nobody opens My devices: how does your Away stand, or that Away
+    /// was turned off on this iPhone outside.
+    enum AwayCall: Equatable { case ask, tellOff }
+    func awayCall(built: Bool = Away.isBuilt) -> AwayCall? {
+        guard built, atHome, open else { return nil }
+        if record?.awayIsOff == true { return .tellOff }
+        return record?.awayKey == nil ? nil : .ask
     }
     /// Connect is there for one that is away. One that has disconnected this iPhone itself is connected again there, and its page says so.
     var canConnect: Bool { !here && server != nil && trusted && (record?.pcPaused != true || record?.disconnected == true) }
@@ -213,8 +224,14 @@ final class MyDevices: ObservableObject {
                    panes: open, away: panesAway(), pages: PCPages.shared.pages, waiting: bridge.linkWaitsFor, wantsWiFi: { ChosenWay.shared.wantsWiFi($0) })
     }
 
+    /// The PCs that were open from outside at the last `note`.
+    private var wereAway = Set<String>()
+
     /// Writes down who is here. Called when something about the connections changes, and every 15 seconds while the app is in front.
     func note() {
+        // Build 86: nobody says it when Away's time is over, so the pages look again.
+        let areAway = panesAway()
+        if areAway != wereAway { wereAway = areAway; objectWillChange.send() }
         for row in rows() where row.open {
             if let pc = row.fingerprint, let way = row.inUse { PCPages.shared.here(pc, way: way.rawValue) }
         }
@@ -270,6 +287,58 @@ extension USBBridgeService {
     }
 }
 
+// MARK: - Build 86: what the app and a PC say to each other about Away at home
+
+/// While a PC is at home, the app asks it about every 20 seconds how its Away stands, also when nobody opens My devices. So the iPhone knows it
+/// when somebody opens Away on the PC and leaves. An Away that was turned off here outside is told to the PC at the same time.
+@MainActor
+final class AwayNews {
+    static let pause: UInt64 = 20_000_000_000
+    /// While no PC is there to be asked. So the first question comes right after the PC has connected, and not up to 20 seconds later.
+    static let untilOneIsHere: UInt64 = 2_000_000_000
+    /// The connections that the questions go over, so that not each one needs a new one. They end with this object.
+    private var lines: [String: (way: CompanionLink, session: WebDAVSession)] = [:]
+    private var missed: [String: Int] = [:]
+
+    /// One round through the PCs. Tests give their own calls.
+    static func round(_ rows: [PCRow], ask: (PCRow) async -> Void, tellOff: (String) async -> Void) async {
+        for row in rows {
+            guard let pc = row.fingerprint, !Task.isCancelled else { continue }
+            switch row.awayCall() {
+            case .ask?: await ask(row)
+            case .tellOff?: await tellOff(pc)
+            case nil: break
+            }
+        }
+    }
+
+    /// True: there was somebody to ask or to tell.
+    func look(_ bridge: USBBridgeService = .shared) async -> Bool {
+        let rows = MyDevices.shared.rows(bridge: bridge)
+        for (pc, line) in lines where !rows.contains(where: { $0.fingerprint == pc && $0.inUse == line.way && $0.open }) { drop(pc) }
+        await Self.round(rows, ask: { await ask($0, bridge) }, tellOff: { await tellOff($0, bridge) })
+        return rows.contains { $0.awayCall() != nil }
+    }
+
+    private func ask(_ row: PCRow, _ bridge: USBBridgeService) async {
+        guard let pc = row.fingerprint, let way = row.inUse else { return }
+        if lines[pc] == nil, let session = await bridge.detailsSession(row) { lines[pc] = (way, session) }
+        guard let session = lines[pc]?.session else { return }
+        do {
+            if let details = try await session.deviceDetails() { TrustedPCs.shared.heard(details.away, of: pc) }
+        } catch { drop(pc) }
+    }
+
+    /// A PC that doesn't take it, such as an older Companion, is asked again when the app comes to the front the next time.
+    private func tellOff(_ pc: String, _ bridge: USBBridgeService) async {
+        guard missed[pc, default: 0] < 3 else { return }
+        await bridge.tellAwayIsOff(pc)
+        if TrustedPCs.shared.records[pc]?.awayIsOff == true { missed[pc, default: 0] += 1 }
+    }
+
+    private func drop(_ pc: String) { lines.removeValue(forKey: pc)?.session.disconnect() }
+}
+
 // MARK: - Build 86: Away on the page of a PC
 
 /// "Open it away from home": Face ID, then the way in, then the PC's folders in pane A. Only after a tap.
@@ -320,7 +389,8 @@ final class AwayOpening: ObservableObject {
 extension USBBridgeService {
     /// Says the steps for the key to this PC, over the cable or the Wi-Fi at home, with this iPhone's own grant.
     func awayTalk(with pc: String) -> AwaySetUp.Talk {
-        final class Line { var session: WebDAVSession? }
+        // Closed when nobody asks over it any more.
+        final class Line { var session: WebDAVSession?; deinit { session?.disconnect() } }
         let line = Line()
         return { [weak self] step in
             if line.session == nil { line.session = await self?.homeSession(to: pc) }
@@ -350,6 +420,7 @@ extension USBBridgeService {
 
     /// "Turn off Away on this iPhone": the key goes at once. The PC is told now when it is here, and else at the next contact at home.
     func turnOffAway(_ pc: String) {
+        AwaySetUp.shared.cancel(pc)
         TrustedPCs.shared.turnOffAway(pc)
         Task { await tellAwayIsOff(pc) }
     }

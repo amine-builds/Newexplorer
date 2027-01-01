@@ -121,6 +121,10 @@ struct CompanionRouteTarget: Sendable {
     var wiFiBroke: @Sendable () -> Void = {}
     /// Build 86: the iPhone isn't any more where the copy began, and the PC can be reached from outside.
     var canGoOutside: @Sendable (_ began: String?) async -> Bool = { _ in false }
+    /// Build 86: only the first half of it.
+    var hasLeft: @Sendable (_ began: String?) -> Bool = { _ in false }
+    /// Build 86: this copy or film may use Away now.
+    var lets: @Sendable (_ user: ObjectIdentifier) -> Bool = { user in AwayLock.$user.withValue(user) { AwayLock.shared.lets } }
     /// Build 86: from outside, the Wi-Fi at home is tried only when the iPhone has come into this network just now. In the Wi-Fi of
     /// another place each try would hold the copy up for seconds, for nothing.
     var mayBeHome: @Sendable () -> Bool = { true }
@@ -169,6 +173,8 @@ actor CompanionTransportRouter {
     /// Build 75 review (FIX-08): every transfer waiting on the current settle, with its meter. One that
     /// leaves (Cancel) never stops the others; the settle stops only when none is left.
     private var waiters: [Int: TransferMeter?] = [:]
+    /// Build 86: the copies and films among them, for `AwayLock`.
+    private var users: [Int: ObjectIdentifier] = [:]
     private var nextWaiter = 0
     private var settleRound = 0
     private var outcomes: [Int: Result<Void, Error>] = [:]
@@ -208,6 +214,7 @@ actor CompanionTransportRouter {
         let id = nextWaiter
         nextWaiter += 1
         waiters.updateValue(meter, forKey: id)
+        users[id] = AwayLock.user
         if reconnectingShown { meter?.setReconnecting(true) }
         if settling == nil {
             settleRound += 1
@@ -244,6 +251,7 @@ actor CompanionTransportRouter {
 
     private func letGo(_ id: Int) {
         guard let meter = waiters.removeValue(forKey: id) else { return }
+        users[id] = nil
         meter?.setReconnecting(false)
         // Build 86: a copy that was cancelled while it waited for a person.
         if let away = meter?.away, !copies.contains(where: { $0 === away }) { away.isOver() }
@@ -373,8 +381,11 @@ actor CompanionTransportRouter {
             if copies.contains(where: \.isWaiting) { started += now - looked }
             looked = now
             let waited = now - started
-            if await target.answers() { return }
-            if target.sameRun, await target.wasRestarted() { throw ExplorerError(WebDAVSession.restartStoppedCopyMessage, why: .otherFolder) }
+            // Build 86: after 15 minutes behind, only a copy or a film that ran already may still go over Away, so the way is looked for
+            // in its name. A folder that waits beside it gets nothing by that: its own requests need Face ID again.
+            let user = users.values.first(where: target.lets)
+            if await AwayLock.$user.withValue(user, operation: { await target.answers() }) { return }
+            if target.sameRun, await AwayLock.$user.withValue(user, operation: { await target.wasRestarted() }) { throw ExplorerError(WebDAVSession.restartStoppedCopyMessage, why: .otherFolder) }
             // The cable first, then Wi-Fi once the cable has had its grace.
             // Build 85: chosen by hand, Wi-Fi is tried first and the cable at once after it, so a copy never waits because of the choice.
             var links: [CompanionLink] = [.usb]
@@ -386,9 +397,12 @@ actor CompanionTransportRouter {
             else if waited >= patience, let first = copies.first, await target.canGoOutside(first.began) {
                 // With two copies each one asks, and both have to say yes, because they go the same way.
                 if copies.map({ $0.mayGoOn() }).allSatisfy({ $0 }) { links.append(.away) } else { asks = true }
-            } else { copies.forEach { $0.isOver() } }
+            } else {
+                // "Wait for my Wi-Fi" goes on waiting until the iPhone is at home again, also when Away's time is over.
+                for copy in copies where waited < patience || !target.hasLeft(copy.began) || !copy.keepsWaiting() { copy.isOver() }
+            }
             for link in links {
-                guard let next = await target.candidate(link) else { continue }
+                guard let next = await AwayLock.$user.withValue(user, operation: { await target.candidate(link) }) else { continue }
                 guard Self.check(target.facts, next.facts, sameRun: target.sameRun) == .same else {
                     next.drop()
                     NXDiagnostics.shared.event("route_refused", item: link.recordNumber, code: from.recordNumber)
@@ -434,6 +448,7 @@ extension WebDAVSession {
                 guard let peer = facts.peerID, WiFiStatus.shared.hasLeft(began) else { return false }
                 return await source.isOpenFromOutside(peer)
             },
+            hasLeft: { WiFiStatus.shared.hasLeft($0) },
             mayBeHome: { WiFiStatus.shared.isOnWiFi && WiFiStatus.shared.cameJustNow },
             activeLink: { [weak self] in self?.activeLink ?? facts.link },
             answers: { [weak self] in

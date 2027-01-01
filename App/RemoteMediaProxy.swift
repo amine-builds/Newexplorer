@@ -54,20 +54,25 @@ final class WebDAVByteSource: RemoteByteSource, @unchecked Sendable {
         self.session = session
         self.path = path
         session.beginActiveUse()
-        // Build 86: a film from outside may go on when the app is behind for longer.
-        if session.activeLink == .away { AwayLock.shared.uses(self, true) }
+        runsOutside()
     }
     deinit {
         AwayLock.shared.uses(self, false)
         session.endActiveUse()
     }
+    /// Build 86: a film that began while Face ID held may go on when the app is behind for longer. Only this film, not the next one.
+    private func runsOutside() { if session.activeLink == .away { AwayLock.shared.uses(self, true) } }
+
     func describe() async throws -> (size: Int64, revision: String) {
-        try await session.mediaInfo(atPath: path)
+        try await AwayLock.$user.withValue(ObjectIdentifier(self)) { try await session.mediaInfo(atPath: path) }
     }
     func read(offset: Int64, length: Int, revision: String) async throws -> RemoteChunk {
-        // Back to the cable at a block boundary once it returns to the same PC.
-        await session.preferCableRoute(newRun: true)
-        return try await session.readRange(atPath: path, offset: offset, length: length, revision: revision)
+        runsOutside()
+        return try await AwayLock.$user.withValue(ObjectIdentifier(self)) {
+            // Back to the cable at a block boundary once it returns to the same PC.
+            await session.preferCableRoute(newRun: true)
+            return try await session.readRange(atPath: path, offset: offset, length: length, revision: revision)
+        }
     }
 }
 

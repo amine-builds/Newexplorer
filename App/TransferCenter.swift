@@ -145,8 +145,11 @@ private final class CompanionProgressReporter {
     private var pending: [URLQueryItem]?
     private var sending = false
     private var lastSent: TimeInterval = 0
+    /// Build 86: the copy, for `AwayLock`.
+    private let user: ObjectIdentifier
 
-    init(origin: Location, homes: [String: Location], destination: Location) {
+    init(origin: Location, homes: [String: Location], destination: Location, user: ObjectIdentifier) {
+        self.user = user
         var found: [(WebDAVSession, String)] = []
         func add(_ location: Location, direction: String) {
             guard case let .webdav(session, _) = location, session.supportsTransferStatus else { return }
@@ -176,11 +179,11 @@ private final class CompanionProgressReporter {
         Task {
             while let next = pending {
                 pending = nil
-                let targets = peers
+                let targets = peers, user = self.user
                 await withTaskGroup(of: Void.self) { group in
                     for (session, direction) in targets {
                         let query = next + [URLQueryItem(name: "direction", value: direction)]
-                        group.addTask { await session.publishTransferStatus(query) }
+                        group.addTask { await AwayLock.$user.withValue(user) { await session.publishTransferStatus(query) } }
                     }
                 }
             }
@@ -339,6 +342,7 @@ final class TransferCenter: ObservableObject {
     var moving: Bool { running && batchPause != .paused && !isHeld }
     /// Build 86: the copy began at home, nothing answers there any more, and it doesn't go on from outside without a yes.
     @Published private(set) var isHeld = false
+    var canGoOnNow: Bool { meter.away?.canGoOn == true }
     private var wake: TransferWakeHolder?
     /// The words of the pause button, or nil when there is no item after this one to wait before.
     var pauseLabel: String? {
@@ -461,8 +465,8 @@ final class TransferCenter: ObservableObject {
         cableEstimate = NXCableEstimate()
         cableHint = ""
         cableTarget = Self.companionTarget(origin: origin, destination: destination, move: move)
-        let meter = self.meter
-        companionProgress = CompanionProgressReporter(origin: origin, homes: homes, destination: destination)
+        let meter = self.meter, user = ObjectIdentifier(self)
+        companionProgress = CompanionProgressReporter(origin: origin, homes: homes, destination: destination, user: user)
         companionProgress?.submit(name: items[0].name, index: 1, count: items.count, bytes: 0, total: nil, speed: nil, state: "preparing", force: true)
         askForBackgroundTime()
         TransferLiveActivity.shared.begin(verb: verb, title: items.count == 1 ? "\(verb) \(items[0].name)" : "\(verb) \(items.count) items")
@@ -483,7 +487,7 @@ final class TransferCenter: ObservableObject {
                 var planned: [Int64?] = []
                 for item in items {
                     if meter.isCancelled || Task.isCancelled { return [] }
-                    planned.append(await Transfer.plannedBytes([item], from: homes[item.id] ?? origin, meter: meter))
+                    planned.append(await AwayLock.$user.withValue(user) { await Transfer.plannedBytes([item], from: homes[item.id] ?? origin, meter: meter) })
                 }
                 return planned
             }
@@ -545,9 +549,12 @@ final class TransferCenter: ObservableObject {
                     self?.approvedRevision(for: name)
                 }, listings: listings, written: written, replaced: { replaced.add($0, $1) })
                 do {
-                    try await lookBefore(homes[item.id] ?? origin, move: move)
-                    let moved = try await NXDiagnostics.$operation.withValue(operation) {
-                        try await Transfer.run(item, from: homes[item.id] ?? origin, to: destination, move: move, hooks: hooks)
+                    // Build 86: what this copy does from outside goes by the yes that it has got itself.
+                    let moved = try await AwayLock.$user.withValue(user) {
+                        try await lookBefore(homes[item.id] ?? origin, move: move)
+                        return try await NXDiagnostics.$operation.withValue(operation) {
+                            try await Transfer.run(item, from: homes[item.id] ?? origin, to: destination, move: move, hooks: hooks)
+                        }
                     }
                     // Build 83 (repair 2.4): item finished; stop wait clock during between-item preparation.
                     meter.pauseWaitClock()
@@ -1229,7 +1236,7 @@ struct TransferBar: View {
                     Button("Don’t pause") { center.resumeBatch() }.accessibilityIdentifier("transfer-keep-going")
                 } else if center.batchPause == .paused {
                     Button("Resume") { center.resumeBatch() }.fontWeight(.semibold).accessibilityIdentifier("transfer-resume")
-                } else if center.isHeld, center.prompt == nil {
+                } else if center.isHeld, center.prompt == nil, center.canGoOnNow {
                     Button(AwayWords.goOnNow) { center.goOnFromOutside(true) }.accessibilityIdentifier("transfer-go-on")
                 }
             }

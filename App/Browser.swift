@@ -1225,11 +1225,18 @@ struct ExplorerView: View {
          "batch_rename": batchRenameRequest != nil, "text_editor": editingFile != nil]
     }
 
+    /// Build 86: the way that a pane uses now. Away counts as long as the PC can be used from outside (`TrustedPCs.awayUntil`).
+    private func wayOf(_ pane: Pane, usbReady: Bool) -> ConnectionRoute? {
+        let route = ConnectionIndicator.route(for: pane.location, usbConnected: usbReady)
+        if route == .away, case let .webdav(session, _) = pane.location, TrustedPCs.shared.awayUntil(session.capabilities.peerID) == nil { return nil }
+        return route
+    }
+
     private func connectionRoutes() -> [ConnectionRoute] {
         _ = routeRevision
         let usbReady = usbBridge.usbOutboundReady
         let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
-        var paneRoutes = panes.map { ConnectionIndicator.route(for: $0.location, usbConnected: usbReady) }
+        var paneRoutes = panes.map { wayOf($0, usbReady: usbReady) }
         #if DEBUG
         if DebugScreens.value("connected") == "all" {
             paneRoutes.append(contentsOf: [.smb, .sftp])
@@ -1244,7 +1251,7 @@ struct ExplorerView: View {
     private func activeConnectionRoutes(routes: [ConnectionRoute], pcBrowsing: Bool) -> Set<ConnectionRoute> {
         _ = routeRevision
         let usbReady = usbBridge.usbOutboundReady
-        var visible = visiblePanes().map { ConnectionIndicator.route(for: $0.location, usbConnected: usbReady) }
+        var visible = visiblePanes().map { wayOf($0, usbReady: usbReady) }
         var activeTransfers = transfers.activeConnectionRoutes
         if usbBridge.pcTransfer != nil || !usbBridge.pcSaves.isEmpty || usbBridge.pcCopying {
             if usbReady { activeTransfers.append(.usb) }
@@ -1261,10 +1268,9 @@ struct ExplorerView: View {
                                                 wantsWiFi: ChosenWay.shared.wantsWiFi(usbBridge.connectedPeer?.fingerprint))
     }
 
-    /// Build 86: how long the PC that a pane has open from outside stays open.
-    private func awayUntil() -> Date? {
-        guard Away.isBuilt, let session = openCompanionSessions().first(where: { $0.activeLink == .away }) else { return nil }
-        return TrustedPCs.shared.records.values.first { CompanionPeer.same(session.capabilities.peerID, pinned: $0.fingerprint) }?.away?.until
+    /// Build 86: how long each PC that a pane has open from outside stays open, by its name in the bubble.
+    private func awayUntil(_ pcs: [PCRow]) -> [String: Date] {
+        Dictionary(pcs.compactMap { pc in pc.away ? TrustedPCs.shared.awayUntil(pc.fingerprint).map { (pc.titleWithTag, $0) } : nil }, uniquingKeysWith: min)
     }
 
     /// Build 85: the PCs that a pane has open over Wi-Fi, by certificate.
@@ -1273,21 +1279,23 @@ struct ExplorerView: View {
         return Set(openCompanionSessions().filter { $0.activeLink == .wifi }.compactMap { CompanionPeer.normalized($0.capabilities.peerID) })
     }
 
-    /// Build 86: the same for the way in from outside. What nobody may use any more isn't open.
+    /// Build 86: the same for the way in from outside. What nobody may use any more, or what is closed by now, isn't open.
     private func pcsFromOutside() -> Set<String> {
         guard Away.isBuilt else { return [] }
         return Set(openCompanionSessions().filter { $0.activeLink == .away }.compactMap { CompanionPeer.normalized($0.capabilities.peerID) }
-            .filter { AwayDoors.shared.door(to: $0) != nil })
+            .filter { TrustedPCs.shared.awayUntil($0) != nil })
     }
 
     /// Build 76 (NX076-08): the device each open pane reaches, for the connection details. Only reads.
-    private func connectionPanePeers() -> [(ConnectionRoute, String)] {
+    /// Build 86: a PC outside is named as in My devices, so that two with the same name are two.
+    private func connectionPanePeers(_ pcs: [PCRow]) -> [(ConnectionRoute, String)] {
         _ = routeRevision
         let usbReady = usbBridge.usbOutboundReady
         let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
         var peers: [(ConnectionRoute, String)] = panes.compactMap { pane in
-            guard let route = ConnectionIndicator.route(for: pane.location, usbConnected: usbReady),
-                  let name = ConnectionIndicator.peer(for: pane.location) else { return nil }
+            guard let route = wayOf(pane, usbReady: usbReady), let name = ConnectionIndicator.peer(for: pane.location) else { return nil }
+            if route == .away, case let .webdav(session, _) = pane.location,
+               let pc = pcs.first(where: { CompanionPeer.same(session.capabilities.peerID, pinned: $0.fingerprint) }) { return (route, pc.titleWithTag) }
             return (route, name)
         }
         #if DEBUG
@@ -1337,9 +1345,9 @@ struct ExplorerView: View {
                         let pcs = devices.rows(bridge: usbBridge)
                         ConnectionIndicatorButton(routes: routes, activeRoutes: active, pcBrowsing: browsing,
                                                   usbPeer: usbBridge.usbOutboundReady ? usbBridge.connectedPeer?.pcName : nil, wifiPC: usbBridge.wifiLinkPCName,
-                                                  cableOnly: cableInWithoutCompanion(), panePeers: connectionPanePeers(),
+                                                  cableOnly: cableInWithoutCompanion(), panePeers: connectionPanePeers(pcs),
                                                   bothWays: pcs.first { $0.cable && $0.wifi && $0.open }?.fingerprint,
-                                                  offline: PCRow.lastHere(pcs), awayUntil: awayUntil())
+                                                  offline: PCRow.lastHere(pcs), awayUntil: awayUntil(pcs))
                     }
                     .layoutPriority(2)
                     .onAppear { syncBatteryMonitoring(usbBridge.isRunning && !usbBridge.startedAutomatically) }
@@ -1518,10 +1526,10 @@ struct ExplorerView: View {
         .modifier(StepHooks(scenePhase: scenePhase, tab: activeTab, pages: openPages))
         // Build 83 (review repair 2): move open PC folders onto the cable as soon as it is ready, and back when out.
         .modifier(RouteSyncHooks(bridge: usbBridge, transfersMoving: transfers.moving, panesStarted: panesStarted,
-                                 sessionIDs: openCompanionSessions().map(ObjectIdentifier.init), fromOutside: !pcsFromOutside().isEmpty,
+                                 sessionIDs: openCompanionSessions().map(ObjectIdentifier.init), fromOutside: openCompanionSessions().contains { $0.activeLink == .away },
                                  sync: { syncOpenPCFolders() }))
         // Build 85: the panel, the page of a PC, and which PC is here.
-        .modifier(MyDevicesHost(scenePhase: scenePhase, panes: { pcsInPanes() }, panesAway: { pcsFromOutside() }, show: { if tabMode { activeTab = $0 == "B" ? 1 : 0 } }))
+        .modifier(MyDevicesHost(scenePhase: scenePhase, panes: { pcsInPanes() }, panesAway: { pcsFromOutside() }, copies: { transfers.running }, show: { if tabMode { activeTab = $0 == "B" ? 1 : 0 } }))
         // A Shortcut or Siri asked to open a favorite location: it opens in the pane in front once the panes are ready.
         .onChange(of: panesStarted) { _, _ in openShortcutRequest() }
         .onChange(of: shortcuts.favorite) { _, _ in openShortcutRequest() }
