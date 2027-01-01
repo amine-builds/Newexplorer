@@ -61,6 +61,8 @@ struct MyDevicesHost: ViewModifier {
     let panes: () -> Set<String>
     let panesAway: () -> Set<String>
     let foldersOutside: () -> Set<String>
+    let serversInPanes: () -> Set<String>
+    let foldersOf: (String) -> [(pane: String, place: String?)]
     /// A copy runs, so the app goes on behind.
     let copies: () -> Bool
     /// Brings the pane to the front that is going to open something.
@@ -76,6 +78,8 @@ struct MyDevicesHost: ViewModifier {
                 devices.panes = panes
                 devices.panesAway = panesAway
                 devices.foldersOutside = foldersOutside
+                devices.serversInPanes = serversInPanes
+                devices.foldersOf = foldersOf
             }
             .onReceive(devices.openings) { show($0.pane) }
             .onChange(of: bridge.usbOutboundReady || bridge.wifiOutboundReady, initial: true) { was, ready in
@@ -181,8 +185,10 @@ struct MyDevicesPanel: View {
     @ObservedObject private var trusted = TrustedPCs.shared
     @ObservedObject private var pages = PCPages.shared
     @ObservedObject private var servers = SavedWebDAVServers.shared
-    @ObservedObject private var shares = SavedShares.shared
-    @ObservedObject private var sftp = SavedSFTPServers.shared
+    // `devices.servers` reads them.
+    @ObservedObject var shares = SavedShares.shared
+    @ObservedObject var sftp = SavedSFTPServers.shared
+    @ObservedObject private var onPCs = ServersOnPCs.shared
     @ObservedObject private var ways = WaySwitch.shared
     @State private var scanning = false
     @State private var scanned: CompanionPairingCode?
@@ -257,7 +263,7 @@ struct MyDevicesPanel: View {
                     }
                 }
             }
-            otherServers
+            otherServers(rows)
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
@@ -297,27 +303,34 @@ struct MyDevicesPanel: View {
         }
     }
 
-    // SMB, SFTP and other WebDAV servers. Nothing that is saved changes here.
-    @ViewBuilder private var otherServers: some View {
-        let webdav = servers.all.filter { !$0.isCompanion }
-        if !shares.all.isEmpty || !sftp.all.isEmpty || !webdav.isEmpty {
+    // SMB, SFTP and other WebDAV servers. Nothing that is saved changes here. Build 87: one on a PC of the list stands on the page of that PC.
+    @ViewBuilder private func otherServers(_ rows: [PCRow]) -> some View {
+        let sorted = devices.servers(rows)
+        if !sorted.others.isEmpty {
             Section("Other servers") {
-                ForEach(shares.all) { item in server(item.title, "SMB", "externaldrive.connected.to.line.below", .share(item)) }
-                ForEach(sftp.all) { item in server(item.title, "SFTP", "server.rack", .sftp(item)) }
-                ForEach(webdav) { item in server(item.title, "WebDAV", "globe", .webdav(item)) }
+                ForEach(sorted.others) { item in
+                    server(item, beside: sorted.others, rows)
+                    if let pc = sorted.asks[item.id], let row = rows.first(where: { $0.fingerprint == pc }) { IsThisPC(server: item, pc: pc, name: row.titleWithTag) }
+                }
             }
         }
     }
 
-    private func server(_ title: String, _ kind: String, _ symbol: String, _ what: MyDevices.Opening.What) -> some View {
-        Menu {
-            OpenInPane { devices.open(what, in: $0) }
+    private func server(_ item: SavedServer, beside all: [SavedServer], _ rows: [PCRow]) -> some View {
+        let pcs = rows.filter { $0.known != nil }
+        return Menu {
+            OpenInPane { devices.open(item.what, in: $0) }
+            if !pcs.isEmpty {
+                Menu("This is one of my PCs", systemImage: "laptopcomputer") {
+                    ForEach(pcs) { row in Button(row.titleWithTag) { if let pc = row.fingerprint { onPCs.yes(item, pc) } } }
+                }
+            }
         } label: {
             HStack(spacing: 12) {
-                DeviceSign(symbol: symbol, here: false)
+                DeviceSign(symbol: item.symbol, here: false)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.body.weight(.semibold)).foregroundStyle(.primary).lineLimit(2).multilineTextAlignment(.leading)
-                    Text(kind).font(.subheadline).foregroundStyle(.secondary)
+                    Text(item.shortName).font(.body.weight(.semibold)).foregroundStyle(.primary).lineLimit(2).multilineTextAlignment(.leading)
+                    Text(item.line(beside: all)).font(.subheadline).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 4)
                 Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Seaglass.faint)
@@ -360,11 +373,48 @@ struct HearsMyDevices: ViewModifier {
 }
 
 /// "Open in pane A" and "Open in pane B".
-private struct OpenInPane: View {
+struct OpenInPane: View {
     let open: (String) -> Void
     var body: some View {
         Button("Open in pane A", systemImage: "folder") { open("A") }.accessibilityIdentifier("usb-open-pane-a")
         Button("Open in pane B", systemImage: "folder") { open("B") }.accessibilityIdentifier("usb-open-pane-b")
+    }
+}
+
+/// Build 87: asked once about a saved server that may be one of the PCs in the list. Under its row, and in the pane that has it open.
+struct IsThisPC: View {
+    let server: SavedServer
+    /// The PC's certificate.
+    let pc: String
+    let name: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text("Is this \(name)?").font(.subheadline).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button("Yes") { ServersOnPCs.shared.yes(server, pc) }.accessibilityIdentifier("is-this-pc-yes")
+            Button("No") { ServersOnPCs.shared.no(server, pc) }.accessibilityIdentifier("is-this-pc-no")
+        }
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
+        .onPaleWords()
+    }
+}
+
+/// The question in a pane. A view of its own, because it looks at all PCs and servers, and the pane doesn't.
+struct PaneAsksForItsPC: View {
+    @ObservedObject var pane: Pane
+    @ObservedObject private var devices = MyDevices.shared
+    @ObservedObject private var onPCs = ServersOnPCs.shared
+
+    var body: some View {
+        if let server = SavedServer.of(pane.location) {
+            let rows = devices.rows()
+            if case let .ask(pc) = ServersOnPCs.match(server, pcs: rows.compactMap(\.known), answer: onPCs.answers[server.id]),
+               let row = rows.first(where: { $0.fingerprint == pc }) {
+                IsThisPC(server: server, pc: pc, name: row.titleWithTag)
+            }
+        }
     }
 }
 
@@ -382,6 +432,7 @@ struct DevicePage: View {
     @ObservedObject private var trust = TrustedPCs.shared
     @ObservedObject private var pages = PCPages.shared
     @ObservedObject private var servers = SavedWebDAVServers.shared
+    @ObservedObject private var onPCs = ServersOnPCs.shared
     @ObservedObject private var ways = WaySwitch.shared
     @ObservedObject private var texts = TextsFromPCs.shared
     @ObservedObject private var outside = AwayOpening.shared
@@ -641,6 +692,10 @@ struct DevicePage: View {
             way(.usb, row, state: row.cable ? "Ready" : "Not plugged in", canSwitch: row.cable)
             way(.wifi, row, state: wifiWords(row), canSwitch: row.atHome && WiFiStatus.shared.isOnWiFi)
             awayLine(row)
+            if let pc = row.fingerprint {
+                let inPanes = devices.serversInPanes()
+                ForEach(devices.servers(devices.rows(bridge: bridge)).on[pc] ?? []) { server($0, pc: pc, isOpen: inPanes.contains($0.id)) }
+            }
         } header: { Text("Connection") } footer: {
             if let trying = ways.trying, trying.pc == row.fingerprint, row.atHome { Text(WaySwitch.tryingWords(trying)) }
             else if let no = ways.no, no.of.pc == row.fingerprint, row.atHome { Text(no.words).foregroundStyle(Seaglass.red) }
@@ -648,6 +703,30 @@ struct DevicePage: View {
             else if let words = linkProblem(row) { Text(words).foregroundStyle(Seaglass.orange).accessibilityIdentifier("usb-wifi-link-status") }
             else if let state = row.fingerprint.flatMap({ setUp.state(of: $0) }) { setUpWords(state, row) }
         }
+    }
+
+    /// Build 87: a share or a server on this PC. It has its own password and opens its own folder.
+    private func server(_ item: SavedServer, pc: String, isOpen: Bool) -> some View {
+        Menu {
+            OpenInPane { devices.open(item.what, in: $0) }
+            Divider()
+            Button("This isn’t on this PC", systemImage: "rectangle.portrait.and.arrow.right") { onPCs.no(item, pc) }
+                .accessibilityIdentifier("device-server-apart")
+        } label: {
+            HStack(spacing: 12) {
+                WayPicture(way: .server(item)).foregroundStyle(isOpen ? Seaglass.green : .secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.wayName).fontWeight(isOpen ? .semibold : .regular).foregroundStyle(Color.primary).multilineTextAlignment(.leading)
+                    Text(isOpen ? "In use now" : "Saved, with its own password").font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.leading)
+                }
+                Spacer(minLength: 4)
+                if isOpen { Image(systemName: "checkmark").foregroundStyle(Seaglass.green).accessibilityHidden(true) }
+                else { Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Seaglass.faint).accessibilityHidden(true) }
+            }
+            .contentShape(Rectangle())
+        }
+        .menuOrder(.fixed)
+        .accessibilityIdentifier("device-server")
     }
 
     private func awayLine(_ row: PCRow) -> some View {

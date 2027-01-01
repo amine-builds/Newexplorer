@@ -1,7 +1,8 @@
 //! Build 85: what this PC tells a paired iPhone about itself (`GET /_nx/v1/device`): maker and model, Windows, processor,
 //! memory, the space on each drive, battery, and how the iPhone is connected. All of it is read without administrator
 //! rights. Never a user name, a serial number, the name of a drive or of a network, or an address. Nothing of it goes into
-//! the log. What can't be read is left out, and the iPhone then shows no line for it.
+//! the log. What can't be read is left out, and the iPhone then shows no line for it. Build 87: also the keys of Windows' own
+//! SSH server, which it shows to everybody who connects, so that the iPhone knows an SFTP server as this PC.
 
 use std::path::Path;
 
@@ -34,6 +35,8 @@ pub struct Read {
     /// The letters of the drive with Windows and of the one with the shared folder.
     pub windows_drive: Option<char>,
     pub shared_drive: Option<char>,
+    /// As `ssh-keygen -l` writes them.
+    pub ssh_keys: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,6 +83,7 @@ pub fn answer(r: &Read, name: &str, link: (&str, Option<u64>), companion: &str, 
     if let Some(mbps) = link.1 { way.insert("mbps".into(), json!(mbps)); }
     out.insert("link".into(), Value::Object(way));
     out.insert("companion".into(), json!(companion));
+    if !r.ssh_keys.is_empty() { out.insert("ssh_keys".into(), json!(r.ssh_keys)); }
     // Build 86: how Away stands, for this one iPhone. Left out by a Companion without a way in from outside.
     if let Some(a) = away { out.insert("away".into(), a); }
     Value::Object(out)
@@ -178,7 +182,30 @@ pub fn this_pc(shared_root: &Path) -> Read {
     r.drives = os::drives();
     r.power = os::power();
     r.shared_drive = letter_of(shared_root);
+    // Not kept: somebody can install the SSH server while the Companion runs.
+    r.ssh_keys = os::ssh_folder().map(|f| ssh_keys(&f)).unwrap_or_default();
     r
+}
+
+/// The fingerprints of the public keys in the folder of Windows' SSH server. The secret ones lie beside them, and nobody reads those here.
+fn ssh_keys(folder: &Path) -> Vec<String> {
+    let Ok(files) = std::fs::read_dir(folder) else { return Vec::new() };
+    let mut out: Vec<String> = files.flatten().filter(|f| {
+        let name = f.file_name().to_string_lossy().to_ascii_lowercase();
+        name.starts_with("ssh_host_") && name.ends_with("_key.pub") && f.metadata().is_ok_and(|m| m.is_file() && m.len() < 16 * 1024)
+    }).take(8).filter_map(|f| print_of(&std::fs::read_to_string(f.path()).ok()?)).collect();
+    out.sort();
+    out
+}
+
+/// "ssh-ed25519 AAAA… comment" to "SHA256:…". The key itself begins with the same word, so anything else is left out.
+fn print_of(line: &str) -> Option<String> {
+    let mut words = line.split_whitespace();
+    let (kind, key) = (words.next()?, crate::crypto::base64_decode(words.next()?)?);
+    let len = u32::from_be_bytes(key.get(..4)?.try_into().ok()?) as usize;
+    if key.get(4..4usize.checked_add(len)?)? != kind.as_bytes() { return None; }
+    let sum = ring::digest::digest(&ring::digest::SHA256, &key);
+    Some(format!("SHA256:{}", crate::crypto::base64_encode(sum.as_ref()).trim_end_matches('=')))
 }
 
 /// Build 86: the battery and the charger now. None: no battery, or Windows doesn't say.
@@ -196,6 +223,7 @@ mod os {
     pub fn fixed() -> Read { Read::default() }
     pub fn drives() -> Vec<Drive> { Vec::new() }
     pub fn power() -> Option<Power> { None }
+    pub fn ssh_folder() -> Option<std::path::PathBuf> { None }
 }
 
 #[cfg(windows)]
@@ -242,6 +270,8 @@ mod os {
             ..Read::default()
         }
     }
+
+    pub fn ssh_folder() -> Option<std::path::PathBuf> { std::env::var_os("ProgramData").map(|d| Path::new(&d).join("ssh")) }
 
     fn memory() -> (u64, u64) {
         #[repr(C)]
@@ -336,6 +366,35 @@ mod tests {
             shared_drive: Some('D'),
             ..Read::default()
         }
+    }
+
+    #[test]
+    fn b87_the_keys_of_the_ssh_server_are_told_as_fingerprints() {
+        let dir = std::env::temp_dir().join(format!("nx87-ssh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = |kind: &str, body: &[u8]| {
+            let mut raw = (kind.len() as u32).to_be_bytes().to_vec();
+            raw.extend(kind.as_bytes());
+            raw.extend(body);
+            crate::crypto::base64_encode(&raw)
+        };
+        let good = key("ssh-ed25519", &[7; 36]);
+        std::fs::write(dir.join("ssh_host_ed25519_key.pub"), format!("ssh-ed25519 {good} nobody@fixture\r\n")).unwrap();
+        // The secret key, a file of another name, and one whose words don't fit its key.
+        std::fs::write(dir.join("ssh_host_ed25519_key"), "secret").unwrap();
+        std::fs::write(dir.join("administrators_authorized_keys.pub"), format!("ssh-ed25519 {good}")).unwrap();
+        std::fs::write(dir.join("ssh_host_rsa_key.pub"), format!("ssh-rsa {good}")).unwrap();
+        std::fs::write(dir.join("ssh_host_ecdsa_key.pub"), "no key").unwrap();
+        let prints = ssh_keys(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        // SHA-256 of the key, as OpenSSH writes it. `testB87AnSFTPServerIsThePCWhoseKeyItShows` has the same key.
+        assert_eq!(prints, ["SHA256:Xwf1F1twb7OWkX0RHLAYcOHheyzkRKOixNua4jB32k0"]);
+        assert!(ssh_keys(&dir).is_empty(), "no SSH server");
+
+        let none = answer(&laptop(), "Office-PC", ("wifi", None), "2.0.87", None);
+        assert!(none.get("ssh_keys").is_none(), "{none}");
+        let told = answer(&Read { ssh_keys: prints.clone(), ..laptop() }, "Office-PC", ("wifi", None), "2.0.87", None);
+        assert_eq!(told["ssh_keys"], json!(prints));
     }
 
     #[test]

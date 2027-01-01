@@ -118,7 +118,7 @@ enum DebugScreens {
     static let pcName = "Workshop PC with a long name"
     static let fingerprint = String(repeating: "4F9A27C1", count: 8)
 
-    /// Two trusted PCs, one that isn't trusted, two shares, two SFTP servers and a WebDAV server.
+    /// Two trusted PCs, one that isn't trusted, two shares, two SFTP servers (one is on the first PC, by its key) and a WebDAV server.
     private static func saveServers() {
         let defaults = UserDefaults.standard
         let pins = [fingerprint, String(repeating: "8B03DE56", count: 8), String(repeating: "17A4C0F2", count: 8)]
@@ -134,9 +134,10 @@ enum DebugScreens {
         let trusted = [PCTrustRecord(fingerprint: pins[0], name: names[0], pairingID: "", state: .trusted),
                        PCTrustRecord(fingerprint: pins[1], name: names[1], pairingID: "", state: .trusted, disconnected: true)]
         defaults.set(try? JSONEncoder().encode(trusted), forKey: TrustedPCs.listKey)
+        let onPC = "SHA256:k1Wm8sQe5tZr2yUb7iOp4aSd9fGh3jKl6zXc0vBnM1Q"
         let details = PCDetails(Data("""
             {"kind": "laptop", "maker": "Example", "model": "Workbook 16 with a long model name", "os": "Windows 11 Pro", "os_version": "25H2",
-             "processor": "Example Core 7", "memory_gb": 16, "battery": {"percent": 87, "charging": true, "plugged": true}, "companion": "2.0.85",
+             "processor": "Example Core 7", "ssh_keys": ["\(onPC)"], "memory_gb": 16, "battery": {"percent": 87, "charging": true, "plugged": true}, "companion": "2.0.85",
              "drives": [{"letter": "C", "free": 212000000000, "total": 512000000000, "windows": true, "shared": true},
                         {"letter": "D", "free": 1400000000000, "total": 2000000000000}]}
             """.utf8))
@@ -149,7 +150,7 @@ enum DebugScreens {
         let sftp = [SavedSFTPServer(host: "printer.example.com", port: 22, user: "maker", authKind: .password,
                                     hostPublicKey: "", fingerprint: seal),
                     SavedSFTPServer(host: "backup.example.com", port: 2222, user: "archive", authKind: .privateKey,
-                                    hostPublicKey: "", fingerprint: seal)]
+                                    hostPublicKey: "", fingerprint: onPC)]
         defaults.set(try? JSONEncoder().encode(sftp), forKey: SavedSFTPServers.storeKey)
     }
 

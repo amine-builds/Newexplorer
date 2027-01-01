@@ -112,6 +112,29 @@ Tests: `Tests/Build87NameTests.swift`, changed `NameExistsTests.swift` (`testWha
 
 Tests: `Tests/Build87SmallTests.swift`, changed `SlideRowTests.swift`, `UnpackTouchTests.swift`, `LocationChoiceTests.swift` and `ScreenTourTests.swift` (they look for the buttons of the bar), `Scripts/test_transfer_rows79.cjs`.
 
+### One PC is one device
+
+**Problem.** One PC stood in **My devices** up to three times: as the PC, as an SMB share and as an SFTP server. The sign at the top changed only between the cable and Wi-Fi.
+
+**Cause.** The app keeps four lists (PCs, shares, SFTP servers, WebDAV servers), and nothing knew that an entry of one list stands on a PC of another.
+
+| What | Where | How |
+| --- | --- | --- |
+| Which server is on which PC | `App/ServersOnPCs.swift` (`match`, `sort`) | A list of its own, `serversOnPCs.v1`: for each saved server the yes, with what the server showed then, and each no. The four lists stay as they are, so passwords, keys, shares and favorites can't get lost by it. |
+| Certain, without a question | `match` | An SFTP server whose key the PC itself names, and a WebDAV server with the PC's own certificate. Two PCs with the same keys (one copy of Windows) aren't certain. |
+| The PC names its keys | `Companion/src/device.rs` (`ssh_keys`), `App/DeviceDetails.swift` (`sshKeys`) | The public keys in `ProgramData\ssh`, as fingerprints, in the answer that only a trusted iPhone gets. An older Companion names none, and then the app asks. |
+| The question "Is this …?" | `IsThisPC` in `App/MyDevicesPages.swift` | Only when the address or a name is the same. It stands under the row in **Other servers**, and in the pane that has this server open, so a new connection asks there too. One answer ends both. |
+| A wrong one | the page of the PC, the row of the server | **This isn't on this PC**. Nobody asks about these two again. In **Other servers** a row has **This is one of my PCs** for the other way round. |
+| Another device behind the same address | `Answer.key` | With another key or certificate the yes ends, and the app asks again. |
+| The sign at the top | `App/ConnectionIndicator.swift` (`ConnectionBubbleView`), `PCRow.ways` | A tap shows all ways to the PC. A grey one isn't there now. SMB, SFTP and WebDAV ask for the pane, as on the page. A tap on half of the sign no longer changes over at once. |
+| The open folder stays | `AwayOpening.open`, `Location.folder(for:)` | Cable and Wi-Fi did that already. Away goes to the panes that have a folder of this PC open, and keeps it. |
+
+**What can't be certain.** SMB shows nothing that only one PC has, so a share always asks once. The same for a WebDAV server with a certificate of its own.
+
+**For the next one.** `match` is pure and has all rules. Never add a name or an address to what is certain. A server whose PC is no longer in the list stands under **Other servers** again, and it goes back when the same PC is added again. A share that may be on a PC stays out of the menu of places until the question is answered, as before Build 87. The servers on a PC stand on its page and behind the sign, not in the menu of places.
+
+Tests: `Tests/Build87DevicesTests.swift`, `b87_the_keys_of_the_ssh_server_are_told_as_fingerprints` in `Companion/src/device.rs`. Not tested: a real SSH server of Windows (whether its public keys can be read without administrator rights there), the bubble and the question on an iPhone.
+
 ### Known issues of Build 86 that are repaired here
 
 | Problem | Cause | Now |
@@ -416,7 +439,7 @@ Both reviews read `381afaa` and stopped it. Each point was there. The tests name
 | **Open files** on the page of a PC closed the page and opened nothing. The same for the short menu and **Other servers**. | When the page was rebuilt, no pane listened any more. The function that opens the choice was still there and nobody called it. The test had a listener of its own, so it was green. | `App/Browser.swift`, `App/MyDevicesPages.swift` (`HearsMyDevices`): each pane listens for its own letter. | `UITests/MyDevicesTouchTests.swift` taps the real buttons and looks at both panes. `Tests/MyDevicesTests.swift` puts two real panes on the screen. |
 | **Remove this PC** promised that the PC is told, and deleted the key that it is told with. A trusted PC that was away had no **Revoke trust**. | The record and the key went one line after the request. | `App/MyDevices.swift` (`PCRow.ending`): a trusted PC, here or away, has **Revoke trust**. Only then it can be removed, and the question says when it hasn't been told yet. **Forget** in **Add a PC** follows the same rule. | `testB85TrustIsEndedFirstAndThenThePCIsRemoved` |
 | **Connect** to a second PC cut off what the first one was copying over Wi-Fi. | The Wi-Fi link goes to one PC, and it was turned to the new one at once. | `App/USBBridge.swift` (`refreshWiFiLink`), `App/MyDevices.swift` (`LinkTurn`): the link stays until the copy has ended, and then it goes to the second PC by itself. Its page says so. Revoking or disconnecting the first PC still ends it at once. | `testB85TheLinkStaysWhileItsPCCopies`, `testB85TheLinkGoesToTheSecondPCAfterTheCopy` |
-| After a change to Wi-Fi the signs of the cable and of Wi-Fi were both green, and the way back couldn't be tapped. | The chosen Wi-Fi was marked beside what was in use. | `App/ConnectionIndicator.swift`: it is marked only when nothing else is in use, and `otherWay` gives the way back in every case. | `testAChosenWiFiIsMarkedWhileTheCableIsIn` (changed), `testB85TheWayBackIsAlwaysThere` |
+| After a change to Wi-Fi the signs of the cable and of Wi-Fi were both green, and the way back couldn't be tapped. | The chosen Wi-Fi was marked beside what was in use. | `App/ConnectionIndicator.swift`: it is marked only when nothing else is in use, and `otherWay` (gone since Build 87) gives the way back in every case. | `testAChosenWiFiIsMarkedWhileTheCableIsIn` (changed), `testB85TheWayBackIsAlwaysThere` |
 | After **Connect** without a cable, a cable that was plugged in later wasn't used by itself. | Connect was kept as a choice for Wi-Fi. | `App/WaySwitch.swift`: only a change with the cable in is a choice. | `testB85ConnectWithoutACableDoesNotKeepWiFi` |
 | The window changed over to a Wi-Fi that had just gone. | An iPhone counts as here for 12 seconds after its last connection. | `Companion/src/usb_bridge.rs` (`answers_over_wifi`): it has to answer over Wi-Fi first. When Wi-Fi goes later, the cable is back after 3 seconds. | `b85_wifi_stays_chosen_while_the_cable_is_in` (changed) |
 | The page of one PC showed the copies of the others, and its **Cancel** ended them. | A report of a copy doesn't say which PC it comes from. | `App/USBBridge.swift` (`caller`): the server knows it from the key. A copy stands on the page of its PC. One that came with the PIN stands on no page, because its PC isn't known. The bars on the main screen show all, as before. | `testB85ACopyStandsOnThePageOfItsPC`, `testB85ACopyIsKnownByThePCItCameFrom` |

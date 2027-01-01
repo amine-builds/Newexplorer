@@ -595,6 +595,7 @@ final class SavedWebDAVServers: ObservableObject {
         for old in all where old.id != server.id && TrustedPCs.fingerprint(of: old) == pin
             && URL(string: old.urlString)?.path == URL(string: server.urlString)?.path {
             if USBSettings.shared.wifiLinkServerID == old.id { USBSettings.shared.wifiLinkServerID = server.id }
+            ServersOnPCs.shared.moved(from: SavedServer.id(old), to: SavedServer.id(server))
             forget(old)
             for (k, v) in replacedIDs where v == old.id { replacedIDs[k] = server.id }
             replacedIDs[old.id] = server.id
@@ -615,6 +616,7 @@ final class SavedWebDAVServers: ObservableObject {
         replacedIDs = replacedIDs.filter { $0.value != server.id }
         NXRouteSpeeds.shared.forget(peerID: server.pinnedCertSHA256)
         persist()
+        ServersOnPCs.shared.forgot(SavedServer.id(server))
     }
 
     func match(_ session: WebDAVSession) -> SavedWebDAVServer? {

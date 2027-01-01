@@ -173,7 +173,7 @@ Open the location menu in each pane and choose a source and destination. Select 
 
 - Each pane shows its full address, for example `On My iPhone/Downloads/Documents`, `MSI/shared` or `Photos/Others`. Tap any part to go back to it. ↑ opens the parent folder.
 - The bordered icon before the address opens the location menu:
-  - At the top: **On My iPhone**, **iCloud Drive** and **Open Photos**. From 1.0.58 a **PC** section follows with your saved PCs, **My devices** (before Build 85: PC Connection) and **Add a PC**, then **Other connections** with **Network share (SMB)**, **SFTP / SSH**, **WebDAV server** and their saved items.
+  - At the top: **On My iPhone**, **iCloud Drive** and **Open Photos**. From 1.0.58 a **PC** section follows with your saved PCs, **My devices** (before Build 85: PC Connection) and **Add a PC**, then **Other connections** with **Network share (SMB)**, **SFTP / SSH**, **WebDAV server** and their saved items. From 2.0.87 a server on one of your PCs stands on the page of that PC in **My devices** instead.
   - Below a divider: **App files**, **Reopen** *(the pane's last Files folder)*, **Open a folder in this pane** and **Browse Files locations**.
   - Then your saved Windows shares, saved SFTP servers and saved WebDAV / Companion servers.
 

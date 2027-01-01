@@ -199,15 +199,6 @@ enum ConnectionIndicator {
         return active
     }
 
-    /// Build 85: the way that a tap on its sign changes over to, when the same PC is there both ways. After a choice by hand it is always the
-    /// way back, also while something still uses it.
-    static func otherWay(routes: [ConnectionRoute], active: Set<ConnectionRoute>, wantsWiFi: Bool) -> ConnectionRoute? {
-        guard routes.contains(.usb), routes.contains(.companionWiFi) else { return nil }
-        if wantsWiFi { return .usb }
-        let unused = [ConnectionRoute.usb, .companionWiFi].filter { !active.contains($0) }
-        return unused.count == 1 ? unused[0] : .companionWiFi
-    }
-
     /// Build 83 (section 4, rule 2): exact pill geometry from ICON-connections.png.
     static func multiSlotGeometry(count: Int, side: CGFloat = 36) -> (slotWidth: CGFloat, slotHeight: CGFloat, iconSize: CGFloat, edge: CGFloat, spacing: CGFloat) {
         let scale = side / 36
@@ -318,9 +309,10 @@ enum ConnectionIndicator {
     }
 
     /// `offline`: a saved PC and when it was here last, for when nothing is connected. `awayUntil`: until when each PC stays open that is in
-    /// use from outside, by its name in `details`. `waiting`: a PC that the Wi-Fi link goes to after another PC's copy.
+    /// use from outside, by its name in `details`. `waiting`: a PC that the Wi-Fi link goes to after another PC's copy. `listed`: the PCs whose
+    /// ways stand below as rows, so the words leave them out (Build 87).
     static func bubble(_ details: [Detail], trying: WaySwitch.Try? = nil, no: WaySwitch.No? = nil, waiting: WaySwitch.No? = nil, cableOnly: Bool = false, browsing: Bool = false,
-                       offline: (name: String, seen: Date?)? = nil, awayUntil: [String: Date] = [:], now: Date = Date()) -> Bubble {
+                       offline: (name: String, seen: Date?)? = nil, awayUntil: [String: Date] = [:], listed: Set<String> = [], now: Date = Date()) -> Bubble {
         if let trying { return Bubble(title: WaySwitch.tryingTitle(trying), lines: WaySwitch.stays(trying).map { [$0 + " until it works."] } ?? []) }
         if let no { return Bubble(title: WaySwitch.noTitle(no.of), lines: [WaySwitch.underTitle(no)], failed: true) }
         if details.isEmpty {
@@ -345,8 +337,9 @@ enum ConnectionIndicator {
             if let until = awayUntil[name], all.contains(where: { $0.route == .away }) { parts.append(until == Away.always ? "Open." : "Open until " + Away.time(until, now: now) + ".") }
             return parts.joined(separator: " ")
         }
-        var bubble = names.count == 1 ? Bubble(title: names[0], lines: [words(names[0])])
-            : Bubble(title: "Connected", lines: names.map { $0 + ": " + words($0) })
+        let others = names.filter { !listed.contains($0) }
+        var bubble = names.count == 1 ? Bubble(title: names[0], lines: others.map(words))
+            : Bubble(title: "Connected", lines: others.map { $0 + ": " + words($0) })
         if browsing { bubble.lines.append("The PC is browsing this iPhone now.") }
         if let waiting { bubble.lines.append(waiting.words) }
         return bubble
@@ -483,8 +476,7 @@ private struct MarkedWay: ViewModifier {
 }
 
 /// Build 76 (NX076-08) & Build 83 (section 4): the sign at the top of the screen. Keeps a >= 44 pt tap height and identifier
-/// "connection-status". Build 85: a tap opens no page any more, only a bubble with a few words. A tap on the way of the same PC that isn't in
-/// use changes over to it.
+/// "connection-status". Build 85: a tap opens no page any more, only a bubble. Build 87: it shows all ways to the PC, and a tap chooses one.
 struct ConnectionIndicatorButton: View {
     let routes: [ConnectionRoute]
     var activeRoutes: Set<ConnectionRoute> = []
@@ -493,22 +485,19 @@ struct ConnectionIndicatorButton: View {
     let wifiPC: String?
     var cableOnly = false
     var panePeers: [(ConnectionRoute, String)] = []
-    /// The certificate of the PC that is there over the cable and over Wi-Fi.
-    var bothWays: String?
+    /// Build 87: the PCs whose ways are shown, and which saved server is on which PC.
+    var pcs: [PCRow] = []
+    var servers = ServersOnPCs.Sorted()
     var offline: (name: String, seen: Date?)?
     /// Build 86: how long each PC that is in use from outside stays open, by its name.
     var awayUntil: [String: Date] = [:]
 
     @ObservedObject private var ways = WaySwitch.shared
+    @ObservedObject private var outside = AwayOpening.shared
     @State private var showing = false
 
     private var marks: [ConnectionRoute: ConnectionIndicator.Mark] { ConnectionIndicator.marks(trying: ways.trying, no: ways.no) }
     private var shown: [ConnectionRoute] { Array(Set(routes).union(marks.keys)).sorted() }
-    /// The way that a tap would change over to.
-    private var other: ConnectionRoute? {
-        guard let bothWays, ways.trying == nil else { return nil }
-        return ConnectionIndicator.otherWay(routes: routes, active: activeRoutes, wantsWiFi: ChosenWay.shared.wantsWiFi(bothWays))
-    }
 
     var body: some View {
         Button { showing = true } label: {
@@ -521,60 +510,143 @@ struct ConnectionIndicatorButton: View {
         .fixedSize(horizontal: true, vertical: false)
         .accessibilityLabel(ConnectionIndicator.label(routes, active: activeRoutes, usbPeer: usbPeer, wifiPC: wifiPC, pcBrowsing: pcBrowsing,
                                                       cableOnly: cableOnly))
-        .accessibilityHint("Says how your PC is connected")
+        .accessibilityHint("Shows the ways to your PC")
         .accessibilityIdentifier("connection-status")
-        .overlay(alignment: .leading) { if let other { change(to: other) } }
         .popover(isPresented: $showing, arrowEdge: .top) {
-            ConnectionBubbleView(bubble: bubble).presentationCompactAdaptation(.popover)
+            ConnectionBubbleView(bubble: bubble, pcs: lists, waits: ways.trying != nil || outside.opening != nil, choose: choose, open: open)
+                .presentationCompactAdaptation(.popover)
         }
         .onChange(of: ways.switched) { _, _ in showing = false }
     }
 
     private var bubble: ConnectionIndicator.Bubble {
         ConnectionIndicator.bubble(ConnectionIndicator.details(routes, active: activeRoutes, usbPeer: usbPeer, wifiPC: wifiPC, panePeers: panePeers),
-                                   trying: ways.trying, no: ways.no, waiting: ways.waiting, cableOnly: cableOnly, browsing: pcBrowsing, offline: offline, awayUntil: awayUntil)
+                                   trying: ways.trying, no: ways.no, waiting: ways.waiting, cableOnly: cableOnly, browsing: pcBrowsing, offline: offline, awayUntil: awayUntil, listed: Set(pcs.map(\.titleWithTag)))
     }
 
-    /// A place of its own over the sign of that way.
-    private func change(to route: ConnectionRoute) -> some View {
-        let slot = ConnectionIndicator.multiSlotGeometry(count: shown.count)
-        let at = CGFloat(shown.firstIndex(of: route) ?? 0)
-        return Button {
-            guard let bothWays else { return }
-            showing = true
-            Task { await ways.choose(.init(pc: bothWays, link: route == .usb ? CompanionLink.usb : .wifi, otherStays: true)) }
-        } label: {
-            Color.clear.frame(width: slot.slotWidth + slot.spacing, height: 44).contentShape(Rectangle())
+    /// While a way is tried, the words say it alone.
+    private var lists: [ConnectionBubbleView.PC] {
+        guard ways.trying == nil else { return [] }
+        let inPanes = MyDevices.shared.serversInPanes(), onWiFi = WiFiStatus.shared.isOnWiFi
+        return pcs.map { pc in .init(row: pc, ways: pc.ways(servers: pc.fingerprint.flatMap { servers.on[$0] } ?? [], open: inPanes, onWiFi: onWiFi)) }
+    }
+
+    /// Cable and Wi-Fi: the words in the bubble go on, and it closes when it has worked. Away asks for Face ID, and what goes wrong there stands
+    /// on the page of the PC.
+    private func choose(_ link: CompanionLink, _ row: PCRow) {
+        guard let pc = row.fingerprint else { return }
+        if link != .away {
+            Task { await ways.choose(.init(pc: pc, link: link, otherStays: true)) }
+            return
         }
-        .buttonStyle(.plain)
-        .offset(x: slot.edge + at * (slot.slotWidth + slot.spacing))
-        .accessibilityLabel(route == .usb ? "Switch to the cable" : "Switch to Wi-Fi")
-        .accessibilityIdentifier("connection-switch-" + (route == .usb ? "usb" : "wifi"))
+        showing = false
+        Task {
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            if case .no = await outside.open(row) { MyDevices.shared.page = .init(id: row.id) }
+        }
+    }
+
+    private func open(_ server: SavedServer, in pane: String) {
+        showing = false
+        MyDevices.shared.open(server.what, in: pane, afterBubble: true)
     }
 }
 
 /// A few words, as wide as they need, and as high as they are at that width. With very large text on a small screen they can be scrolled.
 struct ConnectionBubbleView: View {
+    struct PC: Identifiable { let row: PCRow; let ways: [PCRow.Way]; var id: String { row.id } }
     let bubble: ConnectionIndicator.Bubble
+    /// Build 87: below the words, all ways to each PC.
+    var pcs: [PC] = []
+    var waits = false
+    var choose: (CompanionLink, PCRow) -> Void = { _, _ in }
+    var open: (SavedServer, String) -> Void = { _, _ in }
 
     var body: some View {
         ViewThatFits(in: .vertical) {
             words
             ScrollView { words }
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: pcs.isEmpty ? .combine : .contain)
         .accessibilityIdentifier("connection-bubble")
     }
 
     private var words: some View {
-        AsWideAsNeeded(from: 180, to: 300) {
+        AsWideAsNeeded(from: pcs.isEmpty ? 180 : 250, to: 300) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(bubble.title).font(.headline).foregroundStyle(bubble.failed ? Seaglass.red : .primary)
                 ForEach(bubble.lines, id: \.self) { Text($0).font(.subheadline).foregroundStyle(.secondary) }
+                ForEach(pcs) { pc in
+                    if pc.row.titleWithTag != bubble.title { Text(pc.row.titleWithTag).font(.subheadline.weight(.semibold)).padding(.top, 8) }
+                    ForEach(pc.ways) { way($0, of: pc.row) }
+                }
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+    }
+
+    @ViewBuilder private func way(_ way: PCRow.Way, of row: PCRow) -> some View {
+        switch way.what {
+        case let .link(link):
+            if way.canChoose {
+                Button { choose(link, row) } label: { WayLine(way: way) }
+                    .buttonStyle(.plain)
+                    .disabled(waits)
+                    .accessibilityIdentifier("way-" + link.rawValue)
+            } else {
+                WayLine(way: way).accessibilityElement(children: .combine).accessibilityIdentifier("way-" + link.rawValue)
+            }
+        case let .server(server):
+            Menu { OpenInPane { open(server, $0) } } label: { WayLine(way: way) }
+                .menuOrder(.fixed)
+                .disabled(!way.canChoose)
+                .accessibilityIdentifier("way-server")
+        }
+    }
+}
+
+/// Build 87: one way to a PC in the bubble. Green with a tick is the one in use, and a grey one isn't there now.
+private struct WayLine: View {
+    let way: PCRow.Way
+
+    var body: some View {
+        HStack(spacing: 12) {
+            WayPicture(way: way.what).foregroundStyle(way.inUse ? Seaglass.green : way.canChoose ? Seaglass.accent : Color.secondary)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(way.title).fontWeight(way.inUse ? .semibold : .regular).foregroundStyle(way.inUse || way.canChoose ? Color.primary : Color.secondary)
+                Text(way.line).font(.footnote).foregroundStyle(.secondary)
+            }
+            .multilineTextAlignment(.leading)
+            Spacer(minLength: 4)
+            if way.inUse { Image(systemName: "checkmark").foregroundStyle(Seaglass.green).accessibilityHidden(true) }
+        }
+        .opacity(way.inUse || way.canChoose ? 1 : 0.6)
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+    }
+}
+
+/// The picture of a way, as in the sign.
+struct WayPicture: View {
+    let way: PCRow.Way.What
+
+    var body: some View {
+        Group {
+            if let asset { Image(asset).renderingMode(.template).resizable().scaledToFit() } else { Image(systemName: "globe") }
+        }
+        .frame(width: 28, height: 24)
+        .accessibilityHidden(true)
+    }
+
+    /// A WebDAV server has none of its own.
+    private var asset: String? {
+        switch way {
+        case let .link(link): return ConnectionIndicator.route(companionLink: link).asset
+        case .server(.share): return ConnectionRoute.smb.asset
+        case .server(.sftp): return ConnectionRoute.sftp.asset
+        case .server(.webdav): return nil
+        }
     }
 }
 

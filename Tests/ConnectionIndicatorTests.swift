@@ -236,18 +236,6 @@ final class ConnectionIndicatorTests: XCTestCase {
                        "both really are in use")
     }
 
-    /// Build 85: after a change to Wi-Fi the way back is always there, also while something still uses the cable or both ways.
-    func testB85TheWayBackIsAlwaysThere() {
-        let both: [ConnectionRoute] = [.usb, .companionWiFi]
-        for active in [[.companionWiFi], [.usb], both, [.smb], []] as [[ConnectionRoute]] {
-            XCTAssertEqual(ConnectionIndicator.otherWay(routes: both + [.smb], active: Set(active), wantsWiFi: true), .usb, "\(active)")
-        }
-        XCTAssertEqual(ConnectionIndicator.otherWay(routes: both, active: [.usb], wantsWiFi: false), .companionWiFi)
-        XCTAssertEqual(ConnectionIndicator.otherWay(routes: both, active: [.companionWiFi], wantsWiFi: false), .usb)
-        XCTAssertEqual(ConnectionIndicator.otherWay(routes: both + [.smb], active: [.smb], wantsWiFi: false), .companionWiFi, "the cable is next anyway")
-        XCTAssertNil(ConnectionIndicator.otherWay(routes: [.usb, .smb], active: [.usb], wantsWiFi: true))
-    }
-
     /// Build 85: the bubble under the sign has a few words: the device, the way in use, and what else is ready.
     func testTheBubbleSaysTheDeviceAndItsWays() {
         func bubble(_ routes: [ConnectionRoute], active: Set<ConnectionRoute>, panes: [(ConnectionRoute, String)] = [], browsing: Bool = false) -> ConnectionIndicator.Bubble {

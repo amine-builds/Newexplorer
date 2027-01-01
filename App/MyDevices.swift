@@ -217,10 +217,20 @@ final class MyDevices: ObservableObject {
     var panesAway: () -> Set<String> = { [] }
     /// Also those that don't answer now.
     var foldersOutside: () -> Set<String> = { [] }
+    /// Build 87: the saved servers that a pane has open, by `SavedServer.id`.
+    var serversInPanes: () -> Set<String> = { [] }
+    /// The panes on the screen that have a folder of this PC open, and the PC's own number of that folder's place.
+    var foldersOf: (String) -> [(pane: String, place: String?)] = { _ in [] }
 
-    /// Closes the pages, then the pane opens it with its own questions (a password, for example).
-    func open(_ what: Opening.What, in pane: String) {
-        let hadPage = page != nil
+    /// Build 87: which saved server is on which PC of the list.
+    func servers(_ rows: [PCRow]) -> ServersOnPCs.Sorted {
+        ServersOnPCs.sort(SavedServer.all, pcs: rows.compactMap(\.known), answers: ServersOnPCs.shared.answers)
+    }
+
+    /// Closes the pages, then the pane opens it with its own questions (a password, for example). `afterBubble`: it was chosen in the bubble
+    /// under the sign, which closes first too.
+    func open(_ what: Opening.What, in pane: String, afterBubble: Bool = false) {
+        let hadPage = page != nil || afterBubble
         page = nil
         panel = false
         Task {
@@ -281,6 +291,26 @@ final class MyDevices: ObservableObject {
         guard let pc = CompanionPeer.normalized(pc) else { return }
         if link == .away { (trust ?? .shared).outside(no, of: pc) }
         objectWillChange.send()
+    }
+}
+
+extension SavedServer {
+    var what: MyDevices.Opening.What {
+        switch self {
+        case let .share(one): return .share(one)
+        case let .sftp(one): return .sftp(one)
+        case let .webdav(one): return .webdav(one)
+        }
+    }
+}
+
+extension Location {
+    /// The folder that is open here, for a new way to the same place of the same PC. Else the first one.
+    func folder(for session: WebDAVSession) -> String {
+        guard case let .webdav(old, path) = self, CompanionPeer.same(old.capabilities.peerID, pinned: session.capabilities.peerID),
+              (old.capabilities.placeID ?? PCPlace.shared) == (session.capabilities.placeID ?? PCPlace.shared),
+              WebDAVSession.samePath(old.basePath, session.basePath) else { return "/" }
+        return path
     }
 }
 
@@ -462,7 +492,8 @@ final class AwayOpening: ObservableObject {
     /// The PC that is being opened, by certificate.
     @Published private(set) var opening: String?
     @Published private(set) var problem: AwayProblem?
-    private var session: WebDAVSession?
+    /// By the pane that they are for. `keeps`: the folder that is open there stays.
+    private var sessions: [String: (session: WebDAVSession, keeps: Bool)] = [:]
     /// The pane of a try that went wrong, by certificate. "Try again" opens it there.
     private var panes: [String: String] = [:]
     /// From the tap on, also while Face ID is asked. `opening` begins after the yes, for the words on the page.
@@ -471,13 +502,16 @@ final class AwayOpening: ObservableObject {
 
     init(lock: AwayLock = .shared) { self.lock = lock }
 
-    /// Without a `pane`: pane A, or the one of the last try. Build 86: with the words when it didn't work, for a pane that offers it itself.
+    /// Without a `pane`: the one of the last try, or else each one that has a folder of this PC open, and that folder stays open (Build 87), or
+    /// else pane A. Build 86: with the words when it didn't work, for a pane that offers it itself.
     @discardableResult
     func open(_ row: PCRow, pane: String? = nil, place: String? = nil) async -> BestWay.AwayEnd {
         guard !isBusy, let server = row.server, let pc = row.fingerprint else { return .stopped }
         isBusy = true
         defer { isBusy = false }
-        let pane = pane ?? panes[pc] ?? "A"
+        let folders = pane == nil ? MyDevices.shared.foldersOf(pc) : []
+        let pane = pane ?? panes[pc] ?? folders.first?.pane ?? "A"
+        let folder = folders.first { $0.pane == pane }
         panes[pc] = pane
         problem = nil
         let began = ProcessInfo.processInfo.systemUptime
@@ -485,7 +519,7 @@ final class AwayOpening: ObservableObject {
             try await lock.open(byHand: true)
             opening = pc
             defer { opening = nil }
-            let session = try await AwayWay.open(server, place: place)
+            let session = try await AwayWay.open(server, place: place ?? folder?.place)
             NXStep.ended(.connect, at: .pc(.away), began: began)
             panes[pc] = nil
             TrustedPCs.shared.answersAgain(pc)
@@ -494,8 +528,13 @@ final class AwayOpening: ObservableObject {
                 PCPages.shared.took(details, of: pc)
                 TrustedPCs.shared.heard(details.away, of: pc)
             }
-            self.session = session
+            sessions[pane] = (session, folder != nil)
             MyDevices.shared.open(.away(server), in: pane)
+            for other in folders where other.pane != pane {
+                guard let more = try? await AwayWay.open(server, place: other.place) else { break }
+                sessions[other.pane] = (more, true)
+                MyDevices.shared.open(.away(server), in: other.pane)
+            }
             return .open
         } catch {
             let words = NXProblem.text(error, doing: .connect, at: .pc(.away))
@@ -508,11 +547,8 @@ final class AwayOpening: ObservableObject {
         }
     }
 
-    /// The pane takes the connection.
-    func take() -> WebDAVSession? {
-        defer { session = nil }
-        return session
-    }
+    /// The pane takes its connection.
+    func take(_ pane: String) -> (session: WebDAVSession, keeps: Bool)? { sessions.removeValue(forKey: pane) }
     func seen() { problem = nil }
 }
 

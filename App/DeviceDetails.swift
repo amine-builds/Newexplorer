@@ -44,11 +44,13 @@ struct PCDetails: Codable, Equatable, Sendable {
     var link: String?
     var mbps: Int?
     var companion: String?
+    /// Build 87: the keys that the SSH server of Windows shows to everybody who connects, as fingerprints. So an SFTP server is known as this PC.
+    var sshKeys: [String]?
     /// Build 86: goes to the trusted PC (`TrustedPCs.heard`) and isn't written down here, because an address may be in it.
     var away: PCAway?
 
     private enum CodingKeys: String, CodingKey {
-        case laptop, maker, model, os, osVersion, processor, memoryGB, drives, battery, link, mbps, companion
+        case laptop, maker, model, os, osVersion, processor, memoryGB, drives, battery, link, mbps, companion, sshKeys
     }
 
     /// The whole answer is small. A longer one isn't read.
@@ -65,6 +67,7 @@ struct PCDetails: Codable, Equatable, Sendable {
         memoryGB = Self.number(o["memory_gb"], 1...4096).map(Int.init)
         companion = Self.text(o["companion"], 32)
         away = PCAway(o["away"])
+        sshKeys = (o["ssh_keys"] as? [Any])?.prefix(8).compactMap { Self.text($0, 60) }.filter { $0.hasPrefix("SHA256:") }
         var seen = Set<String>()
         for d in (o["drives"] as? [[String: Any]] ?? []).prefix(26) {
             guard let letter = d["letter"] as? String, letter.count == 1, letter.allSatisfy({ $0.isASCII && $0.isUppercase }),

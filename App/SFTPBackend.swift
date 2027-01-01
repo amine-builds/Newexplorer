@@ -205,6 +205,7 @@ final class SavedSFTPServers: ObservableObject {
         secrets.remove(account: server.id + ".passphrase")
         all.removeAll { $0.id == server.id }
         persist()
+        ServersOnPCs.shared.forgot(SavedServer.id(server))
     }
 
     /// The person trusts the server's new key. Its saved password or private key stays as it is.

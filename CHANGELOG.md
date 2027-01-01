@@ -25,6 +25,9 @@ Development build. Paired device testing is pending. Both the iPhone app and the
 - **Compare & Sync** says **A** and **B** with the name of the folder.
 - In the app's Settings, logs, the report and **Clear temporary transfer files** stand together under **Help**.
 - When a copy in the Companion ends, it says for example "8 copied, 2 skipped", with **Show in folder**.
+- One PC is one device. An SMB share, an SFTP server or a WebDAV server on one of your PCs stands on the page of that PC in **My devices**, beside Cable, Wi-Fi and Away. When the app isn't certain, it asks once: "Is this …?". A wrong one can be taken apart there.
+- A tap on the sign at the top shows all ways to your PC, and a tap on one chooses it. A way that isn't there now is grey.
+- A row under **Other servers** has a short name.
 - **Always** after a restart while another program still has the port: the Companion says that Away waits for its port, and **Close now** ends that.
 - Replacing, renaming, moving and deleting from outside is one switch for each device. It is off at first, and it never allows more than at home.
 

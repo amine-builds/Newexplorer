@@ -59,6 +59,7 @@ final class SavedShares: ObservableObject {
         if share.legacyID != share.id { KeychainStore.windowsShares.remove(account: share.legacyID) }
         all.removeAll { $0.id == share.id }
         persist()
+        ServersOnPCs.shared.forgot(SavedServer.id(share))
     }
     func match(_ server: Share) -> SavedShare? {
         all.first {

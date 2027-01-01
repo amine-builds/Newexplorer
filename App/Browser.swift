@@ -1340,9 +1340,22 @@ struct ExplorerView: View {
         return Set(openCompanionSessions().filter { $0.activeLink == .away }.compactMap { CompanionPeer.normalized($0.capabilities.peerID) })
     }
 
+    /// Build 87: the saved servers that a pane has open.
+    private func serversInPanes() -> Set<String> {
+        Set(([first, second] + tabs.entries.map(\.pane)).compactMap { SavedServer.of($0.location)?.id })
+    }
+    /// The panes on the screen that have a folder of this PC open. A way from outside goes to them, and their folder stays open.
+    private func foldersOf(_ pc: String) -> [(pane: String, place: String?)] {
+        visiblePanes().compactMap { pane -> (pane: String, place: String?)? in
+            guard case let .webdav(session, _) = pane.location, session.capabilities.isCompanion,
+                  CompanionPeer.same(session.capabilities.peerID, pinned: pc) else { return nil }
+            return (pane.label, session.capabilities.placeID.flatMap { $0 == PCPlace.shared ? nil : $0 })
+        }
+    }
+
     /// Build 76 (NX076-08): the device each open pane reaches, for the connection details. Only reads.
     /// Build 86: a PC outside is named as in My devices, so that two with the same name are two.
-    private func connectionPanePeers(_ pcs: [PCRow]) -> [(ConnectionRoute, String)] {
+    private func connectionPanePeers(_ pcs: [PCRow], _ servers: ServersOnPCs.Sorted) -> [(ConnectionRoute, String)] {
         _ = routeRevision
         let usbReady = usbBridge.usbOutboundReady
         let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
@@ -1350,6 +1363,9 @@ struct ExplorerView: View {
             guard let route = wayOf(pane, usbReady: usbReady), let name = ConnectionIndicator.peer(for: pane.location) else { return nil }
             if route == .away, case let .webdav(session, _) = pane.location,
                let pc = pcs.first(where: { CompanionPeer.same(session.capabilities.peerID, pinned: $0.fingerprint) }) { return (route, pc.titleWithTag) }
+            // Build 87: a share or a server on a PC of the list is a way to that PC.
+            if let server = SavedServer.of(pane.location), let on = servers.on.first(where: { $0.value.contains(server) })?.key,
+               let pc = pcs.first(where: { $0.fingerprint == on }) { return (route, pc.titleWithTag) }
             return (route, name)
         }
         #if DEBUG
@@ -1396,11 +1412,12 @@ struct ExplorerView: View {
                         let browsing = usbBridge.isServing && (usbBridge.lastActivity.map { context.date.timeIntervalSince($0) < 8 } ?? false)
                         let routes = connectionRoutes()
                         let active = activeConnectionRoutes(routes: routes, pcBrowsing: browsing)
-                        let pcs = devices.rows(bridge: usbBridge)
+                        let pcs = devices.rows(bridge: usbBridge), servers = devices.servers(pcs)
                         ConnectionIndicatorButton(routes: routes, activeRoutes: active, pcBrowsing: browsing,
-                                                  usbPeer: usbBridge.usbOutboundReady ? usbBridge.connectedPeer?.pcName : nil, wifiPC: usbBridge.wifiLinkPCName,
-                                                  cableOnly: cableInWithoutCompanion(), panePeers: connectionPanePeers(pcs),
-                                                  bothWays: pcs.first { $0.cable && $0.wifi && $0.open }?.fingerprint,
+                                                  usbPeer: usbBridge.usbOutboundReady ? pcs.first(where: \.cable)?.titleWithTag ?? usbBridge.connectedPeer?.pcName : nil,
+                                                  wifiPC: pcs.first(where: \.linked)?.titleWithTag ?? usbBridge.wifiLinkPCName,
+                                                  cableOnly: cableInWithoutCompanion(), panePeers: connectionPanePeers(pcs, servers),
+                                                  pcs: PCRow.onTheSign(pcs), servers: servers,
                                                   offline: PCRow.lastHere(pcs), awayUntil: awayUntil(pcs))
                     }
                     .layoutPriority(2)
@@ -1576,7 +1593,7 @@ struct ExplorerView: View {
                                  sessionIDs: openCompanionSessions().map(ObjectIdentifier.init), fromOutside: openCompanionSessions().contains { $0.activeLink == .away },
                                  sync: { syncOpenPCFolders() }))
         // Build 85: the panel, the page of a PC, and which PC is here.
-        .modifier(MyDevicesHost(scenePhase: scenePhase, panes: { pcsInPanes() }, panesAway: { pcsFromOutside() }, foldersOutside: { foldersFromOutside() }, copies: { transfers.running }, show: { if tabMode { activeTab = $0 == "B" ? 1 : 0 } }))
+        .modifier(MyDevicesHost(scenePhase: scenePhase, panes: { pcsInPanes() }, panesAway: { pcsFromOutside() }, foldersOutside: { foldersFromOutside() }, serversInPanes: { serversInPanes() }, foldersOf: { foldersOf($0) }, copies: { transfers.running }, show: { if tabMode, let tab = ["A": 0, "B": 1][$0] { activeTab = tab } }))
         // A Shortcut or Siri asked to open a favorite location: it opens in the pane in front once the panes are ready.
         .onChange(of: panesStarted) { _, _ in openShortcutRequest() }
         .onChange(of: shortcuts.favorite) { _, _ in openShortcutRequest() }
@@ -2572,6 +2589,7 @@ struct PaneView: View {
     @ObservedObject var shares = SavedShares.shared
     @ObservedObject var sftpServers = SavedSFTPServers.shared
     @ObservedObject var webdavServers = SavedWebDAVServers.shared
+    @ObservedObject var onPCs = ServersOnPCs.shared
     @ObservedObject var other: Pane
     let targets: [SendTarget]
     @ObservedObject var transfers: TransferCenter
@@ -2818,7 +2836,10 @@ struct PaneView: View {
         case let .place(item, place): connectSavedWebDAV(item, place: place)
         case .away:
             // Build 86: the page of the PC has made the connection already.
-            NXDiagnostics.asOne { Task { if let session = AwayOpening.shared.take() { await pane.open(.webdav(session, "/")) } } }
+            NXDiagnostics.asOne { Task {
+                guard let (session, keeps) = AwayOpening.shared.take(label) else { return }
+                await pane.open(.webdav(session, keeps ? pane.location.folder(for: session) : "/"))
+            } }
         case let .share(item): connectSaved(item)
         case let .sftp(item): connectSavedSFTP(item)
         case .cable:
@@ -2851,19 +2872,14 @@ struct PaneView: View {
     /// Saved NewExplorer Companion PCs.
     private var savedPCs: [SavedWebDAVServer] { webdavServers.all.filter(\.isCompanion) }
 
-    /// Saved plain WebDAV servers.
-    private var savedWebDAVOnly: [SavedWebDAVServer] { webdavServers.all.filter { !$0.isCompanion } }
-
-    /// Saved Windows shares, without the ones on a PC that is already saved as a PC
-    /// (the same PC once as "MSI" and once as "MSI/shared" was confusing). They stay saved.
-    private var otherShares: [SavedShare] {
-        var pcNames = Set<String>()
-        for pc in savedPCs {
-            if let host = URL(string: pc.urlString)?.host?.lowercased() { pcNames.insert(host) }
-            pcNames.insert(pc.title.lowercased())
-        }
-        return shares.all.filter { share in
-            !pcNames.contains(share.host.lowercased()) && !pcNames.contains((share.name ?? "").lowercased())
+    /// The saved servers that aren't on one of the PCs above (the same PC once as "Office-PC" and once as "Office-PC/shared" was confusing).
+    /// Build 87: a server on a PC is one of the ways to it, on its page and behind the sign at the top. A share that may be on one stays out
+    /// too, as before, until somebody has said that it isn't.
+    private var otherServers: [SavedServer] {
+        let sorted = MyDevices.shared.servers(MyDevices.shared.rows())
+        return sorted.others.filter { server in
+            if case .share = server { return sorted.asks[server.id] == nil }
+            return true
         }
     }
 
@@ -2899,14 +2915,10 @@ struct PaneView: View {
             .accessibilityIdentifier("connect-sftp-" + label)
         Button("WebDAV server", systemImage: "globe") { webdavPrefill = nil; webdavPCMode = false; connectingWebDAV = true }
             .accessibilityIdentifier("connect-webdav-" + label)
-        ForEach(otherShares) { item in
-            Button(item.title, systemImage: "externaldrive.connected.to.line.below") { connectSaved(item) }
-        }
-        ForEach(sftpServers.all) { item in
-            Button(item.title, systemImage: "server.rack") { connectSavedSFTP(item) }
-        }
-        ForEach(savedWebDAVOnly) { item in
-            Button(item.title, systemImage: "globe") { connectSavedWebDAV(item) }
+        let servers = otherServers
+        ForEach(servers) { item in
+            Button(servers.contains { $0.id != item.id && $0.shortName == item.shortName } ? item.shortName + " · " + item.line(beside: servers) : item.shortName,
+                   systemImage: item.symbol) { opens(item.what) }
         }
     }
 
@@ -3197,6 +3209,7 @@ struct PaneView: View {
                             if let warning = pane.bookmarkWarning { Text(warning).font(.footnote) }
                             if let pc = pane.notHere { NotHereLine(pane: pane, pc: pc, label: label) }
                             else if let info = pane.info { Text(info).font(.footnote) }
+                            if SavedServer.of(pane.location) != nil { PaneAsksForItsPC(pane: pane) }
                             if let place = currentPlace, pane.found == nil { placeHeader(place) }
                             if pane.searching {
                                 HStack {
