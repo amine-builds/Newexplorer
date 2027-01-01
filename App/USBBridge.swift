@@ -1323,12 +1323,35 @@ private final class USBHTTPServer: @unchecked Sendable {
         }
     }
 
+    /// Build 87: what the PC of this request may see and do here, as it is set now.
+    private var share: PCShare { TrustedPCShares.shared.of(Self.caller) }
+
+    /// The folders that are open in the panes. Build 87: a trusted PC doesn't get one of a place that is closed for it.
+    private func panes() -> [USBPaneFolderSnapshot] {
+        let provider = paneProvider, list = usbRunAsyncBlocking { await MainActor.run { provider() } }
+        guard Self.caller != nil else { return list }
+        let share = self.share
+        return list.filter { pane in
+            switch pane.grant.place {
+            case .onMyIPhone?: return share.onMyIPhone
+            case .iCloudDrive?: return share.iCloudDrive
+            case nil: return true
+            }
+        }
+    }
+
     private static func isDAV(_ req: ParsedHTTPRequest) -> Bool { req.path == "/dav" || req.path.hasPrefix("/dav/") }
 
     private func answer(_ fd: Int32, req: ParsedHTTPRequest, supplied: String) {
         // Reject a stale download even before Companion's next capabilities poll.
         if let expected = req.query["server_epoch"], expected != serverEpoch {
             sendText(fd: fd, status: 409, reason: "Conflict", body: "The phone session changed. Refresh first.")
+            return
+        }
+
+        // Build 87: each trusted PC has its own places and its own level.
+        if let why = PhoneGate.whyNot(req.method, req.path, req.query, share) {
+            sendText(fd: fd, status: 403, reason: "Forbidden", body: why)
             return
         }
 
@@ -1486,49 +1509,45 @@ private final class USBHTTPServer: @unchecked Sendable {
     }
 
     private func availableRoots() -> [(id: String, title: String, isPhotos: Bool)] {
-        let policy = USBSettings.currentPolicy()
+        let share = self.share
         var out: [(String, String, Bool)] = []
-        if policy.sharePhotos {
+        if share.photos {
             let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
             if auth == .authorized || auth == .limited {
                 out.append(("photos", "Photos", true))
             }
         }
-        if policy.shareAppFiles {
+        if share.appFiles {
             out.append(("app_files", "App files", false))
         }
-        if policy.shareOnMyIPhone {
+        if share.onMyIPhone {
             out.append(("on_my_iphone", "On My iPhone", false))
         }
-        if policy.shareICloudDrive {
+        if share.iCloudDrive {
             out.append(("icloud_drive", "iCloud Drive", false))
         }
-        let provider = paneProvider
-        let panes = usbRunAsyncBlocking { await MainActor.run { provider() } }
-        for pane in panes {
+        for pane in panes() {
             out.append((pane.id, pane.title, false))
         }
         return out
     }
 
     private func resolveRoot(_ rootID: String) -> ResolvedRoot? {
-        let policy = USBSettings.currentPolicy()
+        let share = self.share
         switch rootID {
         case "app_files":
-            guard policy.shareAppFiles else { return nil }
+            guard share.appFiles else { return nil }
             let docs = Location.documents
             try? Files.fm.createDirectory(at: docs, withIntermediateDirectories: true)
             return .folder(url: docs, grant: nil, title: "App files")
         case "on_my_iphone":
-            guard policy.shareOnMyIPhone else { return nil }
+            guard share.onMyIPhone else { return nil }
             return .place(.onMyIPhone, title: "On My iPhone")
         case "icloud_drive":
-            guard policy.shareICloudDrive else { return nil }
+            guard share.iCloudDrive else { return nil }
             return .place(.iCloudDrive, title: "iCloud Drive")
         default:
-            let provider = paneProvider
-            let panes = usbRunAsyncBlocking { await MainActor.run { provider() } }
-            if let matched = panes.first(where: { $0.id == rootID }) {
+            if let matched = panes().first(where: { $0.id == rootID }) {
                 return .folder(url: matched.url, grant: matched.grant, title: matched.title)
             }
             return nil
@@ -1612,7 +1631,7 @@ private final class USBHTTPServer: @unchecked Sendable {
     /// added to it, and nothing otherwise, so the PC starts with its first place as before. It is only where browsing
     /// starts; it opens no access, and files sent without a chosen folder still go to App files.
     private func startRoot() -> String? {
-        guard USBSettings.currentPolicy().shareOnMyIPhone else { return nil }
+        guard share.onMyIPhone else { return nil }
         let added = usbRunAsyncBlocking { await MainActor.run { Places.shared.isAdded(.onMyIPhone) } }
         return added ? "on_my_iphone" : nil
     }
@@ -1624,15 +1643,10 @@ private final class USBHTTPServer: @unchecked Sendable {
             if $0.id == start { root["start"] = true }
             return root
         }
-        sendJSON(fd: fd, status: 200, object: ["roots": jsonList])
+        sendJSON(fd: fd, status: 200, object: ["roots": jsonList, "level": share.level.rawValue])
     }
 
     private func handlePhotoAlbums(fd: Int32) {
-        let policy = USBSettings.currentPolicy()
-        guard policy.sharePhotos else {
-            sendText(fd: fd, status: 403, reason: "Forbidden", body: "Photos USB sharing is turned off in NewExplorer.")
-            return
-        }
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard status == .authorized || status == .limited else {
             sendText(fd: fd, status: 403, reason: "Forbidden", body: "Allow Photos access in NewExplorer first.")
@@ -1663,11 +1677,6 @@ private final class USBHTTPServer: @unchecked Sendable {
     }
 
     private func handlePhotoItems(fd: Int32, req: ParsedHTTPRequest) {
-        let policy = USBSettings.currentPolicy()
-        guard policy.sharePhotos else {
-            sendText(fd: fd, status: 403, reason: "Forbidden", body: "Photos USB sharing is disabled.")
-            return
-        }
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard status == .authorized || status == .limited else {
             sendText(fd: fd, status: 403, reason: "Forbidden", body: "Photos access not authorized.")
@@ -2056,7 +2065,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                     return d
                 }
             }
-            sendJSON(fd: fd, status: 200, object: ["entries": rows, "scope": scope])
+            sendJSON(fd: fd, status: 200, object: ["entries": rows, "scope": scope, "level": share.level.rawValue])
         } catch {
             sendText(fd: fd, status: 400, reason: "Bad Request", body: NXProblem.served(error))
         }
@@ -2173,6 +2182,13 @@ private final class USBHTTPServer: @unchecked Sendable {
         }
     }
 
+    /// Build 87: who may only add replaces nothing. Asked before the copy, and again right before the change.
+    private func refusesReplace(_ fd: Int32) -> Bool {
+        guard let why = PhoneGate.whyNot(.all, share) else { return false }
+        sendText(fd: fd, status: 403, reason: "Forbidden", body: why)
+        return true
+    }
+
     private func handleFilesUpload(fd: Int32, req: ParsedHTTPRequest) {
         let rootID = req.query["root"] ?? "app_files"
         let path = req.query["path"] ?? "/"
@@ -2242,6 +2258,8 @@ private final class USBHTTPServer: @unchecked Sendable {
                 return
             }
 
+            if existed, refusesReplace(fd) { return }
+
             if req.header("expect")?.lowercased().contains("100-continue") == true {
                 _ = LoopbackSocket.writeAll(fd: fd, data: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8))
             }
@@ -2289,6 +2307,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                     sendText(fd: fd, status: 412, reason: "Precondition Failed", body: "Destination file already exists.")
                     return
                 }
+                if refusesReplace(fd) { return }
                 // Build 74 review: the same recorded replace as on this iPhone, so a crash between moving the
                 // original aside and publishing the upload is finished or undone at the next launch.
                 do {
@@ -2380,6 +2399,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 sendText(fd: fd, status: 412, reason: "Precondition Failed", body: "Destination file already exists.")
                 return
             }
+            if existed, refusesReplace(fd) { return }
             let id = UUID().uuidString
             let stageURL = parentDir.appendingPathComponent(".NX-usb-up-\(id)")
             let stageFD = Darwin.open(stageURL.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
@@ -2455,7 +2475,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         if req.header("expect")?.lowercased().contains("100-continue") == true {
             _ = LoopbackSocket.writeAll(fd: fd, data: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8))
         }
-        let stillAllowed = Self.credentialCheck(req)
+        let stillAllowed = Self.credentialCheck(req, root: session.query["root"] ?? "app_files")
         let ok = streamRequestBodyToFD(clientFD: fd, req: req, outFD: outFD, onWrite: { count in
             written += Int64(count)
             if let progress, progress.advance(count) { onTransferStatus(progress.snapshot()) }
@@ -2537,7 +2557,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         }
         let cancelled = session.holds.contains { ($0 as? USBIncomingUpload)?.isCancelled == true }
         // Build 76 (NX076-09): a commit sent with a key withdrawn since it started publishes nothing.
-        guard !resumable.shouldStop(session), !cancelled, Self.credentialCheck(req)() else {
+        guard !resumable.shouldStop(session), !cancelled, Self.credentialCheck(req, root: session.query["root"] ?? "app_files")() else {
             sendText(fd: fd, status: 409, reason: "Conflict", body: "Upload cancelled.")
             return
         }
@@ -2556,6 +2576,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                     sendText(fd: fd, status: 412, reason: "Precondition Failed", body: "Destination file already exists.")
                     return
                 }
+                if refusesReplace(fd) { return }
                 try Files.place(session.stage, at: session.destination, replacing: true)
             } else {
                 try Files.fm.moveItem(at: session.stage, to: session.destination)
@@ -3094,10 +3115,14 @@ private final class USBHTTPServer: @unchecked Sendable {
     /// Build 76 (NX076-09): whether the request's credential still holds, checked while it writes. A pairing
     /// key (32 characters or more) stops holding when its trust is revoked or disconnected on this iPhone, so
     /// a write in progress stops and its file isn't published; a PIN is checked when the request starts, as before.
-    static func credentialCheck(_ req: ParsedHTTPRequest) -> () -> Bool {
+    /// Build 87: and whether this PC may still do it here. `root`: the place, where the request itself doesn't name it.
+    static func credentialCheck(_ req: ParsedHTTPRequest, root: String? = nil) -> () -> Bool {
         guard let supplied = suppliedPin(xNXPin: req.header("x-nx-pin"), authorization: req.header("authorization")),
               supplied.count >= 32 else { return { true } }
-        return { TrustedPCKeys.shared.matches(supplied) }
+        return {
+            guard let pc = TrustedPCKeys.shared.owner(of: supplied) else { return false }
+            return PhoneGate.whyNot(req.method, req.path, req.query, root: root, TrustedPCShares.shared.of(pc.isEmpty ? nil : pc)) == nil
+        }
     }
 
     static func suppliedPin(xNXPin: String?, authorization: String?) -> String? {

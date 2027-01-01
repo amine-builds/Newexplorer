@@ -10,6 +10,7 @@ final class DeviceServerTests: XCTestCase {
 
     override func tearDown() {
         TrustedPCKeys.shared.set([])
+        TrustedPCShares.shared.set([:])
         TextsFromPCs.shared.keep([])
         super.tearDown()
     }
@@ -249,6 +250,7 @@ final class DeviceServerTests: XCTestCase {
             bridge.refreshWiFiLink()
             XCTAssertEqual(bridge.linkedServerID, servers[0].id)
             TrustedPCKeys.shared.set(owned: [(key, pc)])
+            TrustedPCShares.shared.set([pc: PCShare(USBSettings.currentPolicy())])
             let film = try await begin("film-" + round), photo = try await begin("photo-" + round)
             try await until("both are known") { bridge.pcCopies.filter(\.runs).count == 2 }
             XCTAssertEqual(Set(bridge.pcCopies.map(\.pc)), [pc])

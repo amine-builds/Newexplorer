@@ -14,6 +14,7 @@ Development build. Paired device testing is pending. Both the iPhone app and the
 - The app shows the folders of a PC by name, in the location menu and on the page of the PC. With one folder everything looks as before. What isn't allowed in a folder is grey or missing.
 - A new device begins with Look and copy. You choose it in the question on the PC.
 - A rule that gets narrower counts at once. A copy that runs stops, and the original stays.
+- **What this PC may see** on the page of a PC belongs to this PC now: Photos, App files, On My iPhone and iCloud Drive, with the same three levels. What was set before is taken over.
 - Replacing, renaming, moving and deleting from outside is one switch for each device. It is off at first, and it never allows more than at home.
 
 ### 2.0.86 (build 86)

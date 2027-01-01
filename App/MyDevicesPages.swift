@@ -447,8 +447,14 @@ struct DevicePage: View {
             if row.cable { update }
             if row.server != nil {
                 Section("What this PC may see") {
-                    NavigationLink { SharedPlacesPage() } label: { Label(SharedPlacesPage.words(settings), systemImage: "eye") }
-                        .accessibilityIdentifier("device-shared")
+                    // Build 87: each trusted PC has its own. What a PC with the PIN sees is the same for all of them.
+                    if let pc = row.fingerprint, row.trusted, let share = trust.shares[pc] {
+                        NavigationLink { PCSharePage(pc: pc, name: row.title) } label: { Label(PCSharePage.words(share), systemImage: "eye") }
+                            .accessibilityIdentifier("device-shared")
+                    } else {
+                        NavigationLink { SharedPlacesPage() } label: { Label(SharedPlacesPage.words(settings), systemImage: "eye") }
+                            .accessibilityIdentifier("device-shared")
+                    }
                 }
                 Section { ending(row) }
             }
@@ -1120,6 +1126,69 @@ struct SendTextSheet: View {
 
 // MARK: - What PCs may see, the cable and the PIN
 
+/// Build 87: what one trusted PC may see of this iPhone, and what it may do there: one level for the whole PC, with the words of the PC's window.
+struct PCSharePage: View {
+    @ObservedObject private var trust = TrustedPCs.shared
+    let pc: String
+    let name: String
+
+    /// "Photos and App files", and what it may do, when that isn't everything.
+    static func words(_ share: PCShare) -> String {
+        let places = SharedPlacesPage.words(share.names)
+        return share.names.isEmpty || share.level == .all ? places : places + " · " + share.level.title
+    }
+    static func detail(_ level: PCLevel) -> String {
+        switch level {
+        case .nothing: return ""
+        case .look: return "It changes nothing on this iPhone."
+        case .add: return "It can send files and make folders. What is there already stays as it is."
+        case .all: return "It can also rename, replace and delete."
+        }
+    }
+
+    private func toggle(_ title: String, _ place: WritableKeyPath<PCShare, Bool>) -> some View {
+        Toggle(title, isOn: Binding(get: { trust.shares[pc]?[keyPath: place] ?? false }, set: { on in change { $0[keyPath: place] = on } }))
+    }
+    private func change(_ how: (inout PCShare) -> Void) {
+        guard var share = trust.shares[pc] else { return }
+        how(&share)
+        trust.setShare(share, of: pc)
+    }
+
+    var body: some View {
+        List {
+            Section {
+                toggle("Photos & Albums", \.photos).accessibilityIdentifier("pc-share-photos")
+                toggle("App files", \.appFiles).accessibilityIdentifier("pc-share-app")
+                toggle("On My iPhone (granted folders)", \.onMyIPhone).accessibilityIdentifier("pc-share-iphone")
+                toggle("iCloud Drive (granted folders)", \.iCloudDrive).accessibilityIdentifier("pc-share-icloud")
+            } header: { Text("Places") } footer: {
+                Text("Only for \(name). It also sees the folder that is open in a pane, unless its place is off here.")
+            }
+            Section {
+                Picker("It may", selection: Binding(get: { trust.shares[pc]?.level ?? .look }, set: { level in change { $0.level = level } })) {
+                    ForEach([PCLevel.look, .add, .all], id: \.self) { level in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(level.title)
+                            Text(Self.detail(level)).font(.footnote).foregroundStyle(.secondary)
+                        }
+                        .tag(level)
+                    }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+                .accessibilityIdentifier("pc-share-level")
+            } header: { Text("It may") } footer: {
+                Text("This counts over the cable and over Wi-Fi. Somebody who types the PIN on the PC gets what is set in Cable, PIN and shared places.")
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("What \(name) may see")
+        .navigationBarTitleDisplayMode(.inline)
+        .accessibilityIdentifier("pc-share-page")
+    }
+}
+
 /// The same for every PC: which places of this iPhone they may see, how the cable starts, and the PIN for other programs.
 struct SharedPlacesPage: View {
     @ObservedObject private var bridge = USBBridgeService.shared
@@ -1129,8 +1198,8 @@ struct SharedPlacesPage: View {
 
     /// "Photos, App files and 1 more".
     static func words(_ settings: USBSettings) -> String {
-        words([settings.sharePhotos ? "Photos" : nil, settings.shareAppFiles ? "App files" : nil, settings.shareOnMyIPhone ? "On My iPhone" : nil,
-               settings.shareICloudDrive ? "iCloud Drive" : nil].compactMap { $0 })
+        words(PCShare(USBSharePolicy(sharePhotos: settings.sharePhotos, shareAppFiles: settings.shareAppFiles, shareOnMyIPhone: settings.shareOnMyIPhone,
+                                     shareICloudDrive: settings.shareICloudDrive)).names)
     }
     static func words(_ places: [String]) -> String {
         switch places.count {
@@ -1147,8 +1216,8 @@ struct SharedPlacesPage: View {
                 Toggle("App files", isOn: $settings.shareAppFiles)
                 Toggle("On My iPhone (granted folders)", isOn: $settings.shareOnMyIPhone)
                 Toggle("iCloud Drive (granted folders)", isOn: $settings.shareICloudDrive)
-            } header: { Text("Places PCs may see") } footer: {
-                Text("The same for every PC. Through the USB cable, and over Wi-Fi only for a trusted PC, through an encrypted connection this iPhone makes to it. Nothing listens on Wi-Fi. Keep NewExplorer open during transfers.")
+            } header: { Text("Places PCs may see with the PIN") } footer: {
+                Text("A trusted PC has its own places, on its page in My devices. It starts with the ones that are on here. PCs come in through the USB cable, and over Wi-Fi only when they are trusted, through an encrypted connection this iPhone makes to them. Nothing listens on Wi-Fi. Keep NewExplorer open during transfers.")
             }
             Section {
                 HStack(spacing: 12) {

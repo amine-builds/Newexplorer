@@ -4,7 +4,7 @@ Updated 1 January 2027. Read [project rules](AGENTS.md) and [verification steps]
 
 ## Build 87, local development, not finished
 
-Branch `dev/build87`, on top of `0c12742` (Build 86). Version 2.0.87 in both apps. Nothing of it has run on an iPhone or against a real PC yet.
+Branch `dev/build87`, on top of `1552910` (Build 86). Version 2.0.87 in both apps. Nothing of it has run on an iPhone or against a real PC yet.
 
 ### Rules for each device
 
@@ -32,6 +32,22 @@ Known issues:
 - Somebody presses Connect and then Disconnect in a Build 86 Companion for a device that has less than everything: Build 87 takes it as connected, with its own rules.
 
 Tests: `road.rs` (`b87_every_request_with_every_level`: each row, level and way), `server.rs` (`b87_each_level_with_real_requests`, `b87_no_way_leads_out_of_a_place`, `b87_a_rule_that_gets_narrower_holds_for_what_runs`, `b87_a_file_that_is_written_stops_when_the_rule_gets_narrower`), `away/door/tests.rs` (`b87_the_switch_for_outside_is_for_one_device_and_never_more_than_at_home`), `trust.rs` (`b87_the_saved_rules_from_86_to_87_and_back`, `b87_less_counts_at_once_and_more_when_it_is_saved`), `rules.rs`, `usb_bridge.rs` (`b87_the_window_sets_the_folders_of_a_device`), `Scripts/test_rules87.cjs`. iPhone: `Tests/Build87PlacesTests.swift`.
+
+### What a PC may see of the iPhone
+
+**Problem.** Photos, App files, On My iPhone and iCloud Drive were open for every PC or for none, and a PC could do everything in them.
+
+| Part | Where | What to know before changing it |
+| --- | --- | --- |
+| The rule | `App/PCShares.swift` (`PCShare`) | The four places, and one level for the whole PC, with the words of `PCPlaces.swift`. |
+| Saved | `App/CompanionTrust.swift` (`shares`, `publishShares`) | Under its own key, `pcShares.v1`, not in the list of PCs: an earlier version would save that list without a field it doesn't know, and the PC could do everything again. A trusted PC without an entry gets the switches that are set for everybody, with everything, as before this build. A list that can't be read opens nothing. An entry stays when the trust ends, so the PC has no more after a new pairing, and goes when the PC is removed. It is published before the keys. |
+| One place decides | `PhoneGate`, asked first in `USBHTTPServer.answer` | Method and path give the level, the path or `root` gives the place. What isn't in the list needs everything. Replacing a file needs everything too: `refusesReplace` stands before the copy and again right before the change. What runs is asked at every 1 MB (`credentialCheck`). The end of an upload (`DELETE`) needs nothing, so a copy can be stopped after a level was taken away. |
+| Who asks | `USBHTTPServer.caller` | The certificate that belongs to the key. With the PIN nobody knows which PC it is, so the switches for everybody count, as before. The Companion now uses the key of a trusted iPhone also when somebody has typed the PIN (`session_pin` in `usb_bridge.rs`). |
+| Folders in the panes | `USBHTTPServer.panes` | A PC sees the folder that is open in a pane, as before. New: not when it belongs to On My iPhone or iCloud Drive and that is off for this PC. |
+| The window of the PC | `Companion/ui/app.js` (`fiLevel`, `fiNo`) | `roots` and `files/list` say `level`. What isn't allowed is grey, with the reason. An earlier app says nothing, and all stays as it was. |
+| The pages | `PCSharePage`, `SharedPlacesPage` | On the page of a trusted PC its own, in **Cable, PIN and shared places** the switches for the PIN. They are the start for a new PC too. |
+
+Tests: `Tests/Build87SharesTests.swift` (the real server with each level is `testB87ThisIPhonesServerKeepsToWhatThePCMay`, which needs iOS), `Scripts/test_rules87.cjs`, `dashboard_reaches_the_iphone_over_wifi_without_a_cable` in `usb_bridge.rs`.
 
 ## Build 86, local development, not finished
 

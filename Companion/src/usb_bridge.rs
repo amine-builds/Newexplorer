@@ -2022,19 +2022,19 @@ fn download_error(error: &str) -> (u16, &'static str) {
 
 /// The PIN the dashboard unlocked with, or one sent by a script on this PC, else the key of the
 /// connected iPhone when it is paired with this PC (Build 76: approved on both sides), so a trusted
-/// iPhone needs no PIN.
+/// iPhone needs no PIN. Build 87: a trusted iPhone gets the key also when a PIN was typed, because what this PC may see and do there
+/// belongs to the key.
 fn session_pin(ui: &UiSession, head: &HttpRequestHead, cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>>) -> String {
-    let pin = ui.pin_for(&status.read().unwrap());
-    pin
+    connected_key(cfg, status)
+        .or_else(|| ui.pin_for(&status.read().unwrap()))
         .or_else(|| head.header("x-nx-pin").map(|p| p.trim().to_string()))
-        .or_else(|| connected_key(cfg, status))
         .unwrap_or_default()
 }
 
 fn window_credential(ui: &UiSession, cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>>) -> Option<String> {
     let st = status.read().unwrap().clone();
     if st.state != "connected" { return None; }
-    ui.pin_for(&st).or_else(|| cfg.phone_tunnels.key_for(st.phone.phone_id.as_deref()?))
+    st.phone.phone_id.as_deref().and_then(|id| cfg.phone_tunnels.key_for(id)).or_else(|| ui.pin_for(&st))
 }
 
 /// Build 76 (NX076-09): the key of the iPhone connected now, by its own id (from the cable's
@@ -5101,6 +5101,7 @@ fn spawn_send_to_iphone(
                     let path = iphone_join(dest, &candidate);
                     let params = format!("root={}&path={}{}", encode_query_component(&root), encode_query_component(&path), guard(&path));
                     let (code, body) = router.call("GET", &format!("/_nx_usb/files/check?{params}"))?;
+                    if code == 403 { return Err(String::from_utf8_lossy(&body).trim().to_string()); }
                     if code != 200 {
                             return Err("The destination changed. Refresh the iPhone folder and check both app versions.".into());
                     }
@@ -8326,7 +8327,8 @@ mod tests {
                         let epoch = head.query.get("server_epoch").map(String::as_str).unwrap_or("");
                         let _ = write_resp(&mut s, 200, "OK", "text/plain", epoch.as_bytes(), &[]);
                     } else if head.path == "/_nx_usb/roots" {
-                        let _ = write_resp(&mut s, 200, "OK", "application/json", b"{\"roots\":[{\"id\":\"app_files\",\"name\":\"App files\"}]}", &[]);
+                        let by = if head.header("x-nx-pin") == Some(TRUST_KEY) { "key" } else { "pin" };
+                        let _ = write_resp(&mut s, 200, "OK", "application/json", format!("{{\"roots\":[{{\"id\":\"app_files\",\"name\":\"App files\"}}],\"by\":\"{by}\"}}").as_bytes(), &[]);
                     } else {
                         let _ = write_resp(&mut s, 404, "Not Found", "text/plain", b"", &[]);
                     }
@@ -8457,6 +8459,11 @@ mod tests {
         let (code, body) = http_call(ui_addr, "GET", "/api/iphone/_nx_usb/roots", &[session], b"");
         assert_eq!(code, 200);
         assert!(String::from_utf8_lossy(&body).contains("App files"));
+        // Build 87: what this PC may see there belongs to the key, so a PIN that somebody types as well doesn't take its place.
+        assert_eq!(http_call(ui_addr, "POST", "/_nx_ui/pin", &[session], b"{\"pin\":\"2468\"}").0, 200);
+        let (_, body) = http_call(ui_addr, "GET", "/api/iphone/_nx_usb/roots", &[session], b"");
+        assert!(String::from_utf8_lossy(&body).contains("\"by\":\"key\""), "{}", String::from_utf8_lossy(&body));
+        assert!((200..300).contains(&http_call(ui_addr, "DELETE", "/_nx_ui/pin", &[session], b"").0));
 
         let status_now = || {
             let (_, body) = http_call(ui_addr, "GET", "/_nx_ui/status", &[session], b"");

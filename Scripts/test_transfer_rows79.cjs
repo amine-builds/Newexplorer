@@ -35,7 +35,7 @@ vm.runInContext(`
   const makeTrRow = t => { const el = element(); return { el, name: element(), stat: element(), bar: element(), t }; };
   async function api(path, o) { calls.push(path); if (refuse) { const e = Error(refuse); e.status = 409; throw e; } return {}; }
   async function listingRead(path) { listed.push(path); if (engine.error) throw engine.error; return engine.list; }
-  const phoneOk = () => true, phoneFail = e => toasts.push('PHONE ' + e.message), fiEntry = e => e;
+  const fiMay = () => true, fiNo = () => '', fiLevel = () => {}, phoneOk = () => true, phoneFail = e => toasts.push('PHONE ' + e.message), fiEntry = e => e;
   const FI = { ready: false, root: '', scope: '', epoch: 1, path: '/', items: [] };
 `, context);
 for (const [a, b] of [

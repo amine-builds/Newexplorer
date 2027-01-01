@@ -193,6 +193,11 @@ final class TrustedPCs: ObservableObject {
         }
     }
 
+    /// Build 87: what each of them may see here.
+    @Published private(set) var shares: [String: PCShare] = [:]
+    /// The list was there and couldn't be read. Then nobody gets in by mistake.
+    private var sharesAreBroken = false
+
     init(defaults: UserDefaults = .standard, keys: any TrustKeyStoring = TrustedPCs.keychain, doorKeys: any AwayKeyStoring = AwayKeychain.shared,
          doors: AwayDoors = .shared) {
         self.defaults = defaults
@@ -204,6 +209,9 @@ final class TrustedPCs: ObservableObject {
             for r in list { records[r.fingerprint] = r }
         }
         upgradeLegacy()
+        let saved = PCShare.saved(defaults)
+        shares = saved ?? [:]
+        sharesAreBroken = saved == nil
         publishKeys()
     }
 
@@ -517,7 +525,28 @@ final class TrustedPCs: ObservableObject {
             .sorted { $0.fingerprint < $1.fingerprint }
     }
 
+    /// Build 87: changed on the page of the PC. What runs is asked again at its next piece.
+    func setShare(_ share: PCShare, of fingerprint: String) {
+        guard records[fingerprint]?.state == .trusted, shares[fingerprint] != share else { return }
+        shares[fingerprint] = share
+        PCShare.save(shares, defaults)
+        TrustedPCShares.shared.set(shares)
+    }
+
+    private func publishShares() {
+        let list = PCShare.list(sharesAreBroken ? nil : shares, trusted: Set(records.values.filter { $0.state == .trusted }.map(\.fingerprint)),
+                                known: Set(records.keys), start: PCShare(USBSettings.currentPolicy(defaults: defaults)))
+        sharesAreBroken = false
+        if list != shares {
+            shares = list
+            PCShare.save(list, defaults)
+        }
+        TrustedPCShares.shared.set(list)
+    }
+
     private func publishKeys() {
+        // First what a PC may see, then that it may ask.
+        publishShares()
         let open = records.values.filter { $0.state == .trusted && !$0.disconnected }
         TrustedPCKeys.shared.set(owned: open.compactMap { r in keys.get(account: r.keyAccount).map { ($0, r.fingerprint) } })
         // Build 85: a text of a PC that may not send any more goes.

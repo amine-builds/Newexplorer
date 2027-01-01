@@ -1384,7 +1384,8 @@ function placeMenu(m, cx, cy) {
   m.style.left = x + "px"; m.style.top = y + "px"; menuEl = m; m.querySelector("button").focus();
   m.addEventListener("keydown", ev => { const bs = $$("button", m), i = bs.indexOf(document.activeElement); if (ev.key === "ArrowDown") { ev.preventDefault(); bs[(i + 1) % bs.length].focus(); } if (ev.key === "ArrowUp") { ev.preventDefault(); bs[(i - 1 + bs.length) % bs.length].focus(); } });
 }
-const MB = (id, label, cls = "") => `<button role="menuitem" data-a="${id}" class="${cls}">${label}</button>`;
+// `no`: why it can't be used now. Then it stands there in grey.
+const MB = (id, label, cls = "", no = "") => `<button role="menuitem" data-a="${id}" class="${cls}"${no ? ` disabled title="${esc(no)}"` : ""}>${label}</button>`;
 function paneMenu(p, el, cx, cy) {
   closeMenu();
   const m = document.createElement("div"); m.className = "menu"; m.setAttribute("role", "menu");
@@ -1401,7 +1402,9 @@ function paneMenu(p, el, cx, cy) {
     if (one && !one.dir && viewKind(one.name)) h += MB("openwin", "Open with Windows");
     if (one && real) h += MB("reveal", "Show in File Explorer");
     if (on) h += MB("copy", `Copy to ${esc(on)}`) + MB("move", `Move to ${esc(on)}`);
-    if (conn === "wifi" || conn === "usb") h += MB("send", "Send to iPhone");
+    // It may be allowed meanwhile. Then the next menu has it.
+    if (!fiMay("add") && phoneOk()) listingRead("/_nx_usb/roots").then(fiLevel, () => {});
+    if (conn === "wifi" || conn === "usb") h += MB("send", "Send to iPhone", "", fiNo("add"));
     if (real) h += MB("zip", "Compress to ZIP");
     if (one && isArchiveFile(one)) h += MB("xhere", "Extract here") + (on ? MB("xother", `Extract to ${esc(on)}`) : "");
     if (one && real) h += MB("rename", "Rename");
@@ -2039,7 +2042,13 @@ onShow.photos = () => startPhotos();
 /* ================= IPHONE FILES ================= */
 const fiRoot = $("#fiRoot"), fiSearch = $("#fiSearch"), fiSel = $("#fiSel"), fiNew = $("#fiNew"), fiUp = $("#fiUp"), fiZip = $("#fiZip"), fiSave = $("#fiSave");
 const fiBack = $("#fiBack"), fiCrumbs = $("#fiCrumbs"), fiList = $("#fiList"), filePick = $("#filePick"), fiMore = $("#fiMore");
-const FI = { ready: false, scope: "", lastFolder: null, resumeFolder: null, epoch: 0, roots: [], root: "", path: "/", hist: [], items: [], view: [], seq: 0 };
+const FI = { level: "all", ready: false, scope: "", lastFolder: null, resumeFolder: null, epoch: 0, roots: [], root: "", path: "/", hist: [], items: [], view: [], seq: 0 };
+// Build 87: what this PC may do on the iPhone, as the iPhone says it with its places and with each list. An older app says nothing and allows all.
+const FI_LEVELS = ["nothing", "look", "add", "all"];
+const fiLevel = r => { if (r && !r.error) FI.level = r.level === undefined ? "all" : FI_LEVELS.includes(r.level) ? r.level : "look"; };
+const fiMay = need => FI_LEVELS.indexOf(FI.level) >= FI_LEVELS.indexOf(need);
+// The same words as the iPhone's own, which comes when this page is behind.
+const fiNo = need => fiMay(need) ? "" : FI.level === "add" ? "On this iPhone, this PC may look, copy and add. What is there already stays as it is." : "On this iPhone, this PC may only look and copy.";
 const fiJoin = (dir, name) => (dir === "/" ? "/" : dir.replace(/\/+$/, "") + "/") + name;
 const fiParent = p => { const s = p.replace(/\/+$/, ""); const i = s.lastIndexOf("/"); return i <= 0 ? "/" : s.slice(0, i); };
 // Build 80 (NX080-04): the order of the iPhone's files, kept apart from UIS.files (which another iPhone clears).
@@ -2054,6 +2063,7 @@ function fiInvalidate(retried = false) {
   fiList.innerHTML = ""; fiSelUI();
 }
 function fiTarget() {
+  if (!fiMay("add")) { toast("warn", fiNo("add")); return null; }
   if (!phoneOk() || !FI.ready || !FI.root || !FI.scope) {
     toast("warn", "Open a writable folder on an updated iPhone first."); return null;
   }
@@ -2066,6 +2076,7 @@ async function loadRoots(retried = false) {
     const r = await listingRead("/_nx_usb/roots");
     if (epoch !== FI.epoch || seq !== FI.seq) return false;
     if (!Array.isArray(r.roots)) throw new ApiError(0, "Incomplete folder list.");
+    fiLevel(r);
     FI.roots = r.roots.filter(x => !x.is_photos);
     if (FI.resumeFolder && !FI.roots.some(r => r.id === FI.resumeFolder.root)) FI.resumeFolder = null;
     const keep = FI.root || FI.resumeFolder?.root || UIS.files?.root || "";
@@ -2109,6 +2120,7 @@ async function fiLoad(path, dir = 1, push = false, retryScope = null) {
     const [r] = await Promise.all([listingRead(`/_nx_usb/files/list?root=${q(FI.root)}&path=${q(path)}`), fade]);
     if (my !== FI.seq) return;
     if (!Array.isArray(r.entries)) throw new ApiError(0, "Incomplete folder list.");
+    fiLevel(r);
     if (retryScope && r.scope !== retryScope) throw new ApiError(409, "The folder changed. Open it again.");
     if (push && old !== path) FI.hist.push(old);
     FI.path = path; FI.scope = r.scope || ""; FI.ready = true; FI.items = sortItems((r.entries || []).map(fiEntry), fiSort()); fiSearch.value = "";
@@ -2125,7 +2137,12 @@ async function fiLoad(path, dir = 1, push = false, retryScope = null) {
     }
     if (path !== "/" && e.status === 404 && dir === 1 && !push && !retryScope) return fiLoad("/", 1, false, retryScope);
     const current = () => my === FI.seq && FI.root === root && FI.path === old && !FI.scope && fiSearch.value === search;
-    if (!listingFailed("files", e, current, () => fiLoad(path, dir, push, scope)))
+    // This place was closed for this PC on the iPhone: the other ones are still there.
+    if (e.status === 403 && retryScope === null) {
+      phoneFail(e, "Couldn't open that folder");
+      const ok = await loadRoots();
+      if (ok && FI.root !== root) return fiLoad("/", 1, false, "");
+    } else if (!listingFailed("files", e, current, () => fiLoad(path, dir, push, scope)))
       phoneFail(e, "Couldn't open that folder");
   }
   if (my !== FI.seq) return;
@@ -2174,7 +2191,8 @@ function fiSelUI() {
   fiSel.textContent = s.length ? (s.length === 1 ? "1 selected" : `${s.length} selected`) : "";
   const files = s.length && s.every(x => !x.dir);
   fiSave.disabled = fiZip.disabled = !files || !ok;
-  fiNew.disabled = fiUp.disabled = !ok || !FI.ready || !FI.scope;
+  fiNew.disabled = fiUp.disabled = !ok || !FI.ready || !FI.scope || !fiMay("add");
+  fiNew.title = fiUp.title = fiNo("add");
 }
 let fiAnchor;
 fiList.addEventListener("click", e => {
@@ -2218,6 +2236,7 @@ fiNew.onclick = async () => {
 };
 function fiRename(row) {
   const root = FI.root, it = FI.view[+row.dataset.i]; if (!FI.ready || !it || !it.version || !row.isConnected) return;
+  if (!fiMay("all")) { toast("warn", fiNo("all")); return; }
   const nm = row.children[1].firstElementChild, old = it.name, inp = document.createElement("input"); inp.className = "ren"; inp.value = old; inp.setAttribute("aria-label", "New name");
   nm.textContent = ""; nm.appendChild(inp); inp.focus(); const dot = it.dir ? -1 : old.lastIndexOf("."); inp.setSelectionRange(0, dot > 0 ? dot : old.length);
   let done = false;
@@ -2233,6 +2252,7 @@ function fiRename(row) {
 }
 async function fiDelete(items) {
   if (!items.length || !FI.ready || !phoneOk()) return;
+  if (!fiMay("all")) { toast("warn", fiNo("all")); return; }
   if (items.some(it => !it.version || !FI.view.includes(it))) { toast("warn", "Refresh the folder on an updated iPhone first."); return; }
   const root = FI.root, epoch = FI.epoch, seq = FI.seq;
   const batch = items.map(({path, version}) => ({path, version}));
@@ -2256,9 +2276,9 @@ function fiMenu(s, cx, cy) {
   if (s.length) {
     if (one) h += MB("open", one.dir ? "Open" : "Open");
     if (s.every(x => !x.dir)) h += MB("save", "Save to PC") + MB("zip", "Save as ZIP");
-    if (one) h += MB("rename", "Rename");
-    h += "<hr>" + MB("delete", "Delete", "danger");
-  } else h += MB("newf", "New folder") + MB("add", "Add files") + MB("refresh", "Refresh") + sortMenuHTML(fiSort());
+    if (one) h += MB("rename", "Rename", "", fiNo("all"));
+    h += "<hr>" + MB("delete", "Delete", "danger", fiNo("all"));
+  } else h += MB("newf", "New folder", "", fiNo("add")) + MB("add", "Add files", "", fiNo("add")) + MB("refresh", "Refresh") + sortMenuHTML(fiSort());
   m.innerHTML = h; const wr = ws.getBoundingClientRect(); placeMenu(m, cx - wr.left, cy - wr.top);
   m.addEventListener("click", ev => {
     const a = ev.target.closest("button")?.dataset.a; if (!a) return; closeMenu();
@@ -2306,6 +2326,7 @@ async function sendTarget() {
   try {
     const r = await listingRead("/_nx_usb/files/list?root=app_files&path=%2F");
     if (epoch !== FI.epoch) return null;
+    fiLevel(r);
     if (r.scope) return { root: "app_files", folder: "/", scope: r.scope, epoch, items: (r.entries || []).map(fiEntry) };
   } catch (e) {
     // App files may not be shared: then a folder has to be open.
@@ -2331,7 +2352,7 @@ fiUp.onclick = async () => {
 };
 filePick.addEventListener("change", () => { const f = [...filePick.files]; filePick.value = ""; uploadFiles(f, filePick.destination); });
 const fiCard = fiList.closest(".pcard");
-fiCard.addEventListener("dragover", e => { if (!phoneOk() || !e.dataTransfer || ![...e.dataTransfer.types].includes("Files")) return; e.preventDefault(); e.dataTransfer.dropEffect = "copy"; fiCard.classList.add("drop"); });
+fiCard.addEventListener("dragover", e => { if (!phoneOk() || !fiMay("add") || !e.dataTransfer || ![...e.dataTransfer.types].includes("Files")) return; e.preventDefault(); e.dataTransfer.dropEffect = "copy"; fiCard.classList.add("drop"); });
 fiCard.addEventListener("dragleave", e => { if (!fiCard.contains(e.relatedTarget)) fiCard.classList.remove("drop"); });
 fiCard.addEventListener("drop", e => { fiCard.classList.remove("drop"); if (!phoneOk()) return; e.preventDefault(); uploadFiles([...e.dataTransfer.files]); });
 async function uploadFiles(files, dest = fiTarget()) {
@@ -2344,7 +2365,8 @@ async function uploadFiles(files, dest = fiTarget()) {
     let name = f.name, version = "";
     const conflict = reserved.get(name.toLowerCase());
     if (conflict) {
-      if (!conflict.dir && conflict.version && await confirmDlg("Replace “" + name + "” on the iPhone?", "Replace only this file.", "Replace", "Keep both")) {
+      // Who may only add isn't asked, because there is one answer.
+      if (!conflict.dir && conflict.version && fiMay("all") && await confirmDlg("Replace “" + name + "” on the iPhone?", "Replace only this file.", "Replace", "Keep both")) {
         version = conflict.version;
       } else {
         const d = name.lastIndexOf("."), b = d > 0 ? name.slice(0,d) : name, ext = name.slice(b.length);

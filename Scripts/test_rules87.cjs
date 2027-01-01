@@ -75,5 +75,40 @@ const click=async(data,pressedNow='false')=>{ await handlers.click({target:{clos
  answer=new Error('no'); await handlers.change({target:box}); assert.equal(box.checked,false,'the switch goes back'); asked.pop(); answer={};
  const word={dataset:{word:'clipboard'},checked:false}; await handlers.change({target:word}); assert.deepEqual({...asked.pop()},{action:'deny',word:'clipboard',pairing_id:'p1'});
 }
-console.log('Folders of a device in the window: 4 of 4.');
+// 5. The other direction: what this PC may do on the iPhone. The iPhone says it, and here the same is grey.
+{
+ const calls=[], words=[], roots={level:'look',roots:[{id:'app_files',title:'App files'},{id:'icloud_drive',title:'iCloud'}]}; let reply=null, asks=0;
+ const noop=()=>{}, button=()=>({disabled:false,title:''});
+ const box=vm.createContext({console,Math,Set,Map,URLSearchParams,JSON,q:encodeURIComponent,esc:s=>String(s),crypto:{randomUUID:()=>'0-0'},
+  phoneOk:()=>true,phoneLinked:()=>true,toast:(k,t)=>words.push(k+': '+t),sfx:noop,anim:()=>({finished:Promise.resolve()}),clearListingRetry:noop,listingFailed:()=>false,
+  phoneFail:(e,what)=>words.push('red: '+what),fiCrumbsHTML:noop,persist:noop,closeViewer:noop,fiRefresh:noop,sortItems:x=>x,fiSort:()=>'name',fiEntry:x=>x,fiJoin:(a,b)=>a+b,fiSelItems:()=>[],
+  UIS:{},vFiles:null,fiSel:{},fiSave:button(),fiZip:button(),fiNew:button(),fiUp:button(),fiSearch:{value:''},fiRoot:{},fiList:{getAnimations:()=>[]},fiRender:noop,
+  ApiError:class extends Error{constructor(s,m){super(m);this.status=s;}},phone:p=>p,confirmDlg:async()=>{asks++;return true;},
+  listingRead:async path=>{ const r=reply?reply(path):roots; if(r instanceof Error) throw r; return r; },api:async path=>{calls.push(decodeURIComponent(path));return {};}});
+ const go=code=>vm.runInContext(code,box);
+ go(part('const MB =','function paneMenu(')); go(part('const FI =','const VIEW_IMG =')); go(part('function fiInvalidate(','function fiCrumbsHTML(')); go(part('async function fiLoad(','const fiRefresh ='));
+ go(part('function fiSelUI(','let fiAnchor')); go(part('async function uploadFiles(','async function startFiles('));
+ const list=level=>({scope:'S',level,entries:[{name:'a.txt',version:'v1'}]});
+ // An app before this build says no level, and everything stays as it was. A word that isn't known gives no more than looking.
+ for (const [said,may] of [[undefined,'all'],['add','add'],['look','look'],['print','look']]) { box.r={level:said}; go('fiLevel(r)'); assert.equal(go('FI.level'),may); }
+ box.r={error:'x'}; go('FI.level="look"; fiLevel(r)'); assert.equal(go('FI.level'),'look');
+ assert.equal(go('MB("a","A")'),'<button role="menuitem" data-a="a" class="">A</button>');
+ assert.ok(/disabled title="On this iPhone, this PC may only look and copy\."/.test(go('MB("rename","Rename","",fiNo("all"))')));
+ // Looking: nothing is sent, and nothing can be added.
+ reply=()=>roots; assert.equal(await go('loadRoots()'),true); assert.equal(go('FI.root'),'app_files');
+ reply=()=>list('look'); await go('fiLoad("/",1,false)'); go('fiSelUI()'); assert.ok(go('fiNew.disabled && fiUp.disabled')); assert.ok(go('fiUp.title').includes('only look'));
+ const files=[{name:'a.txt',size:1}]; box.files=files; await go('uploadFiles(files)'); assert.equal(calls.length,0); assert.ok(words.pop().startsWith('warn: On this iPhone'));
+ // Adding: a name that is there isn't asked about, both stay.
+ reply=()=>list('add'); await go('fiLoad("/",1,false)'); go('fiSelUI()'); assert.ok(!go('fiNew.disabled')); assert.equal(go('fiUp.title'),'');
+ assert.equal(go('fiNo("add")'),''); assert.ok(go('fiNo("all")').includes('look, copy and add'));
+ await go('uploadFiles(files)'); let sent=calls.pop(); assert.ok(sent.includes('a (2).txt') && sent.includes('overwrite=0') && asks===0,sent);
+ reply=()=>list('all'); await go('fiLoad("/",1,false)'); await go('uploadFiles(files)'); sent=calls.pop(); assert.ok(sent.includes('overwrite=1') && asks===1,sent);
+ // The place was closed meanwhile: the next one is opened, without going round in circles.
+ let lists=0; roots.roots.shift(); roots.level='look';
+ reply=path=>{ if(path.includes('/roots')) return roots; lists++; return path.includes('app_files')?new box.ApiError(403,'closed'):list('look'); };
+ await go('fiLoad("/",1,false)'); assert.equal(go('FI.root'),'icloud_drive'); assert.equal(lists,2); assert.equal(go('FI.ready'),true);
+ reply=path=>{ if(path.includes('/roots')) return roots; lists++; return new box.ApiError(403,'closed'); };
+ await go('fiLoad("/",1,false)'); assert.equal(lists,3,'the same place again: it stops');
+}
+console.log('Folders of a device in the window: 5 of 5.');
 })().catch(e=>{ console.error(e); process.exit(1); });
