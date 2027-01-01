@@ -3947,7 +3947,7 @@ final class USBBridgeService: ObservableObject {
     /// Opens a full Fast Companion WebDAVSession routed directly over the Reverse USB Tunnel!
     /// Build 76 review (B76-03): with this iPhone's own grant or the cable session; `pairing` uses the
     /// PC's shared password, which the PC takes for pairing calls.
-    func makeUSBWebDAVSession(pairing: Bool = false) async throws -> WebDAVSession {
+    func makeUSBWebDAVSession(pairing: Bool = false, place: String? = nil) async throws -> WebDAVSession {
         guard isRunning else {
             throw ExplorerError("Start USB Cable Mode first.")
         }
@@ -3958,7 +3958,8 @@ final class USBBridgeService: ObservableObject {
             url: "http://127.0.0.1:\(localProxyPort)",
             link: .usb,
             auth: .token(pairing ? peer.token : peer.shareToken),
-            displayName: "\(peer.pcName) (USB)"
+            displayName: "\(peer.pcName) (USB)",
+            place: place
         )
     }
 
@@ -4210,14 +4211,16 @@ struct USBCompanionRouteSource: CompanionRouteSource {
     /// is not tried at all, so a pulled cable costs nothing instead of an 8-second wait per look.
     var cableStandbyLive: @Sendable () -> Bool = { USBBridgeService.cableStandbyLive() }
 
-    func session(_ link: CompanionLink, peerID: String) async -> WebDAVSession? {
+    func session(_ link: CompanionLink, peerID: String) async -> WebDAVSession? { await session(link, peerID: peerID, place: nil) }
+
+    func session(_ link: CompanionLink, peerID: String, place: String?) async -> WebDAVSession? {
         switch link {
         case .usb:
             guard cableStandbyLive(), await MainActor.run(body: {
                 Self.trustedServer(peerID: peerID) != nil
                     && CompanionPeer.same(peerID, pinned: USBBridgeService.shared.connectedPeer?.fingerprint)
             }) else { return nil }
-            guard let session = try? await USBBridgeService.shared.makeUSBWebDAVSession() else { return nil }
+            guard let session = try? await USBBridgeService.shared.makeUSBWebDAVSession(place: place) else { return nil }
             guard await MainActor.run(body: { Self.trustedServer(peerID: peerID) != nil }) else {
                 session.disconnect()
                 return nil
@@ -4231,11 +4234,11 @@ struct USBCompanionRouteSource: CompanionRouteSource {
             }
             guard let found else { return nil }
             return try? await WebDAVSession.connect(url: found.0.urlString, link: .wifi, auth: found.1,
-                                                    pinnedCertSHA256: found.0.pinnedCertSHA256, displayName: found.0.title)
+                                                    pinnedCertSHA256: found.0.pinnedCertSHA256, displayName: found.0.title, place: place)
         case .away:
             // Build 86: a copy that has been let go on from outside, or that began there. Nothing here asks for Face ID.
             guard Away.isBuilt, AwayLock.shared.lets, let server = await MainActor.run(body: { Self.trustedServer(peerID: peerID) }) else { return nil }
-            return try? await AwayWay.open(server)
+            return try? await AwayWay.open(server, place: place)
         }
     }
 

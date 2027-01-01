@@ -1527,11 +1527,11 @@ fn handle_fast_api(
         };
         let shared = config.shared_root();
         let places = rules.map_or(serde_json::Value::Null, |r| r.named(&shared).into_iter().map(|(id, name, _)| {
-            let level = r.level(&id, &shared, config.road);
-            serde_json::json!({ "id": id, "name": name, "level": level.word() })
+            let (level, home) = (r.level(&id, &shared, config.road), r.at_home(&id, &shared));
+            serde_json::json!({ "id": id, "name": name, "level": level.word(), "home": home.word() })
         }).collect());
         let body = format!(
-            "{{\"protocol\":1,\"version\":{},\"hostname\":{},\"root_name\":{},\"peer_id\":{},\"root_id\":{},\"max_streams\":{},\"chunk_size\":{},\"features\":[{}],\"allowed\":[{}],\"road\":\"{}\",\"place\":{},\"level\":\"{}\",\"places\":{places}}}",
+            "{{\"protocol\":1,\"version\":{},\"hostname\":{},\"root_name\":{},\"peer_id\":{},\"root_id\":{},\"max_streams\":{},\"chunk_size\":{},\"features\":[{}],\"allowed\":[{}],\"road\":\"{}\",\"place\":{},\"level\":\"{}\",\"home\":\"{}\",\"places\":{places}}}",
             json_escape(COMPANION_VERSION),
             json_escape(&config.hostname),
             json_escape(&config.current_root_name()),
@@ -1543,7 +1543,8 @@ fn handle_fast_api(
             config.words(&config.gate).iter().map(|w| json_escape(w.word())).collect::<Vec<_>>().join(","),
             config.road.word(),
             json_escape(&config.reach.place),
-            config.reach.level.word()
+            config.reach.level.word(),
+            config.reach.home.word()
         );
         write_simple_response(
             writer,
@@ -1659,7 +1660,8 @@ fn handle_fast_api(
         match list_directory(&config.current_root(), target) {
             Ok(entries) => {
                 use std::fmt::Write as _;
-                let mut json = String::from("{\"entries\":[");
+                // Build 87: and what may be done here, so that the app shows it right after it was changed on the PC.
+                let mut json = format!("{{\"level\":\"{}\",\"home\":\"{}\",\"entries\":[", config.reach.level.word(), config.reach.home.word());
                 for (i, e) in entries.iter().enumerate() {
                     if i > 0 {
                         json.push(',');

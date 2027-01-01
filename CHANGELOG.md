@@ -11,6 +11,7 @@ The published version is [2.0.81](https://github.com/amine-builds/Newexplorer/re
 Development build. Paired device testing is pending. Both the iPhone app and the Windows Companion have changes.
 
 - **Rules for each device** on the PC. On its page in **My devices** you choose the folders that it may open, each with one of three levels: **Look and copy**, **Also add** and **Everything**. Devices that are trusted already keep the shared folder with Everything.
+- The app shows the folders of a PC by name, in the location menu and on the page of the PC. With one folder everything looks as before. What isn't allowed in a folder is grey or missing.
 - A new device begins with Look and copy. You choose it in the question on the PC.
 - A rule that gets narrower counts at once. A copy that runs stops, and the original stays.
 - Replacing, renaming, moving and deleting from outside is one switch for each device. It is off at first, and it never allows more than at home.

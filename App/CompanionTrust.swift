@@ -143,7 +143,7 @@ struct PCTrustRecord: Codable, Equatable, Sendable {
     var name: String
     /// Empty for a Build 58-75 entry, which has no pairing.
     var pairingID: String
-    var state: PCTrustState { didSet { if state != .trusted { away = nil; awayKey = nil } } }
+    var state: PCTrustState { didSet { if state != .trusted { away = nil; awayKey = nil; places = nil } } }
     /// "phone" (revoked on this iPhone) or "pc".
     var revokedBy: String? = nil
     /// Disconnect on this iPhone: trust stays, nothing is accepted from the PC and the link doesn't
@@ -158,6 +158,8 @@ struct PCTrustRecord: Codable, Equatable, Sendable {
     var awayKey: AwayKey? = nil
     /// Build 86: Away was turned off here, and the PC doesn't know it yet.
     var awayIsOff: Bool? = nil
+    /// Build 87: the folders that this PC opens for this iPhone, as it has said last. Nil: an older Companion.
+    var places: [PCPlace]? = nil
 
     /// Build 76 review (B76-17): "Cancel request" on a pairing the PC never approved.
     var cancelledRequest: Bool { revokedBy == "request" }
@@ -372,6 +374,13 @@ final class TrustedPCs: ObservableObject {
         r.away = away
         // The PC has taken the word or the key away. An answer from just before "Allow" doesn't count.
         if let key = r.awayKey, let away, !away.allowed || away.key == false, away.heard.timeIntervalSince(key.at) > 10 { r.awayKey = nil }
+        keep(r)
+    }
+
+    /// Build 87: which folders the PC opens for this iPhone.
+    func heard(_ places: [PCPlace], of fingerprint: String) {
+        guard var r = records[fingerprint], r.state == .trusted, r.places != places else { return }
+        r.places = places
         keep(r)
     }
 
@@ -677,14 +686,14 @@ enum PCRefinder {
 
     /// Build 85: opens a saved PC. Its saved address and the search on this Wi-Fi begin at the same time, and the first answer with
     /// the pinned certificate counts. Before, the search waited until the old address had been given up, up to 15 seconds.
-    static func open(_ server: SavedWebDAVServer, auth: WebDAVAuth) async throws -> WebDAVSession {
+    static func open(_ server: SavedWebDAVServer, auth: WebDAVAuth, place: String? = nil) async throws -> WebDAVSession {
         let entry = currentEntry(for: server, in: .shared) ?? server
         let old: @Sendable () async throws -> WebDAVSession = {
             try await WebDAVSession.connect(url: entry.urlString, link: .wifi, auth: auth, pinnedCertSHA256: entry.pinnedCertSHA256,
-                                            displayName: entry.title)
+                                            displayName: entry.title, place: place)
         }
         guard WiFiStatus.shared.isOnWiFi, TrustedPCs.fingerprint(of: entry) != nil else { return try await old() }
-        return try await first(old, { await find(entry, auth: auth, seconds: oldAddressSeconds) }, drop: { $0.disconnect() })
+        return try await first(old, { await find(entry, auth: auth, seconds: oldAddressSeconds, place: place) }, drop: { $0.disconnect() })
     }
 
     /// As long as the old address is waited for (`WebDAVSession.firstRequest`).
@@ -735,7 +744,7 @@ enum PCRefinder {
 
     /// Looks for the PC on this Wi-Fi and connects at its new address. The saved PC is moved to the new address (trust is kept by
     /// certificate, so it stays). Nil when it isn't found, or when it is still at its saved address.
-    static func find(_ server: SavedWebDAVServer, auth: WebDAVAuth, seconds: Double = searchSeconds) async -> WebDAVSession? {
+    static func find(_ server: SavedWebDAVServer, auth: WebDAVAuth, seconds: Double = searchSeconds, place: String? = nil) async -> WebDAVSession? {
         guard WiFiStatus.shared.isOnWiFi, let fingerprint = TrustedPCs.fingerprint(of: server) else { return nil }
         return await reconnect(
             server,
@@ -745,7 +754,7 @@ enum PCRefinder {
             refreshLink: { USBBridgeService.shared.refreshWiFiLink() },
             search: { addresses(of: fingerprint, seconds: seconds) },
             connect: { url, auth, pin, title in
-                guard let session = try? await WebDAVSession.connect(url: url, link: .wifi, auth: auth, pinnedCertSHA256: pin, displayName: title) else {
+                guard let session = try? await WebDAVSession.connect(url: url, link: .wifi, auth: auth, pinnedCertSHA256: pin, displayName: title, place: place) else {
                     return nil
                 }
                 return (session, session.baseURLString)

@@ -463,6 +463,8 @@ enum Transfer {
     // Copies or moves one item. Returns false when it was skipped.
     @discardableResult
     static func run(_ entry: Entry, from origin: Location, to destination: Location, move: Bool, hooks: TransferHooks) async throws -> Bool {
+        // Build 87: said before anything is copied.
+        if let no = (move ? origin.whyNot(.all) : nil) ?? destination.whyNot(.add) { throw ExplorerError(no, why: .refused) }
         if move, !canMove(from: origin) {
             throw ExplorerError("Items in Photos, archives and picked files can only be copied.", why: .readOnly)
         }
@@ -564,7 +566,8 @@ enum Transfer {
 
     static func canMove(from origin: Location) -> Bool {
         switch origin {
-        case .folder, .place, .share, .sftp, .webdav: return true
+        case .folder, .place, .share, .sftp: return true
+        case .webdav: return origin.allows == .all
         case .photos, .archive, .selectedFiles: return false
         }
     }
@@ -980,8 +983,8 @@ enum Transfer {
                     }
                 }
             }
-            // Build 86: from outside nothing on the PC is replaced.
-            if session.activeLink == .away { question?.replaceUnavailable = AwayWords.onlyLooks }
+            // Build 86: from outside nothing on the PC is replaced. Build 87: nor where the PC lets this iPhone only add.
+            if let no = session.rules.whyNot(.all) { question?.replaceUnavailable = no }
             if let question {
                 switch try await clash(hooks, question) {
                 case .replace:
@@ -1005,7 +1008,7 @@ enum Transfer {
             if !bound { asked = try await folder.whatIsThere(wanted, asked: existingRows.first { $0.name == wanted }?.look) }
             try hooks.meter.check()
             let choice: ConflictChoice
-            if let question = questionOutside(wanted, over: session.activeLink) { choice = try await clash(hooks, question) }
+            if let question = questionWithoutReplace(wanted, session.rules) { choice = try await clash(hooks, question) }
             else if session.capabilities.isCompanion { choice = try await ask(hooks, wanted) }
             else { choice = try await ask(hooks, wanted, for: entry, among: existingRows, in: folder) }
             switch choice {
@@ -1020,7 +1023,7 @@ enum Transfer {
             case .stop: throw TransferStopped()
             }
         }
-        if replacing, session.activeLink == .away { throw ExplorerError(AwayWords.onlyLooks, why: .refused) }
+        if replacing, let no = session.rules.whyNot(.all) { throw ExplorerError(no, why: .refused) }
         // Fixed from here: the name and the revision the person approved are never refreshed.
         let approvedRevision = replacing ? approved : nil
         if !replacing { asked = nil }
@@ -1357,9 +1360,10 @@ enum Transfer {
     }
 
     /// Build 86: a folder is there already, and from outside nothing on the PC is replaced. So the question offers Keep both, Skip and Stop,
-    /// as it does for a file, and the other folders are still copied. Nil: at home it is asked as before.
-    static func questionOutside(_ name: String, over link: CompanionLink) -> ClashQuestion? {
-        link == .away ? ClashQuestion(name: name, replaceUnavailable: AwayWords.onlyLooks) : nil
+    /// as it does for a file, and the other folders are still copied. Nil: it is asked as before. Build 87: the same where the PC lets this
+    /// iPhone only add.
+    static func questionWithoutReplace(_ name: String, _ rules: PCRules) -> ClashQuestion? {
+        rules.whyNot(.all).map { ClashQuestion(name: name, replaceUnavailable: $0) }
     }
 
     private static func clash(_ hooks: TransferHooks, _ question: ClashQuestion) async throws -> ConflictChoice {

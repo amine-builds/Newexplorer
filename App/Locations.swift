@@ -283,7 +283,7 @@ enum Location {
             return keys
         case let .share(server, path): return ["share:\(server.host)/\(server.name)\(path)"]
         case let .sftp(session, path): return ["sftp:\(session.host.lowercased()):\(session.port)\(SFTPSession.normalizePath(path))"]
-        case let .webdav(session, path): return ["webdav:\(session.baseURLString.lowercased())\(WebDAVSession.normalizePath(path))"]
+        case let .webdav(session, path): return ["webdav:\(session.baseURLString.lowercased())\(PCPlace.tag(session.capabilities.placeID))\(WebDAVSession.normalizePath(path))"]
         case let .photos(folder): return ["photos:" + (folder?.id ?? "")]
         case let .archive(ref, inner): return ["archive:" + ref.url.path + "#" + inner]
         case .selectedFiles: return []
@@ -333,7 +333,7 @@ enum Location {
         case let .sftp(session, path):
             return "sftp:\(session.host.lowercased()):\(session.port)/\(session.user)\(SFTPSession.normalizePath(path))"
         case let .webdav(session, path):
-            return "webdav:\(session.baseURLString.lowercased())\(WebDAVSession.normalizePath(path))"
+            return "webdav:\(session.baseURLString.lowercased())\(PCPlace.tag(session.capabilities.placeID))\(WebDAVSession.normalizePath(path))"
         case let .photos(folder):
             return "photos:" + (folder?.id ?? "root")
         case let .archive(ref, inner):
@@ -712,7 +712,8 @@ enum SendRule {
         }
         switch destination {
         case .photos, .selectedFiles, .archive: return false
-        case .share, .sftp, .webdav: return true
+        case .share, .sftp: return true
+        case .webdav: return destination.allows >= .add
         case let .place(place):
             guard place != .iCloudDrive, let root = Places.shared.root(place) else { return false }
             return !same(root.url, sourceFolder)

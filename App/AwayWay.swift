@@ -136,7 +136,7 @@ enum AwayWay {
     static func url(_ ip: String, _ port: Int, path: String) -> String { "https://\(ip):\(port)" + (path == "/" ? "" : path) }
 
     /// Opens the shared folder of this PC from outside. Only after `AwayLock`, and never by itself.
-    static func open(_ server: SavedWebDAVServer) async throws -> WebDAVSession {
+    static func open(_ server: SavedWebDAVServer, place: String? = nil) async throws -> WebDAVSession {
         guard AwayLock.shared.lets else { throw ExplorerError(AwayWords.locked, why: .noAccess) }
         guard let pc = CompanionPeer.normalized(server.pinnedCertSHA256), let door = AwayDoors.shared.door(to: pc),
               let grant = TrustedPCGrants.shared.grant(for: pc) else { throw ExplorerError(AwayWords.isOff, why: .notTrusted) }
@@ -150,7 +150,7 @@ enum AwayWay {
             let pass = AwayPass(pin: pins[0], identity: identity)
             do {
                 return try await WebDAVSession.connect(url: url(ip, port, path: path), link: .away, auth: .token(grant), pinnedCertSHA256: server.pinnedCertSHA256,
-                                                       displayName: server.title, pass: pass)
+                                                       displayName: server.title, pass: pass, place: place)
             } catch {
                 if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
                 if takesNext(&pins, after: error) { continue }
@@ -240,7 +240,7 @@ enum AwayWay {
 
     /// What would change or take away something that is there already. The PC refuses it anyway (`only_looks_and_copies` in server.rs); here
     /// it isn't sent at all. Whether a name is taken only the PC knows.
-    static func changes(_ request: URLRequest) -> Bool {
+    static func changes(_ request: URLRequest, level: PCLevel = .add) -> Bool {
         let path = request.url?.path ?? "/"
         func header(_ name: String) -> String? { request.value(forHTTPHeaderField: name) }
         func folder(_ path: String) -> String { path.split(separator: "/").dropLast().joined(separator: "/") }
@@ -250,6 +250,8 @@ enum AwayWay {
             let call = path.dropFirst("/_nx/v1/".count)
             return request.httpMethod != "GET" && ["clipboard", "companion/update", "phone-key", "pairing/revoke", "diagnostics/report"].contains(String(call))
         }
+        // Build 87: the PC has this iPhone's switch for it on.
+        guard level < .all else { return false }
         switch request.httpMethod {
         case "DELETE": return !isUnfinished
         case "MOVE":

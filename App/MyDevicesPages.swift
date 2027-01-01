@@ -440,6 +440,7 @@ struct DevicePage: View {
             .listRowBackground(Color.clear).listRowInsets(EdgeInsets()).listRowSeparator(.hidden)
             transfers(row)
             if row.server != nil { connection(row) }
+            folders(row)
             details(row)
             if row.cable { update }
             if row.server != nil {
@@ -545,7 +546,12 @@ struct DevicePage: View {
         if row.here || row.server == nil {
             HStack(spacing: 10) {
                 Menu {
-                    OpenInPane { devices.openFiles(of: row, in: $0) }
+                    let places = PCPlace.toChoose(row.record?.places)
+                    if places.isEmpty { OpenInPane { devices.openFiles(of: row, in: $0) } }
+                    // Build 87: the PC opens more than one folder for this iPhone.
+                    ForEach(places) { place in
+                        Menu(place.name, systemImage: "folder") { OpenInPane { devices.openFiles(of: row, place: place.id, in: $0) } }
+                    }
                 } label: { BigButton(title: "Open files", symbol: "folder", filled: true) }
                     .menuOrder(.fixed)
                     .accessibilityIdentifier("device-open-files")
@@ -716,6 +722,21 @@ struct DevicePage: View {
                     .accessibilityLabel(link == .usb ? "Switch to the cable" : "Switch to Wi-Fi")
                     .accessibilityIdentifier("device-switch-" + link.rawValue)
             }
+        }
+    }
+
+    // MARK: Build 87: the folders of the PC that are open for this iPhone
+
+    @ViewBuilder private func folders(_ row: PCRow) -> some View {
+        if row.trusted, let places = row.record?.places, PCPlace.areWorthShowing(places) {
+            Section {
+                ForEach(places) { place in
+                    LabeledContent { Text(place.level.title).multilineTextAlignment(.trailing) } label: { Label(place.name, systemImage: "folder") }
+                        .labelStyle(PlainSymbol())
+                        .accessibilityIdentifier("device-place")
+                }
+                if places.isEmpty { Text("This PC opens no folder for this iPhone.").foregroundStyle(.secondary) }
+            } header: { Text("Folders on this PC") } footer: { Text(PCWords.changeIt) }
         }
     }
 

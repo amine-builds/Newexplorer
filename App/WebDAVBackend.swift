@@ -169,6 +169,12 @@ struct WebDAVCapabilities: Sendable, Equatable {
     var supportsDevice: Bool = false
     /// Build 85: the PC takes a text from this iPhone (`/_nx/v1/clipboard`), once its owner has switched that on.
     var supportsText: Bool = false
+    /// Build 87: the folder of the PC that this session is in, by the PC's own name for it. Nil from an older Companion.
+    var placeID: String? = nil
+    /// Build 87: all folders that the PC opens for this iPhone. Nil from an older Companion, and without the iPhone's own key.
+    var places: [PCPlace]? = nil
+    /// Build 87: what may be done in this one. Nil from an older Companion.
+    var rules: PCRules? = nil
 
     var summaryText: String {
         if isCompanion {
@@ -846,10 +852,28 @@ private struct CompanionCapsJSON: Decodable {
     /// Build 75 (NX075-03).
     let peer_id: String?
     let root_id: String?
+    /// Build 87.
+    struct Place: Decodable { let id: String; let name: String; let level: String; let home: String? }
+    let place: String?
+    let level: String?
+    let home: String?
+    let places: [Place]?
 
     private enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol"
-        case version, hostname, root_name, max_streams, chunk_size, features, peer_id, root_id
+        case version, hostname, root_name, max_streams, chunk_size, features, peer_id, root_id, place, level, home, places
+    }
+
+    var allPlaces: [PCPlace]? {
+        places?.prefix(12).map { PCPlace(id: $0.id, name: String($0.name.prefix(80)), level: PCLevel.read($0.home ?? $0.level) ?? .look) }
+    }
+}
+
+extension PCRules {
+    /// Nil: an older Companion, which says nothing about it.
+    init?(level: String?, home: String?) {
+        guard let now = PCLevel.read(level) else { return nil }
+        self.init(level: now, home: max(now, PCLevel.read(home) ?? now))
     }
 }
 
@@ -861,6 +885,9 @@ private struct CompanionListJSON: Decodable {
         let mtime: Double?
     }
     let entries: [Row]
+    /// Build 87.
+    let level: String?
+    let home: String?
 }
 
 private struct CompanionStatJSON: Decodable {
@@ -980,6 +1007,9 @@ final class WebDAVSession: @unchecked Sendable {
     private var nextRootRefreshID: UInt64 = 0
     var activeRootStamp: String? { sessionLock.withLock { currentRootStamp } }
     private var restartFoundAt: TimeInterval?
+    /// Build 87: what the PC has said last about this folder.
+    private var currentRules: PCRules
+    var rules: PCRules { sessionLock.withLock { currentRules } }
     /// Build 75 (NX075-05): another session to the same PC and the same shared folder that requests go over
     /// now, on the cable or on Wi-Fi. Nil: this session's own route. This session's address and key still
     /// name the PC and the folder; only the way there changes.
@@ -1008,6 +1038,7 @@ final class WebDAVSession: @unchecked Sendable {
         self.displayName = displayName
         self.capabilities = capabilities
         self.currentRootStamp = capabilities.rootStamp
+        self.currentRules = capabilities.rules ?? (capabilities.isCompanion ? .before87(link) : PCRules())
         self.urlSession = urlSession
         self.delegate = delegate
         self.router = capabilities.supportsResumableSwitch && capabilities.peerID != nil && capabilities.rootID != nil
@@ -1150,9 +1181,29 @@ final class WebDAVSession: @unchecked Sendable {
     /// Build 86: from outside it never makes Face ID ask.
     func companionPing() async {
         guard capabilities.isCompanion, link != .usb, activeLink != .away || AwayLock.shared.holds else { return }
-        let req = makeRequest(url: companionAPIURL("caps"), method: "GET", timeout: 5, withMark: false)
-        _ = try? await sendData(req, refreshRoot: false)
+        await askRules()
     }
+
+    /// Build 87: what may be done in this folder now, and which folders there are.
+    private func askRules() async {
+        let req = makeRequest(url: companionAPIURL("caps"), method: "GET", timeout: 5, withMark: false)
+        guard let (data, http) = try? await sendDataOnce(req), (200...299).contains(http.statusCode),
+              let caps = try? JSONDecoder().decode(CompanionCapsJSON.self, from: data) else { return }
+        heard(PCRules(level: caps.level, home: caps.home))
+        Self.tell(caps.allPlaces, of: capabilities.peerID)
+    }
+
+    private func heard(_ rules: PCRules?) { if let rules { sessionLock.withLock { currentRules = rules } } }
+
+    private static func tell(_ places: [PCPlace]?, of peerID: String?) {
+        guard let places, let pc = CompanionPeer.normalized(peerID) else { return }
+        Task { @MainActor in TrustedPCs.shared.heard(places, of: pc) }
+    }
+
+    /// Build 87: which folder of the PC a request means.
+    static let placeHeader = "X-NX-Place"
+    /// The PC has said no because of its rules for this iPhone.
+    static func isAboutRules(_ refusal: String?) -> Bool { ["level", "away", "place-closed", "place-gone"].contains(refusal) }
 
     /// Build 83 (second review): asks NewExplorer Companion for its mark just before "Delete …?" opens. If the PC was
     /// restarted earlier, the yes counts; if it restarts while it is asked, it doesn't. Without an answer the old mark stays,
@@ -1216,9 +1267,11 @@ final class WebDAVSession: @unchecked Sendable {
     /// address and key ends the detour.
     func adoptRoute(_ other: WebDAVSession) {
         // Take over the mark of the run that answers on the adopted route (same mark for a running copy).
-        let mark = other.activeRootStamp
+        let mark = other.activeRootStamp, rules = other.rules
         let unused: WebDAVSession? = sessionLock.withLock {
             guard !isDisconnected else { return other }
+            // Build 87: from outside the same folder may allow less.
+            currentRules = rules
             if let mark, !mark.isEmpty { currentRootStamp = mark }
             if let current = detour { retired.append(current) }
             if other.baseURLString == baseURLString && other.auth == auth {
@@ -1279,6 +1332,8 @@ final class WebDAVSession: @unchecked Sendable {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.httpMethod = method
         if withMark, let root = rootStamp ?? activeRootStamp { req.setValue(root, forHTTPHeaderField: "X-NX-Root") }
+        // Build 87: always by its name. Without one the PC takes the first folder, and which one that is can change.
+        if let place = capabilities.placeID { req.setValue(place, forHTTPHeaderField: Self.placeHeader) }
         if capabilities.isCompanion, !NXDiagnostics.operation.isEmpty {
             req.setValue(NXDiagnostics.operation, forHTTPHeaderField: "X-NX-Operation")
         }
@@ -1341,7 +1396,8 @@ final class WebDAVSession: @unchecked Sendable {
                     auth: targetAuth,
                     pinnedCertSHA256: targetPin,
                     displayName: targetTitle,
-                    pass: targetPass
+                    pass: targetPass,
+                    place: expectedCaps.placeID
                 ) else { return nil }
                 defer { probe.disconnect() }
                 guard probe.baseURLString.caseInsensitiveCompare(targetURL) == .orderedSame,
@@ -1399,6 +1455,8 @@ final class WebDAVSession: @unchecked Sendable {
             retry.setValue(fresh, forHTTPHeaderField: "X-NX-Root")
             return try await sendDataOnce(retry, meter: meter, onBytesReceived: onBytesReceived)
         }
+        // Build 87: the PC allows less here than the app knew, so what can't be done is grey from now on.
+        if capabilities.rules != nil, Self.isAboutRules(Self.refusal(of: result.1)) { await askRules() }
         return result
     }
 
@@ -1413,7 +1471,7 @@ final class WebDAVSession: @unchecked Sendable {
         case .wifi: break
         case .away:
             guard AwayDoors.shared.door(to: capabilities.peerID) != nil else { throw ExplorerError(AwayWords.isOff, why: .notTrusted) }
-            guard !AwayWay.changes(req) else { throw ExplorerError(AwayWords.onlyLooks, status: 403, why: .refused) }
+            guard !AwayWay.changes(req, level: rules.level) else { throw ExplorerError(rules.whyNot(.all) ?? AwayWords.onlyLooks, status: 403, why: .refused) }
             try await AwayLock.shared.open()
         }
     }
@@ -1763,7 +1821,8 @@ final class WebDAVSession: @unchecked Sendable {
 
     /// Why the Companion refused a request, from its `X-NX-Refusal` header (never from the text).
     static func refusal(of response: HTTPURLResponse) -> String? {
-        guard response.statusCode == 409 || response.statusCode == 412 else { return nil }
+        // Build 87: 403 and 404 too, for the rules of a PC.
+        guard [403, 404, 409, 412].contains(response.statusCode) else { return nil }
         return response.value(forHTTPHeaderField: "X-NX-Refusal")?
             .trimmingCharacters(in: .whitespaces).lowercased()
     }
@@ -1831,6 +1890,7 @@ final class WebDAVSession: @unchecked Sendable {
         case "root-changed": return ExplorerError(sharedFolderChangedMessage, status: response.statusCode, why: .otherFolder)
         case "source-changed": return ExplorerError(body.isEmpty ? "The source changed during the copy." : body, status: response.statusCode, why: .sourceChanged)
         // Build 84: not a name that is taken, so a copy doesn't ask its question again.
+        case "place-gone": return ExplorerError(PCWords.gone, status: response.statusCode, why: .notFound)
         case "in-use": return ExplorerError(body.isEmpty ? "A program on the PC has it open." : body, status: response.statusCode, why: .inUse)
         default: break
         }
@@ -1876,7 +1936,7 @@ final class WebDAVSession: @unchecked Sendable {
 
     static func connect(url rawURL: String, link: CompanionLink, auth: WebDAVAuth,
                         pinnedCertSHA256: String? = nil,
-                        displayName: String? = nil, pass: AwayPass? = nil) async throws -> WebDAVSession {
+                        displayName: String? = nil, pass: AwayPass? = nil, place: String? = nil) async throws -> WebDAVSession {
         let (canonicalURL, canonicalString) = try canonicalBaseURL(rawURL)
         // Build 86: every session begins here, so nothing goes unencrypted into the internet, whatever Info.plist allows.
         guard PlainHTTP.mayGo(to: canonicalURL) else { throw ExplorerError(PlainHTTP.refused, why: .refused) }
@@ -1901,7 +1961,9 @@ final class WebDAVSession: @unchecked Sendable {
 
         var caps = WebDAVCapabilities()
         let probeURL = canonicalURL.absoluteString.hasSuffix("/") ? canonicalURL : canonicalURL.appendingPathComponent("")
-        let optReq = firstRequest(to: probeURL, auth: auth)
+        var optReq = firstRequest(to: probeURL, auth: auth)
+        // Build 87: one folder of the PC. Without a name it is the first one.
+        if let place { optReq.setValue(place, forHTTPHeaderField: placeHeader) }
 
         let optResp: HTTPURLResponse
         var upgradeToHTTPS = false
@@ -1932,7 +1994,7 @@ final class WebDAVSession: @unchecked Sendable {
             secure.scheme = "https"
             guard let secureURL = secure.url else { throw ExplorerError("Enter a valid WebDAV URL.") }
             return try await connect(url: secureURL.absoluteString, link: link, auth: auth,
-                                     pinnedCertSHA256: pinnedCertSHA256, displayName: displayName, pass: pass)
+                                     pinnedCertSHA256: pinnedCertSHA256, displayName: displayName, pass: pass, place: place)
         }
 
         let acceptRanges = (optResp.value(forHTTPHeaderField: "Accept-Ranges") ?? "").lowercased()
@@ -1977,6 +2039,7 @@ final class WebDAVSession: @unchecked Sendable {
                 if let hdr = auth.authorizationHeader {
                     capsReq.setValue(hdr, forHTTPHeaderField: "Authorization")
                 }
+                if let place { capsReq.setValue(place, forHTTPHeaderField: placeHeader) }
                 if let (data, resp) = try? await urlSession.data(for: capsReq),
                    let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                    let parsed = try? JSONDecoder().decode(CompanionCapsJSON.self, from: data) {
@@ -1997,6 +2060,9 @@ final class WebDAVSession: @unchecked Sendable {
                         caps.supportsDevice = caps.supportsDevice || features.contains("device-v1")
                         caps.supportsText = caps.supportsText || features.contains("clipboard-v1")
                     }
+                    caps.placeID = parsed.place.flatMap { $0.isEmpty ? nil : $0 }
+                    caps.places = parsed.allPlaces
+                    caps.rules = PCRules(level: parsed.level, home: parsed.home)
                     // OPTIONS and /caps must agree; when they don't, neither is trusted.
                     if let id = parsed.peer_id.flatMap(CompanionPeer.normalized) {
                         if caps.peerID == nil { caps.peerID = id } else if caps.peerID != id { caps.peerID = nil }
@@ -2037,7 +2103,16 @@ final class WebDAVSession: @unchecked Sendable {
             throw ExplorerError(CompanionTransportRouter.refusedMessage, why: .otherKey)
         }
 
-        let resolvedTitle: String = {
+        // Build 87: another folder than the one that was asked for, also one of an older Companion, never takes its place.
+        if let place, caps.isCompanion, caps.placeID != place {
+            urlSession.invalidateAndCancel()
+            tell(caps.places, of: caps.peerID)
+            let isGone = caps.places?.contains { $0.id == place } == true
+            throw ExplorerError(isGone ? PCWords.gone : PCWords.closed, status: isGone ? 404 : 403, why: isGone ? .notFound : .refused)
+        }
+        tell(caps.places, of: caps.peerID)
+
+        let ownTitle: String = {
             if let d = displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !d.isEmpty { return d }
             if let host = caps.serverHostname, let root = caps.rootName { return "\(host)/\(root)" }
             if let host = canonicalURL.host {
@@ -2046,6 +2121,8 @@ final class WebDAVSession: @unchecked Sendable {
             }
             return canonicalString
         }()
+        // Build 87: with several folders of a PC its name alone doesn't say which one this is.
+        let placeName = PCPlace.toChoose(caps.places).first { $0.id == caps.placeID }?.name
 
         return WebDAVSession(
             baseURL: canonicalURL,
@@ -2053,7 +2130,7 @@ final class WebDAVSession: @unchecked Sendable {
             link: link,
             auth: auth,
             pinnedCertSHA256: pinnedCertSHA256,
-            displayName: resolvedTitle,
+            displayName: placeName.map { ownTitle + "/" + $0 } ?? ownTitle,
             capabilities: caps,
             urlSession: urlSession,
             delegate: delegate,
@@ -2106,6 +2183,7 @@ final class WebDAVSession: @unchecked Sendable {
             let (data, http) = try await sendData(req, meter: meter)
             try Self.checkHTTP(http, data: data)
             let decoded = try JSONDecoder().decode(CompanionListJSON.self, from: data)
+            heard(PCRules(level: decoded.level, home: decoded.home))
             return decoded.entries.compactMap { row in
                 guard (try? safeName(row.name)) != nil, !HiddenNames.isLeftOut(row.name) else { return nil }
                 return Entry(

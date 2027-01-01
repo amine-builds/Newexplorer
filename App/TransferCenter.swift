@@ -908,7 +908,7 @@ final class TransferCenter: ObservableObject {
     /// away from the PC there, and that is said before anything is copied.
     private func lookBefore(_ origin: Location, move: Bool) async throws {
         guard activeRoutesProvider().contains(.away) else { return }
-        if move, case let .webdav(session, _) = origin, session.activeLink == .away { throw ExplorerError(AwayWords.onlyLooks, why: .refused) }
+        if move, case let .webdav(session, _) = origin, session.activeLink == .away, let no = session.rules.whyNot(.all) { throw ExplorerError(no, why: .refused) }
         try await AwayLock.shared.open(byHand: true)
         AwayLock.shared.uses(self, true)
     }

@@ -59,6 +59,8 @@ struct CompanionRouteFacts: Sendable, Equatable {
 protocol CompanionRouteSource: Sendable {
     /// A new, connected session to the PC with this peer id over `link`, or nil when that link is down.
     func session(_ link: CompanionLink, peerID: String) async -> WebDAVSession?
+    /// Build 87: to one folder of this PC. Nil: the first one, as an older Companion has it.
+    func session(_ link: CompanionLink, peerID: String, place: String?) async -> WebDAVSession?
     /// The session over Wi-Fi, or from outside, is to a saved PC that is trusted, with a pinned certificate and a Companion key.
     func trustedOverWiFi(_ session: WebDAVSession) async -> Bool
     /// The PC has no live connection on the cable, neither waiting nor in use.
@@ -73,6 +75,7 @@ protocol CompanionRouteSource: Sendable {
 
 extension CompanionRouteSource {
     func isOpenFromOutside(_ peerID: String) async -> Bool { false }
+    func session(_ link: CompanionLink, peerID: String, place: String?) async -> WebDAVSession? { await session(link, peerID: peerID) }
     func cableIsOut() -> Bool { false }
     func cableGoesToAnotherPC(than peerID: String?) -> Bool { false }
     /// Build 83 (second review): for this PC the cable is out, also while another PC is on it. A folder's requests only
@@ -462,7 +465,7 @@ extension WebDAVSession {
                 return await self.wasStartedAgain(since: mark)
             },
             candidate: { [weak self] link in
-                guard let self, let peer = facts.peerID, let next = await source.session(link, peerID: peer) else { return nil }
+                guard let self, let peer = facts.peerID, let next = await source.session(link, peerID: peer, place: self.capabilities.placeID) else { return nil }
                 let nextTrusted = link != .usb ? await source.trustedOverWiFi(next) : false
                 return CompanionRouteCandidate(
                     facts: CompanionRouteFacts(next, trustedWithToken: nextTrusted),

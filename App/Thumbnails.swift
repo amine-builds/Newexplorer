@@ -206,7 +206,7 @@ enum Thumbnail {
     }
     /// A picture in a NewExplorer Companion folder, which the PC draws.
     static func remoteVersion(_ session: WebDAVSession, path: String, row: Entry) -> String {
-        "remote|" + session.baseURLString + "|" + path + stamp(row)
+        "remote|" + session.baseURLString + PCPlace.tag(session.capabilities.placeID) + "|" + path + stamp(row)
     }
     /// A picture on a share, an SFTP server or in an archive, drawn from a copy.
     static func fetchedVersion(place: String, row: Entry) -> String {

@@ -313,7 +313,7 @@ final class Pane: ObservableObject {
             let canCut = canCopy && makeShelf(move: true).canCut
             let canCompress = !selected.isEmpty && found == nil && canWriteZipHere && allRootItems
             let canShare = !selected.isEmpty && selected.allSatisfy { !$0.isFolder && $0.placeRole != .unavailable }
-            let canDelete = !selected.isEmpty && !location.isFileSelection && !location.isArchive && found == nil && allRootItems
+            let canDelete = !selected.isEmpty && location.allows == .all && !location.isFileSelection && !location.isArchive && found == nil && allRootItems
             return SelectionMenuPlan(
                 row: row,
                 isGroupSelection: true,
@@ -338,7 +338,7 @@ final class Pane: ObservableObject {
         } else {
             inPlaceNonRoot = false
         }
-        let canDelete = homeFolder == nil && !location.isFileSelection && !location.isArchive && isSelectable(row) && isRootItem
+        let canDelete = homeFolder == nil && location.allows == .all && !location.isFileSelection && !location.isArchive && isSelectable(row) && isRootItem
         return SelectionMenuPlan(
             row: row,
             isGroupSelection: false,
@@ -350,7 +350,7 @@ final class Pane: ObservableObject {
             canShare: !row.isFolder && available,
             canDelete: canDelete,
             showsIndividualInfo: row.placeRole != .unavailable,
-            showsIndividualRename: homeFolder == nil && !inPlaceNonRoot && !isPhotos && !location.isFileSelection && !location.isArchive,
+            showsIndividualRename: homeFolder == nil && location.allows == .all && !inPlaceNonRoot && !isPhotos && !location.isFileSelection && !location.isArchive,
             deleteTargets: canDelete ? [row] : []
         )
     }
@@ -493,7 +493,7 @@ final class Pane: ObservableObject {
             return PaneSpot(kind: .sftp, id: saved.id, path: SFTPSession.normalizePath(path).split(separator: "/").map(String.init))
         case let .webdav(session, path):
             guard let saved = SavedWebDAVServers.shared.match(session) else { return nil }
-            return PaneSpot(kind: .webdav, id: saved.id, path: WebDAVSession.normalizePath(path).split(separator: "/").map(String.init))
+            return PaneSpot(kind: .webdav, place: session.capabilities.placeID.flatMap { $0 == PCPlace.shared ? nil : $0 }, id: saved.id, path: WebDAVSession.normalizePath(path).split(separator: "/").map(String.init))
         case .selectedFiles, .archive:
             return nil
         }
@@ -581,7 +581,7 @@ final class Pane: ObservableObject {
                 }
             }
             do {
-                if try await connectWebDAV(saved, path: spot.path, recordHistory: recordHistory, restoring: true) { return true }
+                if try await connectWebDAV(saved, place: spot.place, path: spot.path, recordHistory: recordHistory, restoring: true) { return true }
             } catch {
                 if generation != ticket { return true }
                 let words = NXProblem.text(error, doing: .restore, at: saved.isCompanion ? .pc(.wifi) : NXPlace(.webdav))
@@ -617,7 +617,7 @@ final class Pane: ObservableObject {
     }
     // Connects to a remembered WebDAV / Companion server. False when its credentials are missing.
     @discardableResult
-    func connectWebDAV(_ saved: SavedWebDAVServer, path: [String] = [], recordHistory: Bool = true, restoring: Bool = false) async throws -> Bool {
+    func connectWebDAV(_ saved: SavedWebDAVServer, place: String? = nil, path: [String] = [], recordHistory: Bool = true, restoring: Bool = false) async throws -> Bool {
         guard let auth = SavedWebDAVServers.shared.auth(for: saved) else { return false }
         let record = restoring && saved.isCompanion ? TrustedPCs.shared.record(for: saved) : nil
         let grant = record.flatMap { TrustedPCGrants.shared.grant(for: $0.fingerprint) }
@@ -636,11 +636,11 @@ final class Pane: ObservableObject {
         // cable is the only way.
         let bridge = USBBridgeService.shared
         let overCable = saved.isCompanion && (!restoring || !WiFiStatus.shared.isOnWiFi) && !(bridge.wifiOutboundReady && bridge.linkedServerID == saved.id)
-            ? await bridge.cableSession(to: PCRow.fingerprint(of: saved)) : nil
+            ? await bridge.cableSession(to: PCRow.fingerprint(of: saved), place: place) : nil
         do {
             // Build 85: a PC is looked for on this Wi-Fi at the same time, because it may have a new address. An old address can now
             // belong to another PC: then the original pin says no, and that answer is shown unchanged unless the original PC is found.
-            if let overCable { session = overCable } else { session = saved.isCompanion ? try await PCRefinder.open(saved, auth: auth) : try await WebDAVSession.connect(
+            if let overCable { session = overCable } else { session = saved.isCompanion ? try await PCRefinder.open(saved, auth: auth, place: place) : try await WebDAVSession.connect(
                 url: saved.urlString,
                 link: .wifi,
                 auth: auth,
@@ -2729,7 +2729,7 @@ struct PaneView: View {
         }
     }
     private var canCreateTextFile: Bool {
-        if local || isSFTP || isWebDAV { return true }
+        if local || isSFTP || isWebDAV { return pane.location.allows >= .add }
         if let place = currentPlace { return places.hasRoot(place) }
         return false
     }
@@ -2737,7 +2737,8 @@ struct PaneView: View {
         guard !row.isFolder, !row.inCloud, PlainTextFile.canEdit(row.name),
               (row.bytes ?? 0) <= Int64(PlainTextFile.maxBytes) else { return false }
         switch base(row) {
-        case .folder, .sftp, .webdav: return true
+        case .folder, .sftp: return true
+        case .webdav: return base(row).allows == .all
         case .place: return row.placeRole == .rootItem
         default: return false
         }
@@ -2770,10 +2771,10 @@ struct PaneView: View {
             }
         } }
     }
-    private func connectSavedWebDAV(_ item: SavedWebDAVServer) {
+    private func connectSavedWebDAV(_ item: SavedWebDAVServer, place: String? = nil) {
         NXDiagnostics.asOne { Task {
             do {
-                if try await pane.connectWebDAV(item) == false {
+                if try await pane.connectWebDAV(item, place: place) == false {
                     webdavPrefill = item
                     connectingWebDAV = true
                 } else { NXStep.did(.connect, at: .of(pane.location)) }
@@ -2787,6 +2788,7 @@ struct PaneView: View {
     private func opens(_ what: MyDevices.Opening.What) {
         switch what {
         case let .pc(item), let .webdav(item): connectSavedWebDAV(item)
+        case let .place(item, place): connectSavedWebDAV(item, place: place)
         case .away:
             // Build 86: the page of the PC has made the connection already.
             NXDiagnostics.asOne { Task { if let session = AwayOpening.shared.take() { await pane.open(.webdav(session, "/")) } } }
@@ -2842,8 +2844,20 @@ struct PaneView: View {
 
     @ViewBuilder private var pcChoices: some View {
         ForEach(savedPCs) { item in
-            Button(item.title, systemImage: "laptopcomputer") { connectSavedWebDAV(item) }
-                .accessibilityIdentifier("saved-pc-" + label)
+            let places = PCPlace.toChoose(TrustedPCs.shared.record(for: item)?.places)
+            if places.isEmpty {
+                Button(item.title, systemImage: "laptopcomputer") { connectSavedWebDAV(item) }
+                    .accessibilityIdentifier("saved-pc-" + label)
+            } else {
+                // Build 87: the PC opens more than one folder for this iPhone.
+                Menu {
+                    ForEach(places) { place in
+                        Button(place.name, systemImage: "folder") { connectSavedWebDAV(item, place: place.id) }
+                            .accessibilityIdentifier("saved-pc-place-" + label)
+                    }
+                } label: { Label(item.title, systemImage: "laptopcomputer") }
+                    .accessibilityIdentifier("saved-pc-" + label)
+            }
         }
         Button("My devices", systemImage: "laptopcomputer.and.iphone") { MyDevices.shared.panel = true }
             .accessibilityIdentifier("connect-usb-" + label)
@@ -3053,7 +3067,7 @@ struct PaneView: View {
                         Button("Batch rename selected…", systemImage: "character.cursor.ibeam") {
                             batchRename(selectedRows)
                         }
-                        .disabled(selectedRows.isEmpty || pane.found != nil)
+                        .disabled(selectedRows.isEmpty || pane.found != nil || pane.location.allows < .all)
                         .accessibilityIdentifier("batch-rename-" + label)
                     }
                     if local || currentPlace != nil {
@@ -3067,6 +3081,7 @@ struct PaneView: View {
                             newName = ""
                             naming = true
                         }
+                        .disabled(pane.location.allows < .add)
                         if canCreateTextFile {
                             Button("New text file", systemImage: "doc.badge.plus") {
                                 newFileName = ""
@@ -3076,7 +3091,7 @@ struct PaneView: View {
                     }
                     Button("Delete selected…", systemImage: "trash", role: .destructive) {
                         requestDelete(pane.deleteTargets(forContextRow: nil))
-                    }.disabled(selectedRows.isEmpty || pane.location.isFileSelection || archiveLocation || pane.found != nil)
+                    }.disabled(selectedRows.isEmpty || pane.location.isFileSelection || archiveLocation || pane.found != nil || pane.location.allows < .all)
                     if local || currentPlace != nil {
                         Button("Find duplicates and empty folders", systemImage: "magnifyingglass") { scan() }
                     }
@@ -3237,7 +3252,7 @@ struct PaneView: View {
                 sendBarButton
                 Spacer()
                 Button { paste() } label: { Label("Paste here", systemImage: "doc.on.clipboard") }
-                    .disabled(!canPaste || pane.busy || pane.message != nil || pane.location.isFileSelection || archiveLocation)
+                    .disabled(!canPaste || pane.busy || pane.message != nil || pane.location.isFileSelection || archiveLocation || pane.location.allows < .add)
                     .accessibilityIdentifier("paste-" + label)
             }.font(.subheadline.weight(.semibold)).padding(10)
         }

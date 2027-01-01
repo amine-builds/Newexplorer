@@ -468,7 +468,7 @@ final class ViewerModel: ObservableObject {
 
     func remoteEditTarget(for entry: Entry) -> (url: URL, remote: RemoteTextTarget)? {
         guard Self.mayEditRemotely(entry), let localURL = prepared[entry.id],
-              let remote = remoteTargets[entry.id] else { return nil }
+              let remote = remoteTargets[entry.id], source.allows == .all else { return nil }
         switch source {
         case .sftp, .webdav: return (localURL, remote)
         default: return nil

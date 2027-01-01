@@ -188,7 +188,8 @@ final class MyDevices: ObservableObject {
     struct Page: Identifiable, Equatable { let id: String; var sendsText = false }
     struct Opening: Equatable {
         /// `away`: from outside; `AwayOpening` has the connection.
-        enum What: Equatable { case pc(SavedWebDAVServer), away(SavedWebDAVServer), cable, share(SavedShare), sftp(SavedSFTPServer), webdav(SavedWebDAVServer) }
+        /// `place`: one folder of a PC that has several (Build 87).
+        enum What: Equatable { case pc(SavedWebDAVServer), place(SavedWebDAVServer, String), away(SavedWebDAVServer), cable, share(SavedShare), sftp(SavedSFTPServer), webdav(SavedWebDAVServer) }
         /// "A" or "B".
         let pane: String
         let what: What
@@ -218,8 +219,9 @@ final class MyDevices: ObservableObject {
     }
 
     /// "Open in pane A" and "Open in pane B" of a PC.
-    func openFiles(of row: PCRow, in pane: String) {
-        if row.inUse == .away { Task { await AwayOpening.shared.open(row, pane: pane) } }
+    func openFiles(of row: PCRow, place: String? = nil, in pane: String) {
+        if row.inUse == .away { Task { await AwayOpening.shared.open(row, pane: pane, place: place) } }
+        else if let server = row.server, let place { open(.place(server, place), in: pane) }
         else { open(row.server.map { .pc($0) } ?? .cable, in: pane) }
     }
 
@@ -274,9 +276,9 @@ extension USBBridgeService {
     func hasOnCable(_ pc: String?) -> Bool { usbOutboundReady && pc != nil && CompanionPeer.same(connectedPeer?.fingerprint, pinned: pc) }
 
     /// A session over the cable, when the cable goes to the PC with this certificate. Nil otherwise.
-    func cableSession(to pc: String?) async -> WebDAVSession? {
+    func cableSession(to pc: String?, place: String? = nil) async -> WebDAVSession? {
         guard hasOnCable(pc), let pc,
-              let session = await Self.connectWithin(8, { try await self.makeUSBWebDAVSession() }) else { return nil }
+              let session = await Self.connectWithin(8, { try await self.makeUSBWebDAVSession(place: place) }) else { return nil }
         guard CompanionPeer.same(session.capabilities.peerID, pinned: pc) else { session.disconnect(); return nil }
         return session
     }
@@ -385,7 +387,7 @@ final class AwayOpening: ObservableObject {
 
     /// Without a `pane`: pane A, or the one of the last try. Build 86: the words when it didn't work, for a pane that offers it itself.
     @discardableResult
-    func open(_ row: PCRow, pane: String? = nil) async -> String? {
+    func open(_ row: PCRow, pane: String? = nil, place: String? = nil) async -> String? {
         guard opening == nil, let server = row.server, let pc = row.fingerprint else { return nil }
         let pane = pane ?? panes[pc] ?? "A"
         panes[pc] = pane
@@ -395,7 +397,7 @@ final class AwayOpening: ObservableObject {
             try await AwayLock.shared.open(byHand: true)
             opening = pc
             defer { opening = nil }
-            let session = try await AwayWay.open(server)
+            let session = try await AwayWay.open(server, place: place)
             NXStep.ended(.connect, at: .pc(.away), began: began)
             panes[pc] = nil
             TrustedPCs.shared.answersAgain(pc)

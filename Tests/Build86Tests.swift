@@ -174,8 +174,8 @@ final class Build86Tests: XCTestCase {
 
     /// A folder with the same name is there on the PC. From outside the question offers Keep both, Skip and Stop, as for a file, and no Replace.
     func testB86AFolderWithTheSameNameOutside() {
-        XCTAssertEqual(Transfer.questionOutside("Photos", over: .away), ClashQuestion(name: "Photos", replaceUnavailable: AwayWords.onlyLooks))
-        for link in [CompanionLink.usb, .wifi] { XCTAssertNil(Transfer.questionOutside("Photos", over: link), "at home as before") }
+        XCTAssertEqual(Transfer.questionWithoutReplace("Photos", .before87(.away)), ClashQuestion(name: "Photos", replaceUnavailable: AwayWords.onlyLooks))
+        for link in [CompanionLink.usb, .wifi] { XCTAssertNil(Transfer.questionWithoutReplace("Photos", .before87(link)), "at home as before") }
     }
 
     func testB86NoSmallPicturesByThemselvesOnMobileData() {
