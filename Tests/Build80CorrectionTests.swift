@@ -120,7 +120,7 @@ final class Build80CorrectionTests: XCTestCase {
         XCTAssertEqual(asked, [false, true])
         XCTAssertEqual(paneSends, 1)
         XCTAssertEqual(freshSends, 1)
-        XCTAssertEqual(sender.notice, NXSendReport.Outcome.sent.text)
+        XCTAssertEqual(sender.notice, NXReportSender.words(new: .said(.sent), on: nil))
         // An HTTP answer such as 409 leads to no other try.
         asked = []
         sender.configure { fresh, _ in
@@ -129,7 +129,7 @@ final class Build80CorrectionTests: XCTestCase {
         }
         await tap()
         XCTAssertEqual(asked, [false])
-        XCTAssertEqual(sender.notice, NXSendReport.Outcome.noFolder.text)
+        XCTAssertEqual(sender.notice, NXReportSender.words(new: .said(.noFolder), on: nil))
     }
 
     // MARK: R1-03

@@ -32,7 +32,7 @@ Development build. Paired device testing is pending. Both the iPhone app and the
 - Away needs one rule in your router, and a line that lets calls in from outside. The Companion shows how, and says when the address of your line is one that many homes share.
 - A copy that began at home and lost the PC asks once whether it may go on from outside.
 - Addresses with **http://** work only in your home network. For a server in the internet the app asks for **https://**, before anything is sent.
-- **Send report to PC** sends with one tap. Away from home the app keeps the last five, each with its own screen, and tries again when you open it at home. One tap is one report, and one that waits says why.
+- **Send report to PC** sends with one tap. Away from home the app keeps the last five, each with its own screen, and tries again when you open it at home. One tap is one report, and one that waits says why. The answer to your tap comes first, and the earlier ones after it, with their number on each PC.
 - Without Wi-Fi the app says at once that your PC isn't here, and offers **Open it away from home**.
 - **Connect** on the page of a PC finds the best way by itself: the cable, then your Wi-Fi at home, then Away with Face ID.
 - In the Companion, hold and drag over files to select them, from everywhere in a row. Drag a file by its icon or its name. At the edge the list scrolls.

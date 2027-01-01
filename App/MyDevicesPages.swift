@@ -79,6 +79,7 @@ struct MyDevicesHost: ViewModifier {
             }
             .onReceive(devices.openings) { show($0.pane) }
             .onChange(of: bridge.usbOutboundReady || bridge.wifiOutboundReady, initial: true) { was, ready in
+                ways.look()
                 devices.note()
                 if was, !ready, scenePhase == .active, ProcessInfo.processInfo.systemUptime - frontSince > 10, bridge.isRunning || bridge.wifiLinkActive {
                     ways.lastOneBroke()
@@ -87,8 +88,10 @@ struct MyDevicesHost: ViewModifier {
             // The next cable that comes in counts first again.
             .onChange(of: bridge.usbOutboundReady) { _, ready in
                 if !ready { ChosenWay.shared.cableIsOut() }
+                ways.look()
                 devices.note()
             }
+            .onChange(of: bridge.wifiOutboundReady) { _, _ in ways.look() }
             .onChange(of: scenePhase, initial: true) { _, phase in
                 if phase == .active { frontSince = ProcessInfo.processInfo.systemUptime }
                 // Build 86: Face ID's own window makes the app only inactive.
@@ -689,7 +692,7 @@ struct DevicePage: View {
 
     private func way(_ link: CompanionLink, _ row: PCRow, state: String, canSwitch: Bool) -> some View {
         let used = row.inUse == link && row.open, isHere = link == .usb ? row.cable : row.wifi
-        let tries = ways.trying.map { $0.pc == row.fingerprint && $0.link == link && $0.otherStays } ?? false
+        let tries = ways.trying.map { $0.pc == row.fingerprint && $0.link == link && ($0.otherStays || $0.otherWent) } ?? false
         return HStack(spacing: 12) {
             Image(link == .usb ? "conn-usb" : "conn-wifi").renderingMode(.template).resizable().scaledToFit().frame(width: 28, height: 24)
                 .foregroundStyle(isHere && row.open ? Seaglass.green : .secondary)

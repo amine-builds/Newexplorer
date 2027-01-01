@@ -322,7 +322,7 @@ enum ConnectionIndicator {
     static func bubble(_ details: [Detail], trying: WaySwitch.Try? = nil, no: WaySwitch.No? = nil, waiting: WaySwitch.No? = nil, cableOnly: Bool = false, browsing: Bool = false,
                        offline: (name: String, seen: Date?)? = nil, awayUntil: [String: Date] = [:], now: Date = Date()) -> Bubble {
         if let trying { return Bubble(title: WaySwitch.tryingTitle(trying), lines: WaySwitch.stays(trying).map { [$0 + " until it works."] } ?? []) }
-        if let no { return Bubble(title: WaySwitch.noTitle(no.of), lines: [WaySwitch.stays(no.of).map { $0 + ". Copies go on." } ?? no.words], failed: true) }
+        if let no { return Bubble(title: WaySwitch.noTitle(no.of), lines: [WaySwitch.underTitle(no)], failed: true) }
         if details.isEmpty {
             if cableOnly {
                 return Bubble(title: "Cable in, PC Companion not linked", lines: ["Is NewExplorer Companion open on the PC? A charger alone can’t show that a PC is there."])

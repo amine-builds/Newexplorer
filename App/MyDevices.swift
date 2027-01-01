@@ -314,10 +314,19 @@ extension USBBridgeService {
         }, isLinked: {
             guard self.wifiOutboundReady, let id = self.linkedServerID, let linked = self.wifiLinkCandidates.first(where: { $0.id == id }) else { return false }
             return PCRow.fingerprint(of: linked) == one.pc
-        }, waits: { self.linkWaitsFor == server.id ? LinkTurn.words(busy: self.wifiLinkPCName, cableStays: one.otherStays) : nil }, no: {
+        }, waits: { self.linkWaitsFor == server.id ? LinkTurn.words(busy: self.wifiLinkPCName, cableStays: one.otherStays && self.isThere(one.pc, over: .usb)) : nil }, no: {
             if case let .failed(words) = self.wifiLinkState { return words }
             return nil
         })
+    }
+
+    /// Build 86: this way to the PC is there now. While the Wi-Fi link goes to this PC, it knows that better than an open folder.
+    func isThere(_ pc: String?, over link: CompanionLink) -> Bool {
+        let row = MyDevices.shared.rows(bridge: self).first { CompanionPeer.same($0.fingerprint, pinned: pc) }
+        if link == .usb { return row?.cable == true }
+        let linked = wifiLinkActive ? linkedServerID.flatMap { id in wifiLinkCandidates.first { $0.id == id } } : nil
+        if let linked, CompanionPeer.same(PCRow.fingerprint(of: linked), pinned: pc) { return wifiOutboundReady }
+        return row?.wifi == true
     }
 
     /// The cable goes to the PC with this certificate.
@@ -456,6 +465,9 @@ final class AwayOpening: ObservableObject {
     private var session: WebDAVSession?
     /// The pane of a try that went wrong, by certificate. "Try again" opens it there.
     private var panes: [String: String] = [:]
+    private let lock: AwayLock
+
+    init(lock: AwayLock = .shared) { self.lock = lock }
 
     /// Without a `pane`: pane A, or the one of the last try. Build 86: with the words when it didn't work, for a pane that offers it itself.
     @discardableResult
@@ -466,7 +478,7 @@ final class AwayOpening: ObservableObject {
         problem = nil
         let began = ProcessInfo.processInfo.systemUptime
         do {
-            try await AwayLock.shared.open(byHand: true)
+            try await lock.open(byHand: true)
             opening = pc
             defer { opening = nil }
             let session = try await AwayWay.open(server, place: place)

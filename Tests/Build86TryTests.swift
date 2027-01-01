@@ -34,7 +34,7 @@ final class Build86TryTests: XCTestCase {
         first.send(from: .menu)
         XCTAssertTrue(first.sending, "nobody is asked first")
         await ended(first)
-        XCTAssertEqual(first.notice, NXReportSender.isKept)
+        XCTAssertEqual(first.notice, "New report not sent yet. NewExplorer tries again when you open it at home. It has the screen of this tap and the latest notes of the app.")
         XCTAssertNotNil(first.statusLine)
         XCTAssertEqual(NXSendReport.kept(defaults).map(\.screen), [then])
         XCTAssertEqual(sent, [], "nothing has left the iPhone")
@@ -46,7 +46,7 @@ final class Build86TryTests: XCTestCase {
         again.linkReady()
         await ended(again)
         XCTAssertEqual(sent, [then], "what the screen showed at the tap")
-        XCTAssertEqual(again.notice, NXSendReport.Outcome.sent.text)
+        XCTAssertEqual(again.notice, "One earlier report was saved on your PC.")
         XCTAssertEqual(NXSendReport.kept(defaults), [])
         XCTAssertNil(again.statusLine)
         again.linkReady()
@@ -62,7 +62,7 @@ final class Build86TryTests: XCTestCase {
         one.configure { fresh, _ in fresh ? nil : NXReportTarget(supportsReport: true, fromPane: true, send: { _, _ in throw URLError(.timedOut) }) }
         one.send(from: .settings)
         await ended(one)
-        XCTAssertEqual(one.notice, NXReportSender.isKept)
+        XCTAssertEqual(one.notice, NXReportSender.words(new: .kept, on: nil))
         XCTAssertEqual(NXSendReport.kept(defaults).count, 1)
         // Still no answer at the next contact: it goes on waiting, without a word.
         one.notice = nil
@@ -76,7 +76,7 @@ final class Build86TryTests: XCTestCase {
         two.configure { _, _ in NXReportTarget(supportsReport: true, fromPane: true, send: { _, _ in .noFolder }) }
         two.send(from: .settings)
         await ended(two)
-        XCTAssertEqual(two.notice, NXSendReport.Outcome.noFolder.text)
+        XCTAssertEqual(two.notice, "New report not sent. " + NXSendReport.Outcome.noFolder.text)
         XCTAssertEqual(NXSendReport.kept(others), [])
         // Nobody would ever take it.
         let (three, none) = sender("nobody")
@@ -84,7 +84,7 @@ final class Build86TryTests: XCTestCase {
         three.screen = { nil }
         three.send(from: .menu)
         await ended(three)
-        XCTAssertEqual(three.notice, NXReportSender.nobody)
+        XCTAssertEqual(three.notice, "New report not sent. No PC is trusted yet. Pair yours in My devices first, then send it again.")
         XCTAssertEqual(NXSendReport.kept(none), [])
     }
 
@@ -391,14 +391,15 @@ final class Build86TryTests: XCTestCase {
         XCTAssertEqual(first.saved.count, 1)
         XCTAssertEqual(second.asked, [], "it can't know that the first one has it")
         XCTAssertEqual(looks, [nil, pc])
-        XCTAssertEqual(one.notice, NXSendReport.Outcome.sent.text)
+        XCTAssertEqual(one.notice, "New report saved in the report folder on your PC.")
         XCTAssertEqual(one.kept, [])
 
         // Now the PC goes with the answer. The report waits for this PC, not for any.
+        one.notice = nil
         first.does = [.losesTheAnswer, .isNotThere]
         one.send(from: .menu)
         await ended(one)
-        XCTAssertEqual(one.notice, NXReportSender.isKept)
+        XCTAssertEqual(one.notice, "New report not confirmed yet by your PC. NewExplorer tries again when you open it at home.")
         XCTAssertEqual(NXSendReport.kept(defaults).map(\.pc), [pc])
         XCTAssertEqual(NXSendReport.kept(defaults).first?.number, first.asked.last)
         isHere = false
@@ -411,7 +412,7 @@ final class Build86TryTests: XCTestCase {
         prepare(again)
         again.linkReady()
         await ended(again)
-        XCTAssertEqual(again.notice, NXSendReport.Outcome.sent.text)
+        XCTAssertEqual(again.notice, "One earlier report was saved on your PC.")
         XCTAssertEqual(first.saved.count, 2, "two taps, two reports")
         XCTAssertEqual(second.saved, [])
         XCTAssertEqual(NXSendReport.kept(defaults), [])
@@ -423,19 +424,21 @@ final class Build86TryTests: XCTestCase {
         let first = Takes(pc), second = Takes(other), (one, _) = sender("free")
         one.screen = { nil }
         one.makeBody = { _ in Data("{}".utf8) }
+        one.nameOf = { [pc, other] in $0 == pc ? "PC A" : $0 == other ? "PC B" : nil }
         one.configure { fresh, only in only != nil ? nil : fresh ? second.target(fromPane: false) : first.target(fromPane: true) }
         first.does = [.isNotThere]
         one.send(from: .menu)
         await ended(one)
         XCTAssertEqual(first.saved, [])
         XCTAssertEqual(second.saved, first.asked)
-        XCTAssertEqual(one.notice, NXSendReport.Outcome.sent.text)
+        XCTAssertEqual(one.notice, "New report saved in the report folder on PC B.", "the one that has it, not the one that was asked first")
         for code in [URLError.Code.timedOut, .networkConnectionLost, .badServerResponse, .cancelled] { XCTAssertFalse(NXSendReport.neverArrived(URLError(code)), "\(code)") }
     }
 
     /// An older Companion can't say whether it has the report. So nobody sends it again, and the iPhone says how it is.
     func testB86AnOlderCompanionMayHaveItAlready() async {
-        let words = "No reply from the PC. The report may already be saved there, so look in its report folder before you send another one."
+        let words = "No reply to the new report from your PC. It may already be saved there, so look in its report folder before you send another one."
+        let earlier = "One earlier report got no reply from your PC. It may already be saved there, so look in its report folder."
         let old = Takes(pc, knowsAgain: false), (one, defaults) = sender("older")
         func prepare(_ one: NXReportSender) {
             one.screen = { nil }
@@ -451,6 +454,7 @@ final class Build86TryTests: XCTestCase {
         XCTAssertEqual(one.kept, [], "it doesn't go by itself")
         // Over the cable or the link there is no second try, and it doesn't wait for one.
         one.configure { _, _ in old.target(fromPane: false) }
+        one.notice = nil
         old.does = [.losesTheAnswer]
         one.send(from: .menu)
         await ended(one)
@@ -463,7 +467,7 @@ final class Build86TryTests: XCTestCase {
         old.does = [.losesTheAnswer]
         next.linkReady()
         await ended(next)
-        XCTAssertEqual(next.notice, words)
+        XCTAssertEqual(next.notice, earlier)
         XCTAssertEqual(NXSendReport.kept(defaults), [])
         NXSendReport.keep([.init(pc: pc)], defaults)
         let (later, _) = sender("older", defaults)
@@ -471,7 +475,7 @@ final class Build86TryTests: XCTestCase {
         later.linkReady()
         await ended(later)
         XCTAssertEqual(old.saved.count, 3)
-        XCTAssertEqual(later.notice, words)
+        XCTAssertEqual(later.notice, earlier)
         XCTAssertEqual(NXSendReport.kept(defaults), [])
     }
 
@@ -504,7 +508,7 @@ final class Build86TryTests: XCTestCase {
         three.hasTrustedPC = { $0 == nil }
         three.linkReady()
         await ended(three)
-        XCTAssertEqual(three.notice, NXReportSender.trustEnded)
+        XCTAssertEqual(three.notice, "One earlier report waited for a PC that isn't trusted any more, so it is gone.")
         XCTAssertEqual(NXSendReport.kept(defaults), [])
     }
 
@@ -521,21 +525,21 @@ final class Build86TryTests: XCTestCase {
         one.send(from: .menu)
         await ended(one)
         XCTAssertEqual(one.statusLine, "A report waits. NewExplorer tries again when you open it at home.")
-        XCTAssertEqual(one.notice, "The report is kept. NewExplorer tries again when you open it at home. It has the screen of this tap and the latest notes of the app.")
+        XCTAssertEqual(one.notice, NXReportSender.words(new: .kept, on: nil))
         // At home, and nobody has chosen a folder on the PC.
         atHome = true
         one.notice = nil
         func come(_ one: NXReportSender, _ next: [Takes.Next]) async { takes.does = next; one.notice = nil; one.linkReady(); await ended(one) }
         await come(one, [.says(.noFolder)])
-        let words = "A report waits. Choose a report folder on the PC first: NewExplorer Companion, Settings > About > Report folder. NewExplorer tries again when you open it at home."
-        XCTAssertEqual(one.notice, words)
-        XCTAssertEqual(one.statusLine, words)
+        let words = " report waits. Choose a report folder on the PC first: NewExplorer Companion, Settings > About > Report folder. NewExplorer tries again when you open it at home."
+        XCTAssertEqual(one.notice, "One earlier" + words)
+        XCTAssertEqual(one.statusLine, "A" + words)
         // The same again is no news. Another reason is.
         await come(one, [.says(.noFolder)])
         XCTAssertNil(one.notice)
-        XCTAssertEqual(one.statusLine, words)
+        XCTAssertEqual(one.statusLine, "A" + words)
         await come(one, [.says(.folderMissing)])
-        XCTAssertEqual(one.notice, NXReportSender.waits([.init(why: .folderMissing)]))
+        XCTAssertEqual(one.notice, NXReportSender.waits([.init(why: .folderMissing)], earlier: true))
         for no in [NXSendReport.Outcome.nameTaken, .notTrusted, .olderCompanion, .failed(507)] {
             await come(one, [.says(no)])
             XCTAssertTrue(one.notice?.contains(no.text) == true, "\(no)")
@@ -550,12 +554,12 @@ final class Build86TryTests: XCTestCase {
         takes.does = [.says(.noFolder)]
         again.send(from: .settings)
         await ended(again)
-        XCTAssertEqual(again.notice, NXSendReport.Outcome.noFolder.text)
+        XCTAssertEqual(again.notice, "New report not sent. " + NXSendReport.Outcome.noFolder.text)
         XCTAssertEqual(again.statusLine, NXReportSender.waits([.init(why: .failed(507))]), "its own answer, not the one to the tap")
         // Too soon after another one needs nobody: it comes again. Then it goes.
         await come(again, [.says(.tooSoon)])
         XCTAssertEqual(takes.saved.count, 1)
-        XCTAssertEqual(again.notice, "Report sent. Saved in the report folder on your PC.")
+        XCTAssertEqual(again.notice, "One earlier report was saved on your PC.")
         XCTAssertNil(again.statusLine)
     }
 
