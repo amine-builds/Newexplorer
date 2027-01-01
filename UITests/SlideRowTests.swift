@@ -142,12 +142,12 @@ final class SlideRowTests: XCTestCase {
         XCTAssertGreaterThan(before.count, 4)
         row(before[3], in: app).tap()
         let copy = app.buttons["copy-A"]
-        XCTAssertTrue(waitUntil { copy.label == "Copy 1" }, app.debugDescription)
+        XCTAssertTrue(waitUntil { copy.exists && copy.label == "Copy 1" }, app.debugDescription)
         paneMenu(in: app)
         let refresh = app.buttons["Refresh"]
         XCTAssertTrue(refresh.waitForExistence(timeout: 5), app.debugDescription)
         refresh.tap()
-        XCTAssertTrue(waitUntil { copy.label == "Copy" }, app.debugDescription)
+        XCTAssertTrue(waitUntil { !copy.exists }, app.debugDescription)
         RunLoop.current.run(until: Date().addingTimeInterval(1))
         let after = try rowsInView(in: app).map(\.name)
         // A folder that was cut off at the top is there in full now, so the first one can be the one before it.
@@ -177,7 +177,7 @@ final class SlideRowTests: XCTestCase {
         app.buttons["select-mode-A"].tap()
         XCTAssertTrue(waitUntil { app.buttons["select-mode-A"].label == "Stop selecting in pane A" }, app.debugDescription)
         row("in-00.txt", in: app).tap()
-        XCTAssertTrue(waitUntil { app.buttons["copy-A"].label == "Copy 1" }, app.debugDescription)
+        XCTAssertTrue(waitUntil { app.buttons["copy-A"].exists && app.buttons["copy-A"].label == "Copy 1" }, app.debugDescription)
         nameEndsInTheBar(folder, "with a ticked file", in: app)
 
         // Side by side the panes and their bars are narrow.

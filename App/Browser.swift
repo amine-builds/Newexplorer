@@ -15,6 +15,20 @@ struct FolderNavigationState {
     var photoLimit: Int
 }
 
+/// Build 87: the bar at the bottom of a pane has only what can do something now. With nothing it isn't there.
+struct PaneBarButtons: Equatable {
+    let copy, cut, send, paste: Bool
+    var isThere: Bool { copy || cut || send || paste }
+
+    /// `ticked`: rows are ticked. `waits`: something was copied or cut and waits to be pasted. `takes`: this folder can take it.
+    init(ticked: Bool, canCut: Bool, canSend: Bool, waits: Bool, takes: Bool) {
+        copy = ticked
+        cut = ticked && canCut
+        send = ticked && canSend
+        paste = waits && takes
+    }
+}
+
 struct SendTarget: Identifiable {
     let id: String
     let label: String
@@ -1447,7 +1461,8 @@ struct ExplorerView: View {
                         }.font(.footnote).padding(.horizontal, 16).padding(.vertical, 8).seaglassSurface()
                         .transition(motion.bar(reduceMotion))
                     }
-                    else if let shelf {
+                    // Build 87: what waits to be pasted stays visible, also beside a copy that runs.
+                    if let shelf {
                         HStack {
                             Label("\(shelf.items.count) selected for \(shelf.move ? "moving" : "copying")",
                                   systemImage: shelf.move ? "scissors" : "doc.on.clipboard")
@@ -1774,7 +1789,7 @@ struct ExplorerView: View {
                         },
                         paste: { transfer(into: model) },
                         scan: { scan(model, other: other) },
-                        comparePanes: { compareRequest = PaneCompareRequest(left: model, right: other) },
+                        comparePanes: { compareRequest = PaneCompareRequest(model, other) },
                         batchRename: { rows in
                             batchRenamePane = model
                             batchRenameRequest = BatchRenameRequest(entries: rows, allSiblings: model.rows.map(\.name), location: model.location)
@@ -3242,20 +3257,30 @@ struct PaneView: View {
                 .id(pane.generation)
                 .transition(.opacity)
             }
-            Divider()
-            HStack(spacing: 16) {
-                Button { copy(false) } label: { Label(selectedRows.isEmpty ? "Copy" : "Copy \(selectedRows.count)", systemImage: "doc.on.doc") }
-                    .disabled(selectedRows.isEmpty).accessibilityIdentifier("copy-" + label)
-                Button { copy(true) } label: { Label("Cut", systemImage: "scissors") }
-                    .disabled(!pane.makeShelf(move: true).canCut).accessibilityIdentifier("cut-" + label)
-                    .accessibilityHint("Deselect copy-only items to cut.")
-                sendBarButton
-                Spacer()
-                Button { paste() } label: { Label("Paste here", systemImage: "doc.on.clipboard") }
-                    .disabled(!canPaste || pane.busy || pane.message != nil || pane.location.isFileSelection || archiveLocation || pane.location.allows < .add)
-                    .accessibilityIdentifier("paste-" + label)
-            }.font(.subheadline.weight(.semibold)).padding(10)
+            let has = barButtons
+            if has.isThere {
+                Divider()
+                HStack(spacing: 16) {
+                    if has.copy {
+                        Button { copy(false) } label: { Label("Copy \(selectedRows.count)", systemImage: "doc.on.doc") }.accessibilityIdentifier("copy-" + label)
+                    }
+                    if has.cut { Button { copy(true) } label: { Label("Cut", systemImage: "scissors") }.accessibilityIdentifier("cut-" + label) }
+                    if has.send { sendBarButton }
+                    Spacer()
+                    if has.paste {
+                        Button { paste() } label: { Label("Paste here", systemImage: "doc.on.clipboard") }
+                            .disabled(pane.busy || pane.message != nil)
+                            .accessibilityIdentifier("paste-" + label)
+                    }
+                }.font(.subheadline.weight(.semibold)).padding(10)
+            }
         }
+    }
+    private var barButtons: PaneBarButtons {
+        let rows = selectedRows
+        guard !rows.isEmpty || canPaste else { return PaneBarButtons(ticked: false, canCut: false, canSend: false, waits: false, takes: false) }
+        return PaneBarButtons(ticked: !rows.isEmpty, canCut: pane.makeShelf(move: true).canCut, canSend: !sendTargets(forRows: rows).isEmpty, waits: canPaste,
+                              takes: !pane.location.isFileSelection && !archiveLocation && pane.location.allows >= .add)
     }
     // Send in the bottom bar: the ticked rows go to the other pane, or to the pane picked from the menu.
     @ViewBuilder private var sendBarButton: some View {
@@ -3269,14 +3294,11 @@ struct PaneView: View {
                     }
                 }
             } label: { Label("Send", systemImage: "paperplane") }
-            .disabled(sending.isEmpty)
             .accessibilityIdentifier("send-" + label)
         } else {
             Button {
                 if let only = destinations.first { send(sending, only.pane) }
             } label: { Label("Send", systemImage: "paperplane") }
-            .disabled(sending.isEmpty || destinations.isEmpty)
-            .accessibilityHint("Every selected item must be allowed in the receiving pane.")
             .accessibilityIdentifier("send-" + label)
         }
     }

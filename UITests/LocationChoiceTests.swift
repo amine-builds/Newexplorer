@@ -538,7 +538,7 @@ final class LocationChoiceTests: XCTestCase {
         row.tap()
         let copyOne = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Copy 1")).firstMatch
         XCTAssertTrue(copyOne.waitForExistence(timeout: 5), app.debugDescription)
-        XCTAssertTrue(app.buttons["cut-A"].isEnabled, app.debugDescription)
+        XCTAssertTrue(app.buttons["cut-A"].exists && app.buttons["cut-A"].isEnabled, app.debugDescription)
         app.buttons["select-mode-A"].tap()
         XCTAssertFalse(app.buttons["Select \(firstName)"].exists)
         XCTAssertFalse(copyOne.exists)

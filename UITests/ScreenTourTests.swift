@@ -412,10 +412,10 @@ final class ScreenTourTests: XCTestCase {
     }
 
     func test03Pane() {
-        let ticked = { [unowned self] in app.buttons["copy-A"].label.contains("3") }
+        let ticked = { [unowned self] in app.buttons["copy-A"].exists && app.buttons["copy-A"].label.contains("3") }
         shoot("03-ticked-list", "tabs=0;left=Long names", until: ticked) { [unowned self] in try tick(Self.three) }
         shoot("03-ticked-grid", "tabs=0;left=Long names;grid=3", until: ticked) { [unowned self] in try tick(Self.three) }
-        shoot("03-ticked-list-pane", "left=Long names;right=Questions", until: { [unowned self] in app.buttons["copy-A"].label.contains("1") }) { [unowned self] in
+        shoot("03-ticked-list-pane", "left=Long names;right=Questions", until: { [unowned self] in app.buttons["copy-A"].exists && app.buttons["copy-A"].label.contains("1") }) { [unowned self] in
             try tick(["A.txt"])
         }
         shoot("03-grid-2", "left=Long names;right=Viewer/Pictures;grid=2", until: { [unowned self] in row("A.txt").exists })

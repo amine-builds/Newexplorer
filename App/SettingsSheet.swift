@@ -155,16 +155,8 @@ struct SettingsView: View {
                 }
                 Section("Tools") {
                     Button("Quick SFTP transfer…", systemImage: "arrow.left.arrow.right") { quickSFTP(); dismiss() }
-                    Button("Clear temporary transfer files", systemImage: "trash") {
-                        clearing = true
-                        Task {
-                            defer { clearing = false }
-                            do { try await clearTemporaryFiles(); logs.notice = "Temporary transfer files cleared." }
-                            catch { logs.notice = NXProblem.text(error, doing: .cleanUp, at: .iphone) }
-                        }
-                    }
-                    .disabled(busy || clearing)
                 }
+                // Build 87: what helps when something doesn't work stands together.
                 Section {
                     NavigationLink { NXLogsView(model: logs, makeReport: makeReport) } label: {
                         Label("Logs", systemImage: "list.bullet.rectangle")
@@ -175,6 +167,17 @@ struct SettingsView: View {
                         .accessibilityIdentifier("send-report")
                     DiagnosticsReportButton(makeReport: makeReport, model: logs)
                         .accessibilityIdentifier("export-diagnostics")
+                    Button("Clear temporary transfer files", systemImage: "trash") {
+                        clearing = true
+                        Task {
+                            defer { clearing = false }
+                            do { try await clearTemporaryFiles(); logs.notice = "Temporary transfer files cleared." }
+                            catch { logs.notice = NXProblem.text(error, doing: .cleanUp, at: .iphone) }
+                        }
+                    }
+                    .disabled(busy || clearing)
+                } header: {
+                    Text("Help")
                 } footer: {
                     Text("Recent transfers and the report that helps to find a problem.")
                 }

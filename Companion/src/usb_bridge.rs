@@ -5325,7 +5325,8 @@ fn spawn_send_to_iphone(
         });
         drop(c);
         match end {
-            SendEnd::Done(n) => job.finish_ok(format!("{{\"files\":{n},\"root\":{},\"folder\":{}}}", json_escape(&root), json_escape(&folder))),
+            // Build 87: what didn't go was skipped at the question, for the words at the end.
+            SendEnd::Done(n) => job.finish_ok(format!("{{\"files\":{n},\"skipped\":{},\"root\":{},\"folder\":{}}}", plan.len().saturating_sub(n), json_escape(&root), json_escape(&folder))),
             SendEnd::Cancelled => job.finish_cancelled(),
             SendEnd::CancelledAfter(n) => {
                 crate::nxlog::event("phone_cancel_partial",&job.id,serde_json::json!({"item":n}));

@@ -31,7 +31,8 @@ vm.runInContext(`
   const q = encodeURIComponent, TRM = new Map(), FILE_KINDS = new Set(["copy", "move"]);
   let ST = { shared_root: 'C:/Shared' }, OPID = null, trCount = element(), trSec = element(), looks = 0, cbStat = element();
   const baseName = p => String(p).split('/').pop(), fmtSpeed = b => b + ' B/s', sfx = () => {}, pollSoon = () => {}, showOp = () => {}, askConflict = () => {}, homeLook = () => { looks++; }, pillTransfer = () => {};
-  const toast = (kind, text) => toasts.push(text), fail = e => toasts.push('ERROR ' + e.message);
+  const acts = [], went = [], esc = x => String(x), homeOpen = path => went.push(path), phoneShow = (root, folder) => went.push(root + ' ' + folder);
+  const toast = (kind, text, act) => { toasts.push(text); acts.push(act); }, fail = e => toasts.push('ERROR ' + e.message);
   const makeTrRow = t => { const el = element(); return { el, name: element(), stat: element(), bar: element(), t }; };
   async function api(path, o) { calls.push(path); if (refuse) { const e = Error(refuse); e.status = 409; throw e; } return {}; }
   async function listingRead(path) { listed.push(path); if (engine.error) throw engine.error; return engine.list; }
@@ -123,4 +124,19 @@ vm.runInContext(`(async () => {
   Object.assign(FI, { scope: '' }); toasts.length = 0;
   engine.error = Object.assign(Error('off'), { status: 400 });                   // App files aren't shared
   assert.equal(await sendTarget(), null); assert.equal(toasts.length, 1);
+  // Build 87: the end of a copy in words, and the folder it went to. Work of another kind says Done, and what ended before the window looked says nothing.
+  const ended = (id, kind, result, state = 'done') => { const t = job(state, { key: 'j' + id, id, kind, result }); toasts.length = acts.length = went.length = 0; quietPoll = false;
+    ingest([{ ...t, state: 'running', phase: 'running', result: null }]); ingest([t]); return { said: toasts.slice(), act: acts[0], row: row('j' + id).stat.innerHTML.replace(/<[^>]+>/g, '') }; };
+  for (const [kind, result, words, place] of [
+    ['copy', { files: 8, skipped: 2, dest: 'D:/Plans' }, '8 copied, 2 skipped', 'D:/Plans'], ['move', { files: 1, skipped: 0, dest: 'D:/Plans' }, '1 moved', 'D:/Plans'],
+    ['copy', { files: 0, skipped: 3, dest: 'D:/Plans' }, '3 skipped', 'D:/Plans'], ['copy', { files: 0, skipped: 0, dest: 'D:/Plans' }, '0 copied', 'D:/Plans'],
+    ['upload', { files: 4, skipped: 1, root: 'app_files', folder: '/Plans' }, '4 copied, 1 skipped', 'app_files /Plans'], ['upload', { files: 4, root: 'app_files' }, '4 copied', 'app_files /'],
+  ]) {
+    const e = ended('e' + words + kind, kind, result);
+    assert.deepEqual([e.said, e.act.label, e.row], [[words], 'Show in folder', 'chk' + words]);
+    e.act.run(); assert.deepEqual(went, [place]);
+  }
+  assert.deepEqual([ended('z1', 'zip', { path: 'D:/a.zip' }).said, ended('z2', 'zip', { path: 'D:/a.zip' }).row], [[], 'chkDone']);
+  assert.deepEqual(ended('f1', 'copy', null, 'failed').said, []);
+  toasts.length = 0; quietPoll = true; ingest([job('done', { key: 'jq', id: 'q', kind: 'copy', result: { files: 2, skipped: 0, dest: 'D:/' } })]); assert.deepEqual(toasts, []);
 })()`, context).then(() => console.log('transfer rows: ok'), e => { console.error(e); process.exit(1); });

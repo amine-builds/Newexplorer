@@ -108,7 +108,7 @@ final class UnpackTouchTests: XCTestCase {
         XCTAssertTrue(waitUntil { self.app.buttons["Select letter.txt"].exists }, app.debugDescription)
         row("letter.txt").tap()
         let copy = app.buttons["copy-A"]
-        XCTAssertTrue(waitUntil { copy.isEnabled }, app.debugDescription)
+        XCTAssertTrue(waitUntil { copy.exists && copy.isEnabled }, app.debugDescription)
         copy.tap()
         answer(nil)
         app.buttons["select-mode-A"].tap()
@@ -131,7 +131,7 @@ final class UnpackTouchTests: XCTestCase {
         step("Nothing was copied")
         app.buttons["nav-back-A"].tap()
         checkTheFolder("Files.7z")
-        XCTAssertFalse(app.buttons["paste-A"].isEnabled, app.debugDescription)
+        XCTAssertFalse(app.buttons["paste-A"].exists, app.debugDescription)
         app.buttons["tab-1"].tap()
         XCTAssertTrue(waitUntil { self.app.buttons["Pane B location"].isHittable }, app.debugDescription)
         XCTAssertFalse(app.buttons["item-B-letter.txt"].exists, app.debugDescription)

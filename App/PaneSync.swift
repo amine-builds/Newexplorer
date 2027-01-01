@@ -10,12 +10,13 @@ enum PaneCompareStatus: Equatable {
 
     var isDifference: Bool { self != .identical }
 
-    var badge: String {
+    /// `left` and `right`: the letters of the two panes.
+    func badge(_ left: String, _ right: String) -> String {
         switch self {
-        case .onlyLeft: return "Only in left"
-        case .onlyRight: return "Only in right"
-        case .newerLeft: return "Newer in left"
-        case .newerRight: return "Newer in right"
+        case .onlyLeft: return "Only in \(left)"
+        case .onlyRight: return "Only in \(right)"
+        case .newerLeft: return "Newer in \(left)"
+        case .newerRight: return "Newer in \(right)"
         case .differentSize: return "Size differs"
         case .identical: return "Identical"
         }
@@ -148,6 +149,18 @@ struct PaneCompareRequest: Identifiable {
     let id = UUID()
     let left: Pane
     let right: Pane
+    /// Build 87: A is always first, from whichever pane it was opened.
+    init(_ one: Pane, _ other: Pane) {
+        let swaps = Self.order(other.label) < Self.order(one.label)
+        left = swaps ? other : one
+        right = swaps ? one : other
+    }
+    private static func order(_ label: String) -> Int { label == "A" ? 0 : label == "B" ? 1 : Int(letter(label)) ?? 2 }
+    /// As the pane is called on the screen: A, B, and 3 for the third tab.
+    static func letter(_ label: String) -> String {
+        guard label.hasPrefix("extra."), let index = Int(label.dropFirst("extra.".count)) else { return label }
+        return String(index + 1)
+    }
 }
 
 struct PaneCompareSheet: View {
@@ -160,8 +173,11 @@ struct PaneCompareSheet: View {
     @State private var selectedIDs = Set<String>()
     @State private var items: [PaneDiffItem] = []
 
-    private var leftTitle: String { request.left.location.title }
-    private var rightTitle: String { request.right.location.title }
+    private var leftLetter: String { PaneCompareRequest.letter(request.left.label) }
+    private var rightLetter: String { PaneCompareRequest.letter(request.right.label) }
+    /// "A · Plans"
+    private var leftTitle: String { leftLetter + " · " + request.left.location.title }
+    private var rightTitle: String { rightLetter + " · " + request.right.location.title }
     private var canWriteRight: Bool {
         SendRule.allows(request.right.location, sourceFolder: nil, origin: request.left.location)
     }
@@ -201,13 +217,13 @@ struct PaneCompareSheet: View {
         NavigationStack {
             List {
                 Section("Folders compared") {
-                    LabeledContent("Left", value: request.left.location.addressText)
-                    LabeledContent("Right", value: request.right.location.addressText)
+                    LabeledContent(leftTitle, value: request.left.location.addressText)
+                    LabeledContent(rightTitle, value: request.right.location.addressText)
                     HStack(spacing: 12) {
-                        summaryPill("Left only", count: onlyLeftCount, color: Seaglass.teal)
-                        summaryPill("Newer L", count: newerLeftCount, color: Seaglass.teal)
-                        summaryPill("Right only", count: onlyRightCount, color: Seaglass.blue)
-                        summaryPill("Newer R", count: newerRightCount, color: Seaglass.blue)
+                        summaryPill("Only in \(leftLetter)", count: onlyLeftCount, color: Seaglass.teal)
+                        summaryPill("Newer in \(leftLetter)", count: newerLeftCount, color: Seaglass.teal)
+                        summaryPill("Only in \(rightLetter)", count: onlyRightCount, color: Seaglass.blue)
+                        summaryPill("Newer in \(rightLetter)", count: newerRightCount, color: Seaglass.blue)
                     }
                     .padding(.vertical, 2)
                     if diffSizeCount > 0 {
@@ -225,7 +241,7 @@ struct PaneCompareSheet: View {
                             Button {
                                 sync(missingAndNewerRight, from: request.left, to: request.right)
                             } label: {
-                                Label("Copy missing & newer → \(rightTitle) (\(missingAndNewerRight.count))", systemImage: "arrow.right.doc.on.clipboard")
+                                Label("Copy missing & newer to \(rightTitle) (\(missingAndNewerRight.count))", systemImage: "arrow.right.doc.on.clipboard")
                             }
                             .disabled(missingAndNewerRight.isEmpty || transfers.running)
                             .accessibilityIdentifier("compare-sync-right")
@@ -234,7 +250,7 @@ struct PaneCompareSheet: View {
                             Button {
                                 sync(missingAndNewerLeft, from: request.right, to: request.left)
                             } label: {
-                                Label("Copy missing & newer ← \(leftTitle) (\(missingAndNewerLeft.count))", systemImage: "arrow.left.arrow.right")
+                                Label("Copy missing & newer to \(leftTitle) (\(missingAndNewerLeft.count))", systemImage: "arrow.left.arrow.right")
                             }
                             .disabled(missingAndNewerLeft.isEmpty || transfers.running)
                             .accessibilityIdentifier("compare-sync-left")
@@ -260,7 +276,7 @@ struct PaneCompareSheet: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.name).foregroundStyle(.primary).lineLimit(2)
                                     HStack(spacing: 6) {
-                                        Label(item.status.badge, systemImage: item.status.symbol)
+                                        Label(item.status.badge(leftLetter, rightLetter), systemImage: item.status.symbol)
                                             .font(.caption.weight(.medium))
                                             .foregroundStyle(item.status.color)
                                         if let detail = sizeDetail(item) {
@@ -290,7 +306,7 @@ struct PaneCompareSheet: View {
                             Button {
                                 sync(selectedCopyRight, from: request.left, to: request.right)
                             } label: {
-                                Label("Copy \(selectedCopyRight.count) → Right", systemImage: "arrow.right")
+                                Label("Copy \(selectedCopyRight.count) to \(rightLetter)", systemImage: "arrow.right")
                                     .frame(maxWidth: .infinity)
                                     .onAccentWords()
                             }
@@ -301,7 +317,7 @@ struct PaneCompareSheet: View {
                             Button {
                                 sync(selectedCopyLeft, from: request.right, to: request.left)
                             } label: {
-                                Label("Copy \(selectedCopyLeft.count) → Left", systemImage: "arrow.left")
+                                Label("Copy \(selectedCopyLeft.count) to \(leftLetter)", systemImage: "arrow.left")
                                     .frame(maxWidth: .infinity)
                                     .onAccentWords()
                             }
@@ -333,7 +349,7 @@ struct PaneCompareSheet: View {
     private func sizeDetail(_ item: PaneDiffItem) -> String? {
         let fmt: (Int64) -> String = { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
         switch (item.left?.bytes, item.right?.bytes) {
-        case let (l?, r?) where l != r: return "L \(fmt(l)) / R \(fmt(r))"
+        case let (l?, r?) where l != r: return "\(leftLetter) \(fmt(l)), \(rightLetter) \(fmt(r))"
         case let (l?, nil): return fmt(l)
         case let (nil, r?): return fmt(r)
         case let (l?, _): return fmt(l)

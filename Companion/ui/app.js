@@ -284,10 +284,12 @@ addEventListener("resize", () => requestAnimationFrame(() => { layoutPanes(false
 /* ================= TOAST & DIALOG ================= */
 const toastEl = $("#toast", ws); let toastT = 0;
 // A red message comes only from fail(), so that each one leaves its line in the log.
-function toast(kind, text) {
+// act: a button in it, { label, run }. Then it stays longer.
+function toast(kind, text, act) {
   const c = { warn: ["#ff9f0a", "!"], error: ["#ff3b30", "×"], ok: ["#34c759", "✓"] }[kind];
   const i = toastEl.querySelector("i"); i.style.background = c[0]; i.textContent = c[1]; toastEl.querySelector("span").textContent = text;
-  toastEl.classList.add("on"); clearTimeout(toastT); toastT = setTimeout(() => toastEl.classList.remove("on"), 2600);
+  const b = toastEl.querySelector("button"); b.hidden = !act; b.textContent = act ? act.label : ""; b.onclick = act ? () => { toastEl.classList.remove("on"); act.run(); } : null;
+  toastEl.classList.add("on"); clearTimeout(toastT); toastT = setTimeout(() => toastEl.classList.remove("on"), act ? 8000 : 2600);
 }
 // Build 84: a line that stays as long as the work takes. Returns the function that ends it.
 function toastWhile(text) {
@@ -717,12 +719,18 @@ function trCountText() {
   const waiting = rs.some(r => r.t.state === "unknown");
   trCount.textContent = waiting ? "Waiting for status" : run ? `${run} running` : done && done === rs.length ? "All done" : rs.length ? `${done} of ${rs.length} completed` : "Nothing running";
 }
+// Build 87: how a copy ended: "8 copied, 2 skipped", and the folder it went to. Null for other work.
+function copyEnd(t) {
+  const r = t.result; if (t.state !== "done" || !r || !(t.kind === "copy" || t.kind === "move" || t.kind === "upload")) return null;
+  const words = [r.files || !r.skipped ? `${r.files || 0} ${t.kind === "move" ? "moved" : "copied"}` : "", r.skipped ? `${r.skipped} skipped` : ""].filter(Boolean).join(", ");
+  return { words, show: r.dest ? () => homeOpen(r.dest) : r.root ? () => phoneShow(r.root, r.folder || "/") : null };
+}
 function paintTr(r) {
   const t = r.t, el = r.el;
   r.name.textContent = trTitle(t);
   el.classList.toggle("paused", t.state === "paused"); el.classList.toggle("fail", t.state === "failed"); el.classList.toggle("ask", t.state === "conflict");
   el.classList.toggle("cancel", t.state === "cancelled");
-  if (t.state === "done") { if (!el.classList.contains("done")) { el.classList.add("done"); r.stat.innerHTML = `<span class="st">${SVG.chk}Done</span>`; } r.bar.style.width = "100%"; return; }
+  if (t.state === "done") { if (!el.classList.contains("done")) { el.classList.add("done"); r.stat.innerHTML = `<span class="st">${SVG.chk}${esc(copyEnd(t)?.words || "Done")}</span>`; } r.bar.style.width = "100%"; return; }
   r.bar.style.width = (t.count > 3 && t.src === "job" && !(t.total > 0) ? 100 * Math.max(0, t.index - 1) / t.count : pctOf(t)) + "%";
   r.stat.textContent = statText(t);
   r.stat.title = t.note || "";
@@ -776,6 +784,7 @@ function ingest(list, reported = new Set()) {
     paintTr(r);
     if (!ACTIVE.has(t.state) && !r.ended) {
       r.ended = true; homeLook();
+      const end = quietPoll ? null : copyEnd(t); if (end) toast("ok", end.words, end.show && { label: "Show in folder", run: end.show });
       endedJobs.set(t.key, t);
       if (endedJobs.size > 256) endedJobs.delete(endedJobs.keys().next().value);
       if (t.src === "job") { api(`/_nx_ui/jobs/control?id=${q(t.id)}&action=dismiss`, { method: "POST" }).catch(() => {}); const w = jobWaiters.get(t.id); if (w) { jobWaiters.delete(t.id); w(t); } }
@@ -859,7 +868,7 @@ function showOp(t) {
   }
   cbLabel.textContent = t.label;
   cbar.classList.toggle("paused", t.state === "paused");
-  if (t.state === "done") { cbar.classList.add("done"); cbBar.style.width = "100%"; cbStat.innerHTML = `<span class="st">${SVG.chk}Done</span>`; }
+  if (t.state === "done") { cbar.classList.add("done"); cbBar.style.width = "100%"; cbStat.innerHTML = `<span class="st">${SVG.chk}${esc(copyEnd(t)?.words || "Done")}</span>`; }
   else if (t.state === "failed") { cbar.classList.add("fail"); cbStat.textContent = t.error || "Failed"; }
   else if (t.state === "cancelled") { cbar.classList.add("cancel"); cbStat.textContent = "Cancelled"; }
   else { cbBar.style.width = (t.total > 0 ? pctOf(t) : t.count ? 100 * Math.max(0, t.index - 1) / t.count : 0) + "%"; cbStat.textContent = statText(t); }
@@ -2410,6 +2419,14 @@ async function startFiles(retried = false) {
   if (!FI.items.length) { const s = UIS.files || {}; return fiLoad(s.root === FI.root && s.path ? s.path : "/", 1, false, retried ? "" : null); }
 }
 onShow.files = () => startFiles();
+// Build 87: iPhone Files with this folder open.
+function phoneShow(root, folder) {
+  if (!phoneOk()) return;
+  if (!FI.roots.some(x => x.id === root)) { UIS.files = { root, path: folder }; go("files"); return; }
+  const same = FI.root === root && FI.path === folder && FI.ready;
+  if (!same) { if (FI.root !== root) { FI.root = fiRoot.value = root; FI.hist = []; } FI.scope = ""; FI.resumeFolder = null; }
+  go("files"); if (!same) fiLoad(folder, 1, false);
+}
 
 
 /* ================= SETTINGS ================= */

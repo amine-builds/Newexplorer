@@ -101,6 +101,17 @@ On the PC, Replace for all counts for the file that is there at its turn. If ano
 
 Tests: `Tests/Build87NameTests.swift`, changed `NameExistsTests.swift` (`testWhatTheBarDoesWithItsQuestion`, `testOtherQuestionsArentTheQuestion`), `Build87SharesTests.swift` and `QuestionTouchTests.swift` (`testStopCanBeSeenAndATapBesideStopsToo`); `pc_files.rs` (`b87_replace_for_all_asks_where_replace_is_not_possible`, `b87_replace_for_all_keeps_a_file_that_changes_in_between`), `usb_bridge.rs` (`b87_the_question_for_the_phone_goes_by_what_the_phone_says`), `Scripts/test_name_question87.cjs`. The window was looked at in a browser. Not tested: the page on an iPhone. The iPhone tests in `NameExistsTests` with a viewer under the question are the ones to read first.
 
+### The small ones
+
+| Part | Where | What to know before changing it |
+| --- | --- | --- |
+| The bar at the bottom of a pane | `PaneBarButtons`, `barButtons` in `App/Browser.swift` | Only what can do something now. With nothing the bar isn't there, and the list is higher. What waits to be pasted has a line of its own under the panes, now also beside a copy that runs. Tests ask for `copy-A` and the others with `exists` first. |
+| Compare & Sync | `PaneCompareRequest` in `App/PaneSync.swift` | A is first, from whichever pane it was opened. Tabs after B have their number. The identifiers `compare-sync-right` and `compare-sync-left` stay. |
+| Help | `App/SettingsSheet.swift` | Logs, Send report, Share and Clear temporary files. The speed tests have been gone since Build 83. In the window of the PC the log and the report folder stand together under About already, so nothing moved there. Send report stays in the three dashes too. |
+| The end of a copy | `copyEnd`, `phoneShow` in `app.js`; `skipped` in the result of a copy to a phone (`usb_bridge.rs`) | For Copy, Move and Send to the iPhone. It counts files, not folders. **Show in folder** opens the folder in the window. Work that ended before the window looked says nothing. |
+
+Tests: `Tests/Build87SmallTests.swift`, changed `SlideRowTests.swift`, `UnpackTouchTests.swift`, `LocationChoiceTests.swift` and `ScreenTourTests.swift` (they look for the buttons of the bar), `Scripts/test_transfer_rows79.cjs`.
+
 ## Build 86, local development, not finished
 
 Branch `dev/build86`, on top of `a590203` (Build 85). Version 2.0.86 in both apps. **Away** opens the files of a PC from outside its home network. The Companion has a door of its own for it, and an iPhone gets a key for this door at home. Away is switched on in both apps. Away has been tried over mobile data with the real app and the real Companion (`d59d56f`): one copy to the iPhone and one to the PC, without an error.

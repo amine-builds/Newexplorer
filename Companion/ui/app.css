@@ -370,6 +370,7 @@ html.web .drag,html.web .caps{display:none}
   background:linear-gradient(150deg,rgba(255,255,255,.95),rgba(248,251,255,.85));-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);border:1px solid #fff;box-shadow:0 12px 32px rgba(18,40,80,.18);
   transform:translate(-50%,-12px);opacity:0;transition:opacity .25s var(--ease),transform .3s var(--spring);pointer-events:none}
 .toast.on{opacity:1;transform:translate(-50%,0)}
+.toast.on button{pointer-events:auto}
 .toast i{width:22px;height:22px;border-radius:50%;display:flex;align-items:center;justify-content:center;color:#fff;font-style:normal;font-size:13px;font-weight:800}
 .scrim{position:absolute;inset:0;z-index:29;background:rgba(18,34,59,.12);display:flex;align-items:center;justify-content:center;opacity:0;transition:opacity .2s}
 .scrim.on{opacity:1}
