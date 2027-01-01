@@ -108,7 +108,7 @@ a:focus-visible, button:focus-visible, .sw input:focus-visible + span,
   color: var(--blue) !important;
   box-shadow: var(--glint), inset 0 0 1px 1px #ffffffbd, 0 4px 12px -3px #276ab02b;
 }
-.glass > div:last-child {
+#pill {
   background: linear-gradient(115deg,#f1fffcde,#dcfff1ae) !important;
   color:#00683f !important;
   box-shadow:var(--glint), 0 4px 12px #0a517e13;
@@ -583,8 +583,6 @@ html.compact .nav.navnew::after{position:absolute;right:5px;top:5px}
 .dvbox .dvi{display:flex}
 .dvgrow{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
 .dvcut{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dvwrite{flex-direction:column;align-items:stretch}
-.dvwrite textarea{width:100%;box-sizing:border-box;min-height:74px;resize:vertical;padding:10px 12px;border-radius:12px;border:1px solid rgba(18,34,59,.22);background:rgba(255,255,255,.85);color:#1D1D1F;font:14px/1.45 Inter,sans-serif}
 .dvlink{border:0;background:transparent;padding:4px 2px;color:#0065dc;font:600 14px Inter,sans-serif;cursor:pointer}
 .dvred{border:0;background:transparent;padding:4px 2px;color:#c5001a;font:600 14px Inter,sans-serif;cursor:pointer}
 .dvfacts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px 26px;padding-top:16px;border-top:1px solid rgba(18,34,59,.09);font-size:14px}
@@ -920,8 +918,10 @@ html.compact aside.glass>div:first-child>div{display:none}
 html.compact .applogo{width:28px;height:28px}
 html.compact .nav{width:40px;height:36px;padding:0!important;justify-content:center;gap:0!important;font-size:0!important;border-radius:10px}
 html.compact .navind{left:8px!important;right:8px!important;height:36px!important;border-radius:10px!important}
-html.compact aside.glass>div:last-child{width:40px;height:24px;margin-top:6px!important;padding:0!important;justify-content:center;font-size:0!important;border-radius:8px!important;gap:0!important}
-html.compact aside.glass>div:last-child .swap{display:none}
+html.compact .pillrow{flex-direction:column;margin-top:6px;gap:4px}
+html.compact .txbtn{height:32px;border-radius:10px}
+html.compact #pill{flex:none;width:40px;height:24px;padding:0!important;justify-content:center;font-size:0!important;border-radius:8px!important;gap:0!important}
+html.compact #pill .swap{display:none}
 html.compact .drag{display:none}
 html.compact .pg>main{padding:0 8px 8px!important;gap:8px!important}
 html.compact .pg>main>.rise:first-child{display:flex!important;align-items:center;justify-content:flex-start!important;flex-wrap:wrap;gap:8px;min-height:32px;padding-right:300px;box-sizing:border-box}
@@ -1014,3 +1014,22 @@ html.compact .tctl select.field{height:30px}
 
 .viewer .phoneDocument{align-self:stretch;flex:1;min-width:0;max-height:100%;overflow:auto;user-select:text;white-space:pre-wrap;overflow-wrap:anywhere;background:#fff;color:#12223b;padding:18px;border-radius:12px}
 @media(prefers-color-scheme:dark){.viewer .phoneDocument{background:#12223b;color:#fff}}
+/* build 87: the texts of both directions: the button beside the sign of the connection, the bar for a new one, and the list */
+.pillrow{display:flex;align-items:stretch;gap:8px;margin-top:10px}
+#pill{flex:1;min-width:0;box-sizing:border-box}
+.txbtn{position:relative;flex:none;width:40px;min-height:40px;border:0;border-radius:14px;background:rgba(255,255,255,.55);color:#48607f;display:flex;align-items:center;justify-content:center;cursor:pointer}
+.txbtn:hover{background:#fff;color:#0065DC}
+.txbtn.new::after{content:"";position:absolute;top:7px;right:7px;width:9px;height:9px;border-radius:50%;background:#007AFF;box-shadow:0 0 0 2px #fff}
+.txbar{position:absolute;left:50%;bottom:18px;transform:translateX(-50%);z-index:27;box-sizing:border-box;width:min(620px,calc(100% - 32px));display:flex;align-items:center;gap:10px;padding:10px 12px 10px 16px;border-radius:18px;font-size:13px;color:#12223b;background:#fbfcff;border:1px solid #fff;box-shadow:inset 0 1px 1px #fff,0 14px 40px rgba(18,40,80,.25)}
+.txbar[hidden]{display:none}
+.txbar .txgrow{flex:1;min-width:0}.txbar b{display:block}.txbar small{display:block;color:#485c76;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#txScrim{z-index:30}
+.dlg.txdlg{width:520px;max-width:calc(100% - 32px);max-height:calc(100% - 32px);box-sizing:border-box;display:flex;flex-direction:column;background:#fbfcff}
+#txList{overflow:auto;min-height:0;margin:0 0 14px}
+.txrow{display:flex;align-items:flex-start;gap:12px;padding:10px 0;border-top:1px solid rgba(18,40,80,.08);font-size:13px}
+.txrow:first-child{border-top:0}
+.txrow .txgrow{flex:1;min-width:0}.txrow small{color:#485c76}.txrow p{margin:2px 0 0;font-size:14px;color:#12223b;overflow-wrap:anywhere}
+#txTo{margin:0 0 10px;font-size:13px;color:#485c76}
+#txText:focus-visible{outline:3px solid #006ccc;outline-offset:2px}
+#txText{box-sizing:border-box;width:100%;flex:none;margin:0 0 14px;padding:10px 12px;border-radius:14px;border:1px solid rgba(18,40,80,.16);background:#fff;font:400 14px Inter,sans-serif;color:#12223b;resize:vertical;min-height:72px}
+.txgap{flex:1}

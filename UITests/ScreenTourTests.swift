@@ -649,10 +649,14 @@ final class ScreenTourTests: XCTestCase {
         }
         shoot("13-device-away", "left=Long names;servers", until: page) { [unowned self] in try device("Workshop PC") }
         shoot("13-device-untrusted", "left=Long names;servers", until: page) { [unowned self] in try device("Living room") }
-        shoot("13-send-text", connected, until: bar("Send text")) { [unowned self] in
+        shoot("13-send-text", connected, until: bar("Texts")) { [unowned self] in
             pause(2)
             try device("Workshop PC")
             try tap(app.buttons["device-send-text"], "Send text")
+        }
+        shoot("13-texts", connected + ";text", until: bar("Texts")) { [unowned self] in
+            pause(2)
+            try tap(app.buttons["texts-button"], "the texts")
         }
         shoot("13-text-from-pc", connected + ";text", until: { [unowned self] in item("text-from-pc").exists }) { [unowned self] in pause(2) }
         func shared() throws {

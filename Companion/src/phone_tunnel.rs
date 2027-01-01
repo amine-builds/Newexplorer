@@ -327,12 +327,15 @@ impl PhoneTunnels {
 
     /// Build 85: text from this pairing's iPhone. The word was checked before the text was read. It is asked for again here, because the
     /// text can have come slowly. False: it was switched off or the trust has ended, and nothing of the text stays.
+    /// Build 87: a new one is told to Windows (`notice`), with the name of the iPhone and without its words.
     pub fn text_from_phone(&self, pairing_id: &str, grant: &str, id: &str, text: &str) -> bool {
         let Some(phone) = self.phone_of_pairing(pairing_id) else { return false };
         // With the clipboard held: whoever takes the word away now clears it right after this.
         let mut clipboard = self.clipboard();
         let may = self.word_live(pairing_id, grant, Word::Clipboard);
-        if may { clipboard.put(&phone, id, text, Instant::now()); }
+        let new = may && clipboard.put(&phone, id, text, Instant::now());
+        drop(clipboard);
+        if new { crate::notice::text_from(&self.trust().list().iter().find(|d| d.pairing_id == pairing_id).map(|d| d.name.clone()).unwrap_or_default()); }
         may
     }
 
@@ -340,6 +343,18 @@ impl PhoneTunnels {
     pub fn text_waiting(&self, phone_id: &str) -> Option<crate::clipboard::Waiting> {
         self.clipboard().waiting(phone_id, Instant::now())
     }
+
+    /// Build 87: this PC's text has arrived on the iPhone. Not when the word or the trust has ended meanwhile.
+    pub fn text_to_phone(&self, pairing_id: &str, id: &str, text: &str) {
+        let Some(phone) = self.phone_of_pairing(pairing_id) else { return };
+        let mut clipboard = self.clipboard();
+        if self.trust().list().iter().any(|d| d.pairing_id == pairing_id && d.may(Word::Clipboard)) { clipboard.sent(&phone, id, text, Instant::now()); }
+    }
+
+    /// The last ones of both directions, the newest first.
+    pub fn texts(&self) -> Vec<crate::clipboard::Waiting> { self.clipboard().list(Instant::now()) }
+    pub fn texts_looked_at(&self) { self.clipboard().looked_at(); }
+    pub fn texts_clear(&self) { self.clipboard().clear(); }
 
     pub fn text_to_copy(&self, phone_id: &str, id: &str) -> Option<String> {
         self.clipboard().text(phone_id, id, Instant::now())

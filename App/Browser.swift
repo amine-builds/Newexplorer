@@ -1382,19 +1382,8 @@ struct ExplorerView: View {
                     .onChange(of: usbBridge.isRunning) { _, running in syncBatteryMonitoring(running && !usbBridge.startedAutomatically) }
                     .onChange(of: usbBridge.startedAutomatically) { _, auto in syncBatteryMonitoring(usbBridge.isRunning && !auto) }
                     .onDisappear { syncBatteryMonitoring(false) }
-                    // Build 79 (NX079-10): the screen stays on while this is lit, with or without a transfer.
-                    Button { wakeLock.manual.toggle() } label: {
-                        Image(systemName: wakeLock.manual ? "sun.max.fill" : "sun.max")
-                            .foregroundStyle(wakeLock.manual ? Color.orange : Seaglass.accent)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Keep screen awake")
-                    .accessibilityValue(wakeLock.manual ? "On" : "Off")
-                    .accessibilityHint("Stays on until you leave NewExplorer")
-                    .accessibilityIdentifier("keep-awake-now")
-                    .fixedSize(horizontal: true, vertical: false)
-                    .layoutPriority(2)
+                    // Build 87: texts to and from a PC, in the place of the sun. That one is behind the three dashes now.
+                    TextsButton()
                     Button { tabMode.toggle() } label: {
                         Image(systemName: tabMode ? "rectangle.split.1x2" : "rectangle.on.rectangle")
                             .frame(minWidth: 44, minHeight: 44)
@@ -1409,6 +1398,10 @@ struct ExplorerView: View {
                         Button("Settings", systemImage: "gearshape") { showingSettings = true }
                             .disabled(working)
                             .accessibilityIdentifier("settings-button")
+                        // Build 79 (NX079-10): the screen stays on while this is set, with or without a transfer.
+                        Toggle("Keep screen awake", systemImage: wakeLock.manual ? "sun.max.fill" : "sun.max", isOn: $wakeLock.manual)
+                            .accessibilityHint("Stays on until you leave NewExplorer")
+                            .accessibilityIdentifier("keep-awake-now")
                         Button("Send report to PC", systemImage: "paperplane") { NXReportSender.shared.send(from: .menu) }
                             .accessibilityIdentifier("menu-send-report")
                         Button("Share diagnostics report…", systemImage: "stethoscope") { shareDiagnosticsReport() }

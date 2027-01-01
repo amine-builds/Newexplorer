@@ -1399,12 +1399,15 @@ fn handle_ui_connection(
         }
         ("GET", "/_nx_ui/status") => {
             let _ = read_small_body(&mut reader, &head);
+            // Build 87: somebody has this window in front, so a new text needs no notice of Windows.
+            let in_front = head.header("x-nx-front").is_some();
+            if in_front { crate::notice::window_in_front(); }
             let st = status.read().unwrap().clone();
             let root = strip_verbatim_prefix(&cfg.shared_root.read().unwrap());
             let rev = reverse_ready.load(Ordering::Relaxed);
             let binding = browse_snapshot(&ui, &cfg, &st);
             let body = format!(
-                "{{\"version\":{},\"build_name\":{},\"iphone_version\":{},\"hostname\":{},\"usb_state\":{},\"usb_detail\":{},\"device_serial\":{},\"reverse_ready\":{},\"shared_root\":{},\"autostart\":{},\"lan_url\":{},\"lan_token\":{},\"lan_fingerprint\":{},\"lan_enabled\":{},\"allow_shared_webdav\":{},\"pin_set\":{},\"browse_id\":{},\"browse_reachable\":{},\"link\":{},\"away\":{},\"wifi_phones\":{},\"wifi_shut\":{},\"wifi_visitors\":[{}]}}",
+                "{{\"version\":{},\"build_name\":{},\"iphone_version\":{},\"hostname\":{},\"usb_state\":{},\"usb_detail\":{},\"device_serial\":{},\"reverse_ready\":{},\"shared_root\":{},\"autostart\":{},\"lan_url\":{},\"lan_token\":{},\"lan_fingerprint\":{},\"lan_enabled\":{},\"allow_shared_webdav\":{},\"pin_set\":{},\"browse_id\":{},\"browse_reachable\":{},\"link\":{},\"away\":{},\"wifi_phones\":{},\"wifi_shut\":{},\"show_texts\":{},\"wifi_visitors\":[{}]}}",
                 json_escape(COMPANION_VERSION),
                 json_escape(crate::self_update::build_name()),
                 st.iphone_version
@@ -1433,6 +1436,7 @@ fn handle_ui_connection(
                 away_window(&cfg.away, &cfg.phone_tunnels),
                 cfg.phone_tunnels.present_count(),
                 crate::firewall::private_is_shut(),
+                in_front && crate::notice::take_asked(),
                 cfg.phone_tunnels
                     .recent_visitors()
                     .iter()
@@ -1733,6 +1737,15 @@ fn handle_ui_connection(
             let mut list: serde_json::Value = serde_json::from_str(&trust_list_json(&ui, &cfg, &status)).unwrap_or_default();
             list["details"] = serde_json::json!(why);
             write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", list.to_string().as_bytes(), &[("Cache-Control", "no-store")])
+        }
+        // Build 87: the list, and what belongs to all of it.
+        ("GET", "/_nx_ui/clipboard/list") => {
+            write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", texts_json(&cfg).to_string().as_bytes(), &[("Cache-Control", "no-store")])
+        }
+        ("POST", "/_nx_ui/clipboard/seen" | "/_nx_ui/clipboard/clear") => {
+            let _ = read_small_body(&mut reader, &head);
+            if head.path.ends_with("clear") { cfg.phone_tunnels.texts_clear() } else { cfg.phone_tunnels.texts_looked_at() }
+            write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", texts_json(&cfg).to_string().as_bytes(), &[("Cache-Control", "no-store")])
         }
         ("POST", "/_nx_ui/clipboard/copy" | "/_nx_ui/clipboard/taken" | "/_nx_ui/clipboard/send") => {
             let body = read_small_body(&mut reader, &head)?;
@@ -2149,7 +2162,7 @@ fn trust_list_json(ui: &UiSession, cfg: &UsbBridgeConfig, status: &Arc<RwLock<Us
                 "way": if cable && !st.cable_too { "usb" } else if wifi { "wifi" } else { "" },
                 "cable": cable,
                 "wifi": wifi,
-                "text": Some(d).filter(|d| d.may(crate::trust::Word::Clipboard)).and_then(|d| cfg.phone_tunnels.text_waiting(&d.phone_id)).map(|t| serde_json::json!({ "id": t.id, "begins": t.begins, "chars": t.chars })),
+                "text": Some(d).filter(|d| d.may(crate::trust::Word::Clipboard)).and_then(|d| cfg.phone_tunnels.text_waiting(&d.phone_id)).map(|t| serde_json::json!({ "id": t.id, "begins": t.begins, "chars": t.chars, "ago": t.ago.as_secs() })),
                 // Build 76 review (B76-17): told apart from another device with the same name.
                 "short_id": crate::trust::short_id(&d.phone_id),
                 "state": d.state.word(),
@@ -2210,6 +2223,16 @@ fn refresh_details(ui: &UiSession, cfg: &UsbBridgeConfig, status: &Arc<RwLock<Us
     }
 }
 
+/// Build 87: the last texts of both directions for the window, each with its device and its beginning.
+fn texts_json(cfg: &UsbBridgeConfig) -> serde_json::Value {
+    let (devices, _) = cfg.phone_tunnels.trusted_devices();
+    let list: Vec<_> = cfg.phone_tunnels.texts().into_iter().filter_map(|t| {
+        let d = devices.iter().find(|d| d.phone_id == t.phone && d.may(crate::trust::Word::Clipboard))?;
+        Some(serde_json::json!({ "id": t.id, "pairing_id": d.pairing_id, "name": d.name, "mine": t.mine, "new": t.new, "begins": t.begins, "chars": t.chars, "ago": t.ago.as_secs() }))
+    }).collect();
+    serde_json::json!({ "texts": list })
+}
+
 /// Build 85: Copy and Send text in the window. The text itself is only in the answer of `copy`, never in the log.
 fn clipboard_route(what: &str, v: &serde_json::Value, cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>>) -> (u16, serde_json::Value) {
     let pairing = v["pairing_id"].as_str().unwrap_or("");
@@ -2219,7 +2242,7 @@ fn clipboard_route(what: &str, v: &serde_json::Value, cfg: &UsbBridgeConfig, sta
     match what {
         "copy" => match Some(&device).filter(|d| d.may(crate::trust::Word::Clipboard)).and_then(|d| cfg.phone_tunnels.text_to_copy(&d.phone_id, &id)) {
             Some(text) => (200, serde_json::json!({ "text": text })),
-            None => (410, serde_json::json!({ "error": "This text is gone. It waits for ten minutes." })),
+            None => (410, serde_json::json!({ "error": "This text is gone. Texts stay for one hour." })),
         },
         "taken" => {
             cfg.phone_tunnels.text_taken(&device.phone_id, &id);
@@ -2235,7 +2258,10 @@ fn clipboard_route(what: &str, v: &serde_json::Value, cfg: &UsbBridgeConfig, sta
                 return (400, serde_json::json!({ "error": words }));
             }
             match ask_trusted_phone(cfg, status, pairing, "POST", "/_nx_usb/clipboard", Some(&id), text.as_bytes()) {
-                Some((200, _)) => (200, serde_json::json!({ "ok": true })),
+                Some((200, _)) => {
+                    cfg.phone_tunnels.text_to_phone(pairing, &id, text);
+                    (200, serde_json::json!({ "ok": true }))
+                }
                 Some((404, _)) => (409, serde_json::json!({ "error": "Update NewExplorer on this device to send it text." })),
                 _ => (503, serde_json::json!({ "error": "This device didn't answer. Open NewExplorer on it and try again." })),
             }
@@ -7364,18 +7390,39 @@ mod tests {
         assert_eq!(ask("POST", "/_nx_ui/clipboard/send", serde_json::json!({ "pairing_id": pair, "id": "0123456789abcdef", "text": " " })).0, 400);
         fake.join().unwrap();
 
-        // Text from the iPhone: the window shows its beginning, Copy gets it whole, and then it is gone.
+        // Text from the iPhone: the window shows its beginning, Copy gets it whole. Build 87: it isn't new any more then, and stays in the list,
+        // with the one that went the other way. Who has the window in front needs no notice of Windows, and nothing was clicked.
         let grant = cfg.phone_tunnels.share_grant(pair, &key).unwrap();
         assert!(cfg.phone_tunnels.text_from_phone(pair, &grant, "fedcba9876543210", text));
         assert_eq!(ask("GET", "/_nx_ui/trust", none.clone()).1["devices"][0]["text"]["begins"].as_str(), Some(text));
         let item = serde_json::json!({ "pairing_id": pair, "id": "fedcba9876543210" });
         assert_eq!(ask("POST", "/_nx_ui/clipboard/copy", item.clone()).1["text"].as_str(), Some(text));
+        let list = |way: &str, path: &str| {
+            let (code, j) = ask(way, path, none.clone());
+            assert_eq!(code, 200);
+            j["texts"].as_array().unwrap().iter().map(|t| (t["id"].as_str().unwrap().to_string(), t["mine"].as_bool().unwrap(), t["new"].as_bool().unwrap())).collect::<Vec<_>>()
+        };
+        let (theirs, mine) = ("fedcba9876543210".to_string(), "0123456789abcdef".to_string());
+        assert_eq!(list("GET", "/_nx_ui/clipboard/list"), [(theirs.clone(), false, true), (mine.clone(), true, false)]);
+        let first = ask("GET", "/_nx_ui/clipboard/list", none.clone()).1["texts"][0].clone();
+        assert_eq!((first["name"].as_str(), first["pairing_id"].as_str(), first["begins"].as_str(), first["ago"].as_u64()), (Some("Phone"), Some(pair), Some(text), Some(0)));
         assert_eq!(ask("POST", "/_nx_ui/clipboard/taken", item.clone()).0, 200);
+        assert!(ask("GET", "/_nx_ui/trust", none.clone()).1["devices"][0]["text"].is_null());
+        assert_eq!(ask("POST", "/_nx_ui/clipboard/copy", item.clone()).1["text"].as_str(), Some(text), "it can be copied again");
+        assert!(cfg.phone_tunnels.text_from_phone(pair, &grant, "eeeeeeeeeeeeeeee", text));
+        assert_eq!(list("POST", "/_nx_ui/clipboard/seen").iter().filter(|t| t.2).count(), 0, "the window has shown them");
+        assert_eq!(list("GET", "/_nx_ui/clipboard/list").len(), 3);
+        assert_eq!(list("POST", "/_nx_ui/clipboard/clear"), []);
         assert_eq!(ask("POST", "/_nx_ui/clipboard/copy", item).0, 410);
-        // Without the word nothing that waited stays.
+        assert_eq!(ask("GET", "/_nx_ui/status", none.clone()).1["show_texts"].as_bool(), Some(false));
+        // Without the word nothing stays, in neither direction.
         assert!(cfg.phone_tunnels.text_from_phone(pair, &grant, "aaaaaaaaaaaaaaaa", text));
+        cfg.phone_tunnels.text_to_phone(pair, "0123456789abcdef", text);
+        assert_eq!(list("GET", "/_nx_ui/clipboard/list").len(), 2);
         ask("POST", "/_nx_ui/trust", serde_json::json!({ "action": "deny", "pairing_id": pair, "word": "clipboard" }));
         assert!(cfg.phone_tunnels.text_waiting("A").is_none());
+        cfg.phone_tunnels.text_to_phone(pair, "9999999999999999", text);
+        assert!(cfg.phone_tunnels.texts().is_empty());
         assert!(!cfg.phone_tunnels.text_from_phone(pair, &grant, "cccccccccccccccc", text), "nor does a new one come in");
         // Nor does it after a Disconnect.
         ask("POST", "/_nx_ui/trust", serde_json::json!({ "action": "allow", "pairing_id": pair, "word": "clipboard" }));

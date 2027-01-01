@@ -160,7 +160,7 @@ final class DeviceDetailsTests: XCTestCase {
         XCTAssertFalse(texts.receive("0123456789abcdef", text: "one", from: "A", now: start), "the PC tried again")
         XCTAssertTrue(texts.receive("0123456789abcdee", text: "other", from: "B", now: start))
         XCTAssertTrue(texts.receive("0123456789abcded", text: "two", from: "A", now: start))
-        XCTAssertEqual(texts.items["A"]?.text, "two", "a newer one takes its place")
+        XCTAssertEqual(texts.items["A"]?.text, "two", "the newest one is the one in the bar")
         texts.taken("0123456789abcded")
         XCTAssertNil(texts.items["A"])
         XCTAssertFalse(texts.receive("0123456789abcded", text: "two", from: "A", now: start))

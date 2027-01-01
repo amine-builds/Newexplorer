@@ -20,7 +20,7 @@ const context=vm.createContext({console,Date,Math,JSON,CSS:{escape:s=>s},
 const run=code=>vm.runInContext(code,context);
 run(part('/* The drawings are ours','function dvDraw() {'));
 run(part('function awState() {','/* The same words as the engine'));
-run(part('dvPage.addEventListener("click"','/* Text: Copy takes it only once'));
+run(part('dvPage.addEventListener("click"','/* Text: it is new until'));
 run('function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", \'"\': "&quot;" }[c])); }');
 const call=(name,...args)=>{ context.args=args; return run(`${name}(...args)`); };
 const text=h=>h.replace(/<svg[\s\S]*?<\/svg>/g,'').replace(/<[^>]+>/g,'|').replace(/\|+/g,'|');

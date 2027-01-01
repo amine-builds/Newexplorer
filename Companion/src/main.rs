@@ -26,6 +26,7 @@ mod jobs;
 mod lan;
 mod launch;
 mod my_devices;
+mod notice;
 mod nxlog;
 mod ocr;
 mod archive;

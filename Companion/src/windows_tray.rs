@@ -38,10 +38,16 @@ mod win {
     const WM_RBUTTONUP: isize = 0x0205;
 
     const NIM_ADD: u32 = 0x0000_0000;
+    const NIM_MODIFY: u32 = 0x0000_0001;
     const NIM_DELETE: u32 = 0x0000_0002;
     const NIF_MESSAGE: u32 = 0x0000_0001;
     const NIF_ICON: u32 = 0x0000_0002;
     const NIF_TIP: u32 = 0x0000_0004;
+    const NIF_INFO: u32 = 0x0000_0010;
+    /// Not while Windows is told to be quiet.
+    const NIIF_RESPECT_QUIET_TIME: u32 = 0x0000_0080;
+    /// The notice was clicked (`WM_USER` + 5).
+    const NIN_BALLOONUSERCLICK: isize = 0x0405;
 
     const MF_STRING: u32 = 0x0000_0000;
     const MF_CHECKED: u32 = 0x0000_0008;
@@ -211,6 +217,52 @@ mod win {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
     }
 
+    /// A click on the icon, or (Build 87) on the notice for a new text. Then the window shows the texts.
+    fn opens_the_window(lp: Lparam) -> bool {
+        if lp == NIN_BALLOONUSERCLICK { crate::notice::clicked(); }
+        [WM_LBUTTONUP, WM_LBUTTONDBLCLK, NIN_BALLOONUSERCLICK].contains(&lp)
+    }
+
+    /// The icon of this window, with nothing in it yet.
+    fn icon_data(hwnd: Hwnd) -> NotifyIconDataW {
+        NotifyIconDataW {
+            cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
+            hwnd,
+            u_id: 1,
+            u_flags: 0,
+            u_callback_message: 0,
+            h_icon: 0,
+            sz_tip: [0u16; 128],
+            dw_state: 0,
+            dw_state_mask: 0,
+            sz_info: [0u16; 256],
+            u_timeout_or_version: 0,
+            sz_info_title: [0u16; 64],
+            dw_info_flags: 0,
+            guid_item: [0u8; 16],
+            h_balloon_icon: 0,
+        }
+    }
+
+    /// The text with its zero at the end, whatever its length.
+    fn fill(into: &mut [u16], text: &str) {
+        let last = into.len() - 1;
+        for (dst, src) in into[..last].iter_mut().zip(OsStr::new(text).encode_wide()) { *dst = src; }
+    }
+
+    /// Build 87: a notice of Windows at the icon. Without the icon (a test, or the last moment of the engine) there is none.
+    pub fn notice(title: &str, line: &str) {
+        let hwnd = TRAY_HWND.load(Ordering::SeqCst);
+        if hwnd == 0 { return; }
+        let mut nid = icon_data(hwnd);
+        nid.u_flags = NIF_INFO;
+        nid.dw_info_flags = NIIF_RESPECT_QUIET_TIME;
+        fill(&mut nid.sz_info_title, title);
+        fill(&mut nid.sz_info, line);
+        let shown = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) } != 0;
+        crate::nxlog::log(if shown { "A notice for a new text" } else { "The notice for a new text couldn't be shown" });
+    }
+
     /// Opens the native NewExplorer Companion window that the installer puts beside this engine, or the
     /// engine's own backup window when it isn't there (the portable .exe on its own). Since Build 80 both
     /// show the same interface (`/app/`).
@@ -322,7 +374,7 @@ mod win {
     ) -> Lresult {
         match msg {
             WM_TRAYICON => {
-                if lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK {
+                if opens_the_window(lp) {
                     if let Some(ctx) = TRAY_CTX.get() {
                         open_dashboard(&ctx.ui_url);
                     }
@@ -439,28 +491,11 @@ mod win {
             }
             TRAY_HWND.store(hwnd, Ordering::SeqCst);
 
-            let mut tip = [0u16; 128];
-            let tip_wide = to_wide("NewExplorer Companion — USB & LAN Ready (click to open)");
-            for (dst, src) in tip.iter_mut().zip(tip_wide.iter()) {
-                *dst = *src;
-            }
-            let nid = NotifyIconDataW {
-                cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
-                hwnd,
-                u_id: 1,
-                u_flags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-                u_callback_message: WM_TRAYICON,
-                h_icon: app_icon(GetModuleHandleW(ptr::null()), true),
-                sz_tip: tip,
-                dw_state: 0,
-                dw_state_mask: 0,
-                sz_info: [0u16; 256],
-                u_timeout_or_version: 0,
-                sz_info_title: [0u16; 64],
-                dw_info_flags: 0,
-                guid_item: [0u8; 16],
-                h_balloon_icon: 0,
-            };
+            let mut nid = icon_data(hwnd);
+            nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            nid.u_callback_message = WM_TRAYICON;
+            nid.h_icon = app_icon(GetModuleHandleW(ptr::null()), true);
+            fill(&mut nid.sz_tip, "NewExplorer Companion — USB & LAN Ready (click to open)");
             Shell_NotifyIconW(NIM_ADD, &nid);
 
             let mut msg = Msg {
@@ -515,6 +550,19 @@ mod win {
                 unsafe { DispatchMessageW(&msg) };
             }
             unsafe { IsWindow(hwnd) != 0 }
+        }
+
+        /// Build 87: a click on the notice opens the window, and the window shows the texts, once. A click on the icon only opens it.
+        #[test]
+        fn b87_a_click_on_the_notice_shows_the_texts_once() {
+            assert!(opens_the_window(WM_LBUTTONUP) && !crate::notice::take_asked());
+            assert!(!opens_the_window(WM_RBUTTONUP) && !crate::notice::take_asked());
+            assert!(opens_the_window(NIN_BALLOONUSERCLICK));
+            assert!(crate::notice::take_asked() && !crate::notice::take_asked());
+            let mut title = [7u16; 64];
+            fill(&mut title, &"😀".repeat(40));
+            assert_eq!(title[63], 7, "the last place isn't touched, so a fresh one ends with its zero");
+            notice("New text", "without an icon nothing happens");
         }
 
         /// Build 83 (Amine, 29 December): after Quit in the tray the window stayed open with "Not connected".
@@ -577,10 +625,13 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{open_dashboard, request_exit, run_tray_loop, show_existing_dashboard};
+pub use win::{notice, open_dashboard, request_exit, run_tray_loop, show_existing_dashboard};
 
 #[cfg(not(windows))]
 pub fn request_exit() {}
+
+#[cfg(not(windows))]
+pub fn notice(_title: &str, _line: &str) {}
 
 #[cfg(not(windows))]
 pub fn open_dashboard(_url: &str) {}

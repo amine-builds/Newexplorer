@@ -374,7 +374,7 @@ const chipTxt = document.createElement("span"); chipTxt.className = "swap"; chip
 chip.replaceChildren(chipIcon, chipTxt);
 const [btnUsb, btnDisc] = $$(".btn", devCard).filter(b => b.id !== "pinGo");
 [btnUsb, btnDisc].forEach(b => { const t = [...b.childNodes].find(n => n.nodeType === 3 && n.textContent.trim()); const s = document.createElement("span"); s.className = "swap"; s.textContent = t.textContent.trim(); t.replaceWith(s); });
-const pill = aside.lastElementChild; const pillTxt = (() => { const t = [...pill.childNodes].find(n => n.nodeType === 3 && n.textContent.trim()); const s = document.createElement("span"); s.className = "swap"; s.textContent = t.textContent.trim(); t.replaceWith(s); return s; })();
+const pill = $("#pill", aside); const pillTxt = (() => { const t = [...pill.childNodes].find(n => n.nodeType === 3 && n.textContent.trim()); const s = document.createElement("span"); s.className = "swap"; s.textContent = t.textContent.trim(); t.replaceWith(s); return s; })();
 // Build 70: Compact shows only the dot, so the words show on hover.
 const pillTitle = () => { pill.title = pillTxt.textContent.trim(); };
 pillTitle(); new MutationObserver(pillTitle).observe(pillTxt, { childList: true, characterData: true, subtree: true });
@@ -529,13 +529,17 @@ function resumeNavigation(st, roots) {
 async function pollStatus() {
   const seq = ++statusSeq;
   let st;
-  try { st = await api("/_nx_ui/status", { signal: AbortSignal.timeout(6000) }); }
+  // Build 87: while somebody has this window in front, a new text needs no notice of Windows.
+  const front = !document.hidden && document.hasFocus?.() ? { "X-NX-Front": "1" } : undefined;
+  try { st = await api("/_nx_ui/status", { signal: AbortSignal.timeout(6000), headers: front }); }
   catch (e) {
     if (seq === statusSeq && phoneLinked()) setConn("warn");
     return;
   }
   if (seq !== statusSeq) return;
   const first = !ST; const prev = ST; ST = st; awDraw();
+  // Somebody has clicked the notice of Windows.
+  if (st.show_texts) txOpen();
   const changed = prev && (prev.browse_id !== st.browse_id || prev.device_serial !== st.device_serial || prev.shared_root !== st.shared_root);
   // The engine may still report the same rejected PIN until it is replaced.
   if (changed && st.browse_id && st.browse_id !== deniedBrowse) deniedBrowse = null;
@@ -2503,7 +2507,7 @@ $("#cRootBtn", sp).addEventListener("click", async () => {
    Settings (Build 76, NX076-09): a phone asks from its app and shows a code, you check the same code here and approve.
    Revoke ends the trust on both sides. Never shows a key. */
 const dvMain = pages.devices, dvList = $("#dvList", dvMain), dvPage = $("#dvPage", dvMain), trustNote = $("#trustNote", dvMain);
-const DV = { devs: [], sel: "", sig: "", asked: {}, busy: false, write: "", parts: [], told: new Set(), level: {} };
+const DV = { devs: [], sel: "", sig: "", asked: {}, busy: false, parts: [], told: new Set(), level: {} };
 
 /* The drawings are ours: the shape comes from the table of models in the engine (phone_model.rs). */
 const PHONE_SHAPE = {
@@ -2574,7 +2578,7 @@ function dvListHtml(devs, sel, ours) {
   return html;
 }
 
-/* The page of one device, in parts, so that only what has changed is drawn again and a text that is being typed stays. */
+/* The page of one device, in parts, so that only what has changed is drawn again. */
 const dvLn = (a, b, cls = "", icon = "") => `<div class="dvln">${icon}<span>${a}</span><span class="${cls}">${b}</span></div>`;
 function dvStorage(d, off) {
   const l = d.last || {}; if (!l.total) return "";
@@ -2610,7 +2614,7 @@ function dvRules(d) {
   const open = typeof ST !== "undefined" && ST && ST.allow_shared_webdav ? `<small class="warn">“Allow other WebDAV apps” is on, so the shared folder is open to everybody who knows the shared password.</small>` : "";
   return `<h3>Folders on this PC</h3>${r.places.map(row).join("") || `<p class="dvp">This ${dvKind(d)} opens no folder on this PC.</p>`}<div class="dvbtns">${dvBtn("place-add", "Add a folder")}${r.places.some(p => p.shared) ? "" : dvBtn("place-shared", "Add the shared folder")}</div><small>${DV_LEVELS}</small>${open}`;
 }
-function dvParts(d, asked, write) {
+function dvParts(d, asked) {
   const kind = dvKind(d), name = esc(dvName(d)), here = dvHere(d), l = d.last || {}, off = !here && d.state !== "pending", then = dvThen(d, asked), at = then && " · " + then;
   const chip = d.state === "pending" ? "Asks to be trusted" : here ? (d.way === "usb" ? "Connected · Cable" : "Connected · Wi-Fi")
     : d.state !== "approved" ? DV_STATE[d.state](d) : d.paused ? "Disconnected here" : d.seen ? `Last seen ${dvWhen(d.seen)}${d.last_way ? (d.last_way === "usb" ? ", over the cable" : ", over Wi-Fi") : ""}` : "Not seen yet";
@@ -2626,7 +2630,6 @@ function dvParts(d, asked, write) {
   const may = (d.allow || []).includes("clipboard");
   if (here) {
     parts.push(["buttons", `<div class="dvbtns">${dvBtn("open", "Open files", "blue", dvIcon("folder"), d.active ? "" : "This window shows the files of one phone at a time.")}${dvBtn("write", "Send text", "gray", dvIcon("text"), may ? "" : `Turn on Text in both directions first.`)}${dvBtn("disconnect", "Disconnect", "gray", dvIcon("off"))}</div>`]);
-    if (write && may) parts.push(["write", `<div class="dvbox dvwrite"><textarea id="dvText" rows="3" maxlength="100000" placeholder="Text or a link for ${name}" aria-label="Text for ${name}"></textarea><div class="dvbtns">${dvBtn("send", `Send to ${kind}`, "blue")}${dvBtn("cancel", "Cancel")}</div></div>`]);
   } else if (d.paused) parts.push(["buttons", `<p class="dvp">It stays trusted, but it can't reach this PC until you choose Connect.</p><div class="dvbtns">${dvBtn("connect", "Connect", "blue")}</div>`]);
   else parts.push(["buttons", `<p class="dvp">Open NewExplorer on this ${kind}, then it connects by itself.</p>`]);
   if (d.text) parts.push(["text", `<div class="dvbox"><span class="dvi">${dvIcon("text")}</span><div class="dvgrow"><b>Text from your ${kind}</b><small class="dvcut">${esc(d.text.begins)}${d.text.chars > d.text.begins.length ? "…" : ""}</small></div><button type="button" class="dvlink" data-act="copy" data-id="${esc(d.text.id)}">Copy</button></div>`]);
@@ -2648,30 +2651,30 @@ function dvParts(d, asked, write) {
 }
 function dvDraw() {
   const devs = DV.devs;
-  if (!devs.some(d => d.pairing_id === DV.sel)) { DV.sel = (devs.find(d => d.state === "pending") || devs.find(dvHere) || devs[0] || {}).pairing_id || ""; DV.write = ""; }
+  if (!devs.some(d => d.pairing_id === DV.sel)) { DV.sel = (devs.find(d => d.state === "pending") || devs.find(dvHere) || devs[0] || {}).pairing_id || ""; }
   const list = dvListHtml(devs, DV.sel, shortId((ST && ST.lan_fingerprint) || ""));
   if (list.replace(/ph\d+/g, "") !== DV.list) { DV.list = list.replace(/ph\d+/g, ""); const f = document.activeElement?.closest?.(".dvrow")?.dataset.pid; dvList.innerHTML = list; if (f) dvList.querySelector(`[data-pid="${CSS.escape(f)}"]`)?.focus(); }
   const d = devs.find(x => x.pairing_id === DV.sel);
   dvPage.hidden = !d; if (!d) { dvPage.replaceChildren(); DV.parts = []; return; }
-  const parts = dvParts(d, DV.asked[d.pairing_id]?.said, DV.write === d.pairing_id).map(([k, html]) => [d.pairing_id + k, html, html.replace(/ph\d+/g, "")]);
+  const parts = dvParts(d, DV.asked[d.pairing_id]?.said).map(([k, html]) => [d.pairing_id + k, html, html.replace(/ph\d+/g, "")]);
   // The same parts in the same order: only the ones with other words are drawn again.
   if (parts.length === DV.parts.length && parts.every((p, i) => p[0] === DV.parts[i][0])) parts.forEach((p, i) => { if (p[2] !== DV.parts[i][1]) { dvPage.children[i].innerHTML = p[1]; } });
-  else { const typed = $("#dvText", dvPage)?.value; dvPage.innerHTML = parts.map(p => `<div>${p[1]}</div>`).join(""); const t = $("#dvText", dvPage); if (t) { if (typed) t.value = typed; t.focus(); } }
+  else dvPage.innerHTML = parts.map(p => `<div>${p[1]}</div>`).join("");
   DV.parts = parts.map(p => [p[0], p[2]]);
 }
 function trustRender(j) {
   DV.devs = j.devices || [];
   for (const d of DV.devs) if (d.text && dvTaken.has(d.text.id)) { dvTake(d.pairing_id, d.text.id); d.text = null; }
   trustNote.hidden = !j.notice; trustNote.textContent = j.notice || "";
-  const asks = DV.devs.filter(d => d.state === "pending" || d.text);
+  const asks = DV.devs.filter(d => d.state === "pending");
   navs.find(n => n.dataset.nav === "devices").classList.toggle("navnew", asks.length > 0);
-  // Somebody asks, or a text has come, while another page is open: said once.
+  // Somebody asks while another page is open: said once. A text has its own bar.
   for (const d of asks) {
-    const key = d.pairing_id + (d.text ? d.text.id : d.code);
+    const key = d.pairing_id + d.code;
     if (DV.told.has(key)) continue; DV.told.add(key);
-    if (cur !== "devices") toast("warn", d.text ? `Text from ${dvName(d)} waits in My devices` : `${dvName(d)} asks to be trusted, in My devices`);
+    if (cur !== "devices") toast("warn", `${dvName(d)} asks to be trusted, in My devices`);
   }
-  dvDraw(); homeDevices(); awDraw();
+  dvDraw(); homeDevices(); awDraw(); txDraw();
 }
 // Build 76 review (B76-17): the same short ID as the Companion's `trust::short_id`.
 function shortId(stable) { return String(stable).replace(/[^A-Za-z0-9]/g, "").slice(0, 4).toUpperCase(); }
@@ -2690,7 +2693,7 @@ async function dvAsk() {
   try { const j = await api("/_nx_ui/trust/details", { method: "POST", json: { pairing_id: d.pairing_id } }); mine.said = j.details; mine.on = false; if (!DV.busy) trustRender(j); }
   catch (e) { mine.on = false; }
 }
-function dvOpen(pid) { if (pid && DV.sel !== pid) { DV.sel = pid; DV.write = ""; } dvDraw(); dvAsk(); }
+function dvOpen(pid) { if (pid) DV.sel = pid; dvDraw(); dvAsk(); }
 function trustRunning() { return [...TRM.values()].some(r => !r.gone && ACTIVE.has(r.t.state)); }
 dvList.addEventListener("click", e => { const r = e.target.closest(".dvrow"); if (r) { sfx("sel"); dvOpen(r.dataset.pid); } });
 dvPage.addEventListener("click", async e => {
@@ -2698,11 +2701,9 @@ dvPage.addEventListener("click", async e => {
   const act = b.dataset.act, d = DV.devs.find(x => x.pairing_id === DV.sel); if (!d) return;
   const pid = d.pairing_id, name = dvName(d), kind = dvKind(d);
   if (act === "open") { go("files"); return; }
-  if (act === "write") { DV.write = DV.write === pid ? "" : pid; dvDraw(); return; }
-  if (act === "cancel") { DV.write = ""; dvDraw(); return; }
+  if (act === "write") { txOpen(pid, b); return; }
   if (act === "way-usb" || act === "way-wifi") { dvSwitch(act.slice(4)); return; }
   if (act === "copy") { dvCopy(d, b.dataset.id); return; }
-  if (act === "send") { dvSend(d); return; }
   if (act === "pick") { DV.level[pid] = b.dataset.level; dvDraw(); dvPage.querySelector(`[data-act="pick"][data-level="${b.dataset.level}"]`)?.focus(); return; }
   if (act === "level" || act.startsWith("place-")) { dvPlace(d, act, b); return; }
   const running = d.connected && trustRunning() ? `\nA transfer is running now and will stop.` : "";
@@ -2746,8 +2747,8 @@ dvPage.addEventListener("change", async e => {
   catch (err) { e.target.checked = !e.target.checked; fail(err, "Couldn't change that"); }
   finally { DV.busy = false; }
 });
-/* Text: Copy takes it only once Windows has it, so a Copy that fails loses nothing. Once Windows has it, it isn't shown or copied again,
-   and the engine is told so until it knows. */
+/* Text: it is new until Windows has it or somebody has looked at the list, and the engine is told so until it knows. Build 87: it stays in the
+   list for one hour, so it can be copied again. */
 const dvTaken = new Set();
 async function dvTake(pid, id) {
   dvTaken.add(id);
@@ -2762,24 +2763,101 @@ async function dvCopy(d, id) {
   } catch (e) { fail(e, "Couldn't copy the text"); }
   trustLoad();
 }
-let dvItem = null;
-async function dvSend(d) {
-  const box = $("#dvText", dvPage), text = box ? box.value : ""; if (!text.trim()) { box?.focus(); return; }
+
+/* ================= TEXTS ================= */
+/* Build 87: the last ten of each direction stay for one hour, only in the memory of the engine. The button at the bottom left opens the list on
+   every page, and a bar on every page says that a new one has come. */
+const txBtn = $("#txBtn"), txBar = $("#txBar"), txScrim = $("#txScrim"), txList = $("#txList"), txTo = $("#txTo"), txText = $("#txText");
+const TX = { open: false, to: "", hidden: new Set(), bar: "", rows: "", who: "", item: null, from: null, hide: 0 };
+txBtn.innerHTML = dvIcon("text");
+const txMay = d => d.state === "approved" && dvHere(d) && (d.allow || []).includes("clipboard");
+/* The only one is chosen already, and with several somebody chooses. One that has gone isn't replaced by another. */
+function txChosen(devs, to) { const can = devs.filter(txMay); return to ? can.find(d => d.pairing_id === to) || null : can.length === 1 ? can[0] : null; }
+const txAgo = sec => sec < 60 ? "just now" : `${Math.floor(sec / 60)} min ago`;
+const txBegins = t => esc(t.begins) + (t.chars > t.begins.length ? "…" : "");
+function txRows(list) {
+  return list.map(t => `<div class="txrow"><div class="txgrow"><small>${t.mine ? "To" : "From"} ${esc(t.name || "your phone")} · ${txAgo(t.ago)}</small><p>${txBegins(t)}</p></div><button type="button" class="dvlink" data-tx="copy" data-pid="${esc(t.pairing_id)}" data-id="${esc(t.id)}">Copy</button></div>`).join("")
+    || `<p class="dvp">No texts now. Each one stays here for one hour.</p>`;
+}
+function txWho(devs, to) {
+  const can = devs.filter(txMay), one = txChosen(devs, to);
+  if (!can.length) return devs.some(d => d.state === "approved" && dvHere(d)) ? "To send a text, turn on “Text in both directions” on the page of the device in My devices." : "No device is here now.";
+  if (can.length === 1 && one) return `To ${esc(dvName(one))}`;
+  return `<div class="awseg wide" role="group" aria-label="Send to">${can.map(d => `<button type="button" data-tx="to" data-pid="${esc(d.pairing_id)}" aria-pressed="${d === one}">${esc(dvName(d))}</button>`).join("")}</div>`;
+}
+function txBarHtml(d) {
+  return `<div class="txgrow"><b>Text from ${esc(dvName(d))}</b><small>${txBegins(d.text)}</small></div><button type="button" class="btn blue sm" data-tx="copy" data-pid="${esc(d.pairing_id)}" data-id="${esc(d.text.id)}">Copy</button><button type="button" class="btn gray sm" data-tx="show">Show</button><button type="button" class="dvlink" data-tx="later" data-id="${esc(d.text.id)}" aria-label="Close">×</button>`;
+}
+/* After each answer of the engine about the devices. Only what has changed is drawn again. */
+function txDraw() {
+  const news = DV.devs.filter(d => d.text && !dvTaken.has(d.text.id)).sort((a, b) => a.text.ago - b.text.ago);
+  txBtn.classList.toggle("new", news.length > 0); txBtn.title = news.length ? "Texts, a new one has come" : "Texts"; txBtn.setAttribute("aria-label", txBtn.title);
+  const d = TX.open ? null : news.find(x => !TX.hidden.has(x.text.id)), bar = d ? txBarHtml(d) : "";
+  if (bar !== TX.bar) { TX.bar = bar; txBar.innerHTML = bar; txBar.hidden = !bar; }
+  if (!TX.open) return;
+  const who = txWho(DV.devs, TX.to);
+  if (who !== TX.who) { TX.who = who; txTo.innerHTML = who; }
+  txScrim.querySelector('[data-tx="send"]').disabled = !txChosen(DV.devs, TX.to);
+  txLoad();
+}
+/* A list that stands behind another window hasn't been looked at. */
+async function txLoad() {
+  const seen = !document.hidden && document.hasFocus();
+  try {
+    const { texts } = seen ? await api("/_nx_ui/clipboard/seen", { method: "POST" }) : await api("/_nx_ui/clipboard/list");
+    txShow(texts);
+  } catch (e) {}
+}
+function txShow(texts) {
+  const rows = txRows(texts || []); txScrim.querySelector('[data-tx="clear"]').disabled = !(texts || []).length;
+  if (rows !== TX.rows) { TX.rows = rows; txList.innerHTML = rows; }
+}
+function txOpen(pid = "", from = null) {
+  clearTimeout(TX.hide); TX.open = true; TX.to = pid; TX.from = from;
+  txScrim.hidden = false; requestAnimationFrame(() => txScrim.classList.add("on")); txDraw(); txText.focus();
+}
+function txClose() {
+  TX.open = false; txScrim.classList.remove("on"); TX.hide = setTimeout(() => { txScrim.hidden = true; }, 220);
+  TX.from?.isConnected && TX.from.focus(); TX.from = null; trustLoad();
+}
+async function txPaste() {
+  let text = ""; try { text = await navigator.clipboard.readText(); } catch (e) { txText.focus(); toast("warn", "Press Ctrl+V to paste"); return; }
+  if (!text) { toast("warn", "There is no text to paste"); return; }
+  txText.setRangeText(text, txText.selectionStart, txText.selectionEnd, "end"); txText.focus();
+}
+async function txSend() {
+  const d = txChosen(DV.devs, TX.to), text = txText.value; if (!d) return; if (!text.trim()) { txText.focus(); return; }
   // The same text keeps its number until it has arrived, so a second try never shows it twice.
-  if (!dvItem || dvItem.text !== text || dvItem.pid !== d.pairing_id) dvItem = { text, pid: d.pairing_id, id: [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, "0")).join("") };
-  const b = dvPage.querySelector('[data-act="send"]'); if (b) b.disabled = true;
-  const item = dvItem;
+  if (!TX.item || TX.item.text !== text || TX.item.pid !== d.pairing_id) TX.item = { text, pid: d.pairing_id, id: [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, "0")).join("") };
+  const b = txScrim.querySelector('[data-tx="send"]'), item = TX.item; b.disabled = true;
   try {
     await api("/_nx_ui/clipboard/send", { method: "POST", json: { pairing_id: d.pairing_id, id: item.id, text } });
-    if (dvItem === item) dvItem = null;
-    // Only the text that has arrived goes. What was written meanwhile stays, here or for another phone.
-    const now = $("#dvText", dvPage);
-    if (DV.write === d.pairing_id && (!now || now.value === text)) { DV.write = ""; if (now) now.value = ""; }
-    dvDraw(); toast("ok", `Sent to ${dvName(d)}`);
+    if (TX.item === item) TX.item = null;
+    // Only the text that has arrived goes. What was written meanwhile stays.
+    if (txText.value === text) txText.value = "";
+    toast("ok", `Sent to ${dvName(d)}`);
   }
   catch (e) { fail(e, "Couldn't send the text"); }
-  finally { if (b) b.disabled = false; }
+  finally { b.disabled = false; txDraw(); }
 }
+async function txClick(e) {
+  if (e.target === txScrim) { txClose(); return; }
+  const b = e.target.closest("[data-tx]"); if (!b) return;
+  const act = b.dataset.tx, id = b.dataset.id, pid = b.dataset.pid;
+  if (act === "copy") { await dvCopy({ pairing_id: pid }, id); return; }
+  if (act === "show") { txOpen(); return; }
+  if (act === "later") { TX.hidden.add(id); txDraw(); return; }
+  if (act === "to") { TX.to = pid; txDraw(); txText.focus(); return; }
+  if (act === "close") { txClose(); return; }
+  if (act === "paste") { txPaste(); return; }
+  if (act === "send") { txSend(); return; }
+  if (act === "clear") { try { txShow((await api("/_nx_ui/clipboard/clear", { method: "POST" })).texts); } catch (err) { fail(err, "Couldn't clear the texts"); } }
+}
+txBtn.addEventListener("click", () => txOpen("", txBtn));
+for (const box of [txBar, txScrim]) box.addEventListener("click", txClick);
+// No key in this window reaches the page behind it.
+txScrim.addEventListener("keydown", e => { e.stopPropagation(); if (e.key === "Escape") txClose(); if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && e.target === txText) { e.preventDefault(); txSend(); } });
+
 /* The other way. The old one stays in use until the new one works. The phone is asked over Wi-Fi first, and when Wi-Fi is about to go that
    takes some seconds: so the tap is seen at once, and a second one does nothing. */
 async function dvSwitch(way) {

@@ -463,7 +463,7 @@ struct DevicePage: View {
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .background(Seaglass.canvas.ignoresSafeArea())
-        .sheet(isPresented: $writes) { SendTextSheet(row: row).accentOnEveryPage() }
+        .sheet(isPresented: $writes) { TextsSheet(asked: row.id).accentOnEveryPage() }
         .task(id: "\(row.here) \(row.open) \(row.inUse?.rawValue ?? "") \(row.hasFolderOutside) \(scenePhase == .active)") { await keepAsking(row) }
     }
 
@@ -957,7 +957,7 @@ private struct BigButton: View {
 
 // MARK: - Text
 
-/// "Text from your PC", with Copy. After Copy it is gone here and nobody else has it.
+/// "Text from your PC", with Copy.
 struct TextFromPC: View {
     let item: TextsFromPCs.Item
 
@@ -990,7 +990,7 @@ struct TextFromPCBar: View {
                     Spacer()
                     Button { texts.taken(item.id) } label: { Image(systemName: "xmark").frame(minWidth: 32, minHeight: 28).contentShape(Rectangle()) }
                         .buttonStyle(.borderless)
-                        .accessibilityLabel("Throw the text away")
+                        .accessibilityLabel("Close")
                 }
                 TextFromPC(item: item)
             }
@@ -1001,56 +1001,156 @@ struct TextFromPCBar: View {
     }
 }
 
-/// Text or a link for the PC, typed or with Apple's own paste button. Nothing goes before a tap on Send.
-struct SendTextSheet: View {
-    let row: PCRow
+/// Build 87: the symbol in the top bar, with a dot while a text has come that nobody has seen.
+struct TextsButton: View {
+    @ObservedObject private var texts = TextsFromPCs.shared
+    @State private var shows = false
+
+    var body: some View {
+        Button { shows = true } label: {
+            Image(systemName: "text.bubble")
+                .overlay(alignment: .topTrailing) {
+                    if texts.hasNews { Circle().fill(Seaglass.red).frame(width: 8, height: 8).offset(x: 4, y: -3) }
+                }
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Texts")
+        .accessibilityValue(texts.hasNews ? "A new one has come" : "")
+        .accessibilityIdentifier("texts-button")
+        .fixedSize(horizontal: true, vertical: false)
+        .layoutPriority(2)
+        .sheet(isPresented: $shows) { TextsSheet().accentOnEveryPage() }
+    }
+}
+
+/// Build 87: the texts of both directions, and a new one for a PC, typed or with Apple's own paste button. Nothing goes before a tap on Send.
+/// From the top bar with one PC here: the symbol, Paste, Send.
+struct TextsSheet: View {
+    /// The row of the PC from whose page it was opened.
+    var asked: String?
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var bridge = USBBridgeService.shared
+    @ObservedObject private var trust = TrustedPCs.shared
+    @ObservedObject private var texts = TextsFromPCs.shared
+    @State private var tapped: String?
     @State private var draft = TextDraft()
     @State private var problem: String?
     @State private var sent = 0
+    @State private var open: Set<String> = []
     @FocusState private var writes: Bool
 
+    /// The PCs that can take a text now. From outside none goes.
+    private var here: [PCRow] { MyDevices.shared.rows(bridge: bridge).filter { $0.open && $0.atHome && $0.server != nil } }
+
     var body: some View {
+        let here = here, chosen = TextTarget.chosen(tapped, asked: asked, here: here.map(\.id))
+        let row = here.first { $0.id == chosen }
         NavigationStack {
             Form {
                 Section {
+                    if here.isEmpty || row == nil && asked != nil {
+                        Text("Your PC isn’t here now. Texts go through the cable or your Wi-Fi at home.").font(.callout).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("texts-nobody")
+                    } else if here.count == 1 && row != nil || asked != nil {
+                        Label("To \(row?.title ?? "")", systemImage: "desktopcomputer").accessibilityIdentifier("texts-to")
+                    } else {
+                        ForEach(here) { one in
+                            Button { tapped = one.id } label: {
+                                HStack {
+                                    Label(one.title + (one.tag.map { " · " + $0 } ?? ""), systemImage: "desktopcomputer").foregroundStyle(.primary)
+                                    Spacer()
+                                    if one.id == chosen { Image(systemName: "checkmark").foregroundStyle(Seaglass.accent) }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .accessibilityAddTraits(one.id == chosen ? .isSelected : [])
+                            .accessibilityIdentifier("texts-pc-\(one.id)")
+                        }
+                    }
                     TextField("Text or a link", text: Binding(get: { draft.text }, set: { write($0) }), axis: .vertical)
-                        .lineLimit(4...12)
+                        .lineLimit(3...12)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .focused($writes)
                         .accessibilityIdentifier("send-text-field")
                         .disabled(draft.isOnItsWay)
-                    PasteButton(supportedContentTypes: [.utf8PlainText, .plainText, .url]) { providers in
-                        Task { @MainActor in if let pasted = await Self.words(of: providers) { write(pasted) } }
+                    HStack {
+                        PasteButton(supportedContentTypes: [.utf8PlainText, .plainText, .url]) { providers in
+                            Task { @MainActor in if let pasted = await Self.words(of: providers) { write(pasted) } }
+                        }
+                        Spacer()
+                        if draft.isOnItsWay { ProgressView() } else {
+                            Button { if let row { send(to: row) } } label: { Text("Send").onAccentWords() }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(row == nil || PassedText.check(draft.text) == .empty)
+                                .accessibilityIdentifier("send-text-send")
+                        }
                     }
                 } footer: {
-                    Text("It shows on \(row.title) with a Copy button, for ten minutes at most. Up to 100,000 characters.")
+                    if let problem { Text(problem).foregroundStyle(Seaglass.red).font(.callout) }
+                    else if !here.isEmpty, row == nil, asked == nil { Text("Choose the PC that gets it.") }
                 }
-                if let problem { Section { Text(problem).foregroundStyle(Seaglass.red).font(.callout) } }
-            }
-            .navigationTitle("Send text")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    if draft.isOnItsWay { ProgressView() } else {
-                        Button("Send") { send() }
-                            .disabled(PassedText.check(draft.text) == .empty)
-                            .accessibilityIdentifier("send-text-send")
+                if !texts.list.isEmpty {
+                    Section {
+                        ForEach(texts.list) { line($0) }
+                    } header: {
+                        HStack {
+                            Text("Last texts")
+                            Spacer()
+                            Button("Clear") { texts.clear() }.font(.footnote).accessibilityIdentifier("texts-clear")
+                        }
+                    } footer: {
+                        Text("The last ten in each direction stay for one hour, only in memory.")
                     }
                 }
             }
+            .navigationTitle("Texts")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() }.accessibilityIdentifier("texts-done") } }
         }
         .presentationDetents([.medium, .large])
         .sensoryFeedback(.success, trigger: sent)
+        // What is on the page was seen, also one that comes while it is open.
+        .onAppear { texts.seen() }
+        // Once chosen it stays chosen, whoever comes and goes.
+        .onChange(of: chosen, initial: true) { _, now in if tapped == nil, let now { tapped = now } }
+        .onChange(of: texts.hasNews) { _, news in if news { texts.seen() } }
+        .accessibilityIdentifier("texts-page")
+    }
+
+    private func name(_ pc: String) -> String {
+        let name = trust.records[pc]?.name ?? ""
+        return name.isEmpty ? "your PC" : name
+    }
+
+    private func line(_ item: TextsFromPCs.Item) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Label((item.isMine ? "To " : "From ") + name(item.pc), systemImage: item.isMine ? "arrow.up" : "arrow.down")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text(String(item.text.prefix(open.contains(item.id) ? 5_000 : 300))).font(.callout).lineLimit(open.contains(item.id) ? nil : 3)
+                Text(item.at, style: .time).font(.caption2).foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { if open.remove(item.id) == nil { open.insert(item.id) } }
+            Spacer(minLength: 4)
+            Button("Copy") {
+                UIPasteboard.general.string = item.text
+                texts.taken(item.id)
+            }
+            .buttonStyle(.bordered)
+            .onPaleWords()
+            .accessibilityIdentifier("texts-copy")
+        }
+        .accessibilityElement(children: .contain)
     }
 
     private func write(_ text: String) {
         if draft.write(text) { problem = nil }
     }
 
-    private func send() {
+    private func send(to row: PCRow) {
         guard !draft.isOnItsWay else { return }
         if PassedText.check(draft.text) == .tooLong {
             problem = NXProblem.hint(PassedText.words(status: 413, error: nil, pc: row.title) ?? "", doing: .clipboard, at: .pc(row.inUse), why: .tooLarge)
@@ -1071,6 +1171,7 @@ struct SendTextSheet: View {
                 let (status, error) = try await session.sendText(words, number: number)
                 guard let no = PassedText.words(status: status, error: error, pc: row.title) else {
                     NXStep.did(.clipboard, at: place)
+                    if let pc = row.fingerprint { texts.sent(number, text: words, to: pc) }
                     sent += 1
                     dismiss()
                     return

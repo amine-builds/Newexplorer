@@ -1,8 +1,8 @@
 import Combine
 import Foundation
 
-// Build 85: text and links between this iPhone and a PC. Nothing goes by itself: one item in each direction, each with a number, and
-// only for a PC that has the word for it. It lives only in memory, for ten minutes at most, and never in the log or in the report.
+// Build 85: text and links between this iPhone and a PC. Nothing goes by itself: each text has a number, and goes only to a PC that has the word
+// for it. Build 87: the last ten in each direction stay for one hour, only in memory, and never in the log or in the report.
 
 enum PassedText {
     static let mostCharacters = 100_000
@@ -57,20 +57,30 @@ struct TextDraft: Equatable {
     }
 }
 
-/// The text that a PC sent, until it is copied, ten minutes have passed or the trust ends.
+/// The last texts of both directions, the newest first.
 @MainActor
 final class TextsFromPCs: ObservableObject {
     struct Item: Equatable, Identifiable {
         let id: String
         let text: String
         let at: Date
+        /// The PC's certificate.
+        let pc: String
+        /// This iPhone has sent it.
+        let isMine: Bool
+        /// It has come, and nobody has opened it or copied it.
+        var isNew: Bool
     }
     static let shared = TextsFromPCs()
-    static let lasts: TimeInterval = 10 * 60
+    static let lasts: TimeInterval = 60 * 60
+    /// In each direction, for all PCs together.
+    static let most = 10
 
-    /// By the PC's certificate. A newer text takes the place of the one before.
-    @Published private(set) var items: [String: Item] = [:]
-    /// The numbers of the last ones, so that a second try of the PC doesn't bring a text back that was copied already.
+    @Published private(set) var list: [Item] = []
+    /// The newest one of each PC that nobody has seen yet.
+    var items: [String: Item] { Dictionary(list.filter(\.isNew).map { ($0.pc, $0) }, uniquingKeysWith: { first, _ in first }) }
+    var hasNews: Bool { list.contains(where: \.isNew) }
+    /// The numbers of the last ones, so that a second try of the PC doesn't bring a text back that was cleared already.
     private var known: [String] = []
     private var clock: Task<Void, Never>?
 
@@ -79,23 +89,43 @@ final class TextsFromPCs: ObservableObject {
     func receive(_ id: String, text: String, from fingerprint: String, now: Date = Date()) -> Bool {
         guard !known.contains(id) else { return false }
         known = known.suffix(31) + [id]
-        items[fingerprint] = Item(id: id, text: text, at: now)
-        watch()
+        add(Item(id: id, text: text, at: now, pc: fingerprint, isMine: false, isNew: true))
         return true
     }
 
-    /// After Copy.
-    func taken(_ id: String) { items = items.filter { $0.value.id != id } }
-
-    func expire(now: Date = Date()) {
-        let left = items.filter { now.timeIntervalSince($0.value.at) < Self.lasts && now >= $0.value.at.addingTimeInterval(-60) }
-        if left.count != items.count { items = left }
+    /// This text has arrived on the PC.
+    func sent(_ id: String, text: String, to fingerprint: String, now: Date = Date()) {
+        guard !list.contains(where: { $0.id == id }) else { return }
+        add(Item(id: id, text: text, at: now, pc: fingerprint, isMine: true, isNew: false))
     }
 
-    /// Only of PCs that may still send some.
+    private func add(_ item: Item) {
+        let all = [item] + list
+        list = all.filter { one in all.filter { $0.isMine == one.isMine }.prefix(Self.most).contains(one) }
+        watch()
+    }
+
+    /// After Copy, or when its bar was closed. It stays in the list.
+    func taken(_ id: String) {
+        if let i = list.firstIndex(where: { $0.id == id && $0.isNew }) { list[i].isNew = false }
+    }
+    /// The page with the texts is open.
+    func seen() {
+        if hasNews { list = list.map { var one = $0; one.isNew = false; return one } }
+    }
+
+    /// "Clear". Gone at once, in both directions.
+    func clear() { if !list.isEmpty { list = [] } }
+
+    func expire(now: Date = Date()) {
+        let left = list.filter { now.timeIntervalSince($0.at) < Self.lasts && now >= $0.at.addingTimeInterval(-60) }
+        if left.count != list.count { list = left }
+    }
+
+    /// Only of PCs that are still trusted and connected.
     func keep(_ fingerprints: Set<String>) {
-        let left = items.filter { fingerprints.contains($0.key) }
-        if left.count != items.count { items = left }
+        let left = list.filter { fingerprints.contains($0.pc) }
+        if left.count != list.count { list = left }
     }
 
     private func watch() {
@@ -105,8 +135,19 @@ final class TextsFromPCs: ObservableObject {
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
                 guard let self else { return }
                 self.expire()
-                if self.items.isEmpty { self.clock = nil; return }
+                if self.list.isEmpty { self.clock = nil; return }
             }
         }
+    }
+}
+
+/// Which PC a text goes to.
+enum TextTarget {
+    /// `here`: the PCs that can take one now. `asked`: the one from whose page somebody came. One alone is chosen already, with several somebody
+    /// chooses. Nil: nobody has chosen, or the chosen one has gone. Then no other one takes its place by itself.
+    static func chosen(_ now: String?, asked: String?, here: [String]) -> String? {
+        if let now { return here.contains(now) ? now : nil }
+        if let asked { return here.contains(asked) ? asked : nil }
+        return here.count == 1 ? here[0] : nil
     }
 }

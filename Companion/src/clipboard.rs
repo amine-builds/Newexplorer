@@ -1,27 +1,35 @@
-//! Build 85: text that an iPhone sends to this PC with a tap (`POST /_nx/v1/clipboard`). Only with the word `clipboard`
-//! for that iPhone, text and links only, one item for each iPhone. It waits in memory until someone presses Copy in the
-//! window, for ten minutes at most, and never comes to the disk, into the log or into a report.
+//! Build 85: text that an iPhone sends to this PC with a tap (`POST /_nx/v1/clipboard`), and the other way. Only with the word `clipboard`
+//! for that iPhone, text and links only. Build 87: the last ten of each direction stay for one hour. They are only in memory, and never come to
+//! the disk, into the log or into a report.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// The word in the capabilities of both sides.
 pub const FEATURE: &str = "clipboard-v1";
 pub const MAX_CHARS: usize = 100_000;
-pub const LIFE: Duration = Duration::from_secs(10 * 60);
+pub const LIFE: Duration = Duration::from_secs(60 * 60);
+/// In each direction, for all devices together.
+pub const MOST: usize = 10;
 /// How many of the last items are remembered by their number, so that none comes twice.
 const REMEMBERED: usize = 32;
 
 /// It has no `Debug` output on purpose, so the text can't come into a log line.
 struct Item {
     id: String,
+    phone: String,
     text: String,
     at: Instant,
+    /// This PC has sent it.
+    mine: bool,
+    /// It has come, and nobody has looked at it or copied it.
+    new: bool,
 }
 
+/// The newest one first.
 #[derive(Default)]
 pub struct Clipboard {
-    items: HashMap<String, Item>,
+    items: VecDeque<Item>,
     seen: VecDeque<String>,
 }
 
@@ -45,8 +53,12 @@ impl Refused {
 #[derive(Clone, PartialEq)]
 pub struct Waiting {
     pub id: String,
+    pub phone: String,
     pub begins: String,
     pub chars: usize,
+    pub mine: bool,
+    pub new: bool,
+    pub ago: Duration,
 }
 
 /// The number of an item, as its sender makes it: 16 to 64 letters and digits.
@@ -63,43 +75,79 @@ pub fn check(bytes: &[u8]) -> Result<&str, Refused> {
     Ok(text)
 }
 
+impl Item {
+    fn shown(&self, now: Instant) -> Waiting {
+        Waiting {
+            id: self.id.clone(),
+            phone: self.phone.clone(),
+            begins: self.text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect(),
+            chars: self.text.chars().count(),
+            mine: self.mine,
+            new: self.new,
+            ago: now.saturating_duration_since(self.at),
+        }
+    }
+}
+
 impl Clipboard {
-    /// Takes the text of one iPhone, in place of the one that still waits. The same number again changes nothing: the
-    /// answer to the first one was lost.
-    pub fn put(&mut self, phone: &str, id: &str, text: &str, now: Instant) {
-        self.clear_old(now);
-        if self.seen.iter().any(|s| s == id) { return; }
+    /// Takes the text of an iPhone. False: the same number was here before, because the answer to the first one was lost.
+    pub fn put(&mut self, phone: &str, id: &str, text: &str, now: Instant) -> bool {
+        if self.seen.iter().any(|s| s == id) { return false; }
         self.seen.push_back(id.to_string());
         while self.seen.len() > REMEMBERED { self.seen.pop_front(); }
-        self.items.insert(phone.to_string(), Item { id: id.to_string(), text: text.to_string(), at: now });
+        self.add(Item { id: id.into(), phone: phone.into(), text: text.into(), at: now, mine: false, new: true }, now);
+        true
     }
 
+    /// This text has arrived on the iPhone.
+    pub fn sent(&mut self, phone: &str, id: &str, text: &str, now: Instant) {
+        if self.items.iter().any(|i| i.mine && i.id == id) { return; }
+        self.add(Item { id: id.into(), phone: phone.into(), text: text.into(), at: now, mine: true, new: false }, now);
+    }
+
+    fn add(&mut self, item: Item, now: Instant) {
+        self.clear_old(now);
+        let mine = item.mine;
+        self.items.push_front(item);
+        let mut count = 0;
+        self.items.retain(|i| i.mine != mine || { count += 1; count <= MOST });
+    }
+
+    /// The newest one of this iPhone that nobody has looked at.
     pub fn waiting(&mut self, phone: &str, now: Instant) -> Option<Waiting> {
         self.clear_old(now);
-        self.items.get(phone).map(|i| Waiting {
-            id: i.id.clone(),
-            begins: i.text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect(),
-            chars: i.text.chars().count(),
-        })
+        self.items.iter().find(|i| i.new && i.phone == phone).map(|i| i.shown(now))
     }
 
-    /// The whole text, for Copy. It stays until `taken`, so a Copy that fails loses nothing.
+    pub fn list(&mut self, now: Instant) -> Vec<Waiting> {
+        self.clear_old(now);
+        self.items.iter().map(|i| i.shown(now)).collect()
+    }
+
+    /// The whole text, for Copy.
     pub fn text(&mut self, phone: &str, id: &str, now: Instant) -> Option<String> {
         self.clear_old(now);
-        self.items.get(phone).filter(|i| i.id == id).map(|i| i.text.clone())
+        self.items.iter().find(|i| i.phone == phone && i.id == id).map(|i| i.text.clone())
     }
 
+    /// After Copy. It stays in the list.
     pub fn taken(&mut self, phone: &str, id: &str) {
-        if self.items.get(phone).is_some_and(|i| i.id == id) { self.items.remove(phone); }
+        self.items.iter_mut().filter(|i| i.phone == phone && i.id == id).for_each(|i| i.new = false);
     }
+
+    /// The window shows the list.
+    pub fn looked_at(&mut self) { self.items.iter_mut().for_each(|i| i.new = false); }
+
+    /// "Clear". The numbers stay, so that a second try of an iPhone brings nothing back.
+    pub fn clear(&mut self) { self.items.clear(); }
 
     /// The iPhone lost the word, its trust or its link here.
     pub fn forget(&mut self, phone: &str) {
-        self.items.remove(phone);
+        self.items.retain(|i| i.phone != phone);
     }
 
     fn clear_old(&mut self, now: Instant) {
-        self.items.retain(|_, i| now.saturating_duration_since(i.at) < LIFE);
+        self.items.retain(|i| now.saturating_duration_since(i.at) < LIFE);
     }
 }
 
@@ -109,40 +157,57 @@ mod tests {
 
     const ONE: &str = "0123456789abcdef";
     const TWO: &str = "fedcba9876543210";
+    fn number(n: u32) -> String { format!("{n:016}") }
 
     #[test]
-    fn b85_an_item_waits_until_copy_or_ten_minutes() {
+    fn b87_eleven_texts_leave_the_last_ten_of_each_direction() {
+        let (mut c, t) = (Clipboard::default(), Instant::now());
+        for n in 0..11 { assert!(c.put(if n % 2 == 0 { "phone" } else { "other" }, &number(n), &format!("in {n}"), t)); }
+        for n in 20..31 { c.sent("phone", &number(n), &format!("out {n}"), t); }
+        c.sent("phone", &number(30), "out 30", t);
+        let list = c.list(t);
+        let of = |mine: bool| list.iter().filter(|w| w.mine == mine).map(|w| w.begins.clone()).collect::<Vec<_>>();
+        assert_eq!(of(false), (1..=10).rev().map(|n| format!("in {n}")).collect::<Vec<_>>());
+        assert_eq!(of(true), (21..=30).rev().map(|n| format!("out {n}")).collect::<Vec<_>>());
+        // Two phones: each one's newest waits, and nothing that this PC sent does.
+        assert_eq!((c.waiting("phone", t).unwrap().begins, c.waiting("other", t).unwrap().begins), ("in 10".into(), "in 9".into()));
+        c.looked_at();
+        assert!(c.waiting("phone", t).is_none() && c.list(t).len() == 20);
+    }
+
+    #[test]
+    fn b87_a_text_stays_for_one_hour_also_after_copy() {
         let (mut c, t) = (Clipboard::default(), Instant::now());
         c.put("phone", ONE, "https://example.com/a\n  and more", t);
         let w = c.waiting("phone", t).unwrap();
         assert_eq!((w.id.as_str(), w.begins.as_str(), w.chars), (ONE, "https://example.com/a and more", 32));
         // Reading it doesn't take it.
         assert_eq!(c.text("phone", ONE, t).as_deref(), Some("https://example.com/a\n  and more"));
-        assert!(c.waiting("phone", t + LIFE - Duration::from_secs(1)).is_some());
-        assert!(c.waiting("phone", t + LIFE).is_none() && c.text("phone", ONE, t).is_none());
-        c.put("phone", TWO, "again", t);
-        c.taken("phone", ONE);
-        assert!(c.waiting("phone", t).is_some(), "another number takes nothing");
         c.taken("phone", TWO);
+        assert!(c.waiting("phone", t).is_some(), "another number takes nothing");
+        c.taken("phone", ONE);
         assert!(c.waiting("phone", t).is_none());
+        let last = t + LIFE - Duration::from_secs(1);
+        assert!(c.text("phone", ONE, last).is_some() && c.list(last)[0].ago == LIFE - Duration::from_secs(1));
+        assert!(c.text("other", ONE, last).is_none(), "by its own phone only");
+        assert!(c.list(t + LIFE).is_empty() && c.text("phone", ONE, t).is_none());
     }
 
     #[test]
-    fn b85_none_comes_twice_and_a_new_one_takes_the_place_of_the_old() {
+    fn b87_clear_and_the_end_of_the_trust_take_them_at_once() {
         let (mut c, t) = (Clipboard::default(), Instant::now());
         c.put("phone", ONE, "first", t);
-        c.taken("phone", ONE);
-        c.put("phone", ONE, "first", t);
-        assert!(c.waiting("phone", t).is_none(), "sent again after a lost answer");
-        c.put("phone", TWO, "second", t);
-        c.put("phone", "aaaaaaaaaaaaaaaa", "third", t);
-        assert_eq!(c.waiting("phone", t).unwrap().begins, "third");
-        // Two iPhones, one item each; one of them loses its trust.
-        c.put("other", "bbbbbbbbbbbbbbbb", "theirs", t);
+        c.sent("phone", &number(1), "mine", t);
+        c.put("other", TWO, "theirs", t);
         c.forget("phone");
-        assert!(c.waiting("phone", t).is_none() && c.waiting("other", t).is_some());
-        for i in 0..100 { c.put("phone", &format!("{i:016}"), "x", t); }
-        assert_eq!((c.seen.len(), c.items.len()), (REMEMBERED, 2));
+        assert_eq!(c.list(t).iter().map(|w| w.begins.as_str()).collect::<Vec<_>>(), ["theirs"], "both directions");
+        c.clear();
+        assert!(c.list(t).is_empty());
+        // Sent again after a lost answer.
+        assert!(!c.put("phone", ONE, "first", t) && !c.put("other", TWO, "theirs", t));
+        assert!(c.list(t).is_empty());
+        for i in 100..200 { c.put("phone", &number(i), "x", t); }
+        assert_eq!((c.seen.len(), c.items.len()), (REMEMBERED, MOST));
     }
 
     #[test]

@@ -74,7 +74,7 @@ final class LocationChoiceTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(button.frame.height, 44, "tap target")
         // The buttons up here have only a picture. Each one that iOS finds at its place now has to be found there after the panel too: a finger
         // of somebody who uses VoiceOver goes the same way.
-        let up = ["my-devices-button", "keep-awake-now", "view-mode"].map { app.buttons[$0] }.filter { $0.exists && $0.isHittable }
+        let up = ["my-devices-button", "texts-button", "view-mode"].map { app.buttons[$0] }.filter { $0.exists && $0.isHittable }
         func allAreFoundAgain(_ when: String) {
             for one in up { XCTAssertTrue(waitUntilHittable(one), when + ". " + whatLies(over: one, in: app)) }
         }
@@ -140,10 +140,16 @@ final class LocationChoiceTests: XCTestCase {
     func testSettingsOpensTestingAndLogsAndComesBack() {
         let app = XCUIApplication()
         app.launch()
-        // Keep screen awake is a button of its own, off at the start.
-        let awake = app.buttons["keep-awake-now"]
-        XCTAssertTrue(awake.waitForExistence(timeout: 15), app.debugDescription)
-        XCTAssertEqual(awake.value as? String, "Off")
+        // Build 87: the texts have a button of their own, with nothing new at the start. Keep screen awake stands in the menu, off.
+        let texts = app.buttons["texts-button"]
+        XCTAssertTrue(texts.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertNotEqual(texts.value as? String, "A new one has come")
+        app.buttons["app-menu"].tap()
+        let awake = app.descendants(matching: .any).matching(identifier: "keep-awake-now").firstMatch
+        XCTAssertTrue(awake.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertFalse(awake.isSelected, app.debugDescription)
+        besideAMenu(in: app).tap()
+        XCTAssertTrue(awake.waitForNonExistence(timeout: 5), app.debugDescription)
         app.openSettings()
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10), app.debugDescription)
         func item(_ id: String) -> XCUIElement { app.descendants(matching: .any).matching(identifier: id).firstMatch }
@@ -169,7 +175,7 @@ final class LocationChoiceTests: XCTestCase {
             XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10), app.debugDescription)
         }
         app.buttons["settings-done"].tap()
-        XCTAssertTrue(waitUntilHittable(awake, timeout: 10), app.debugDescription)
+        XCTAssertTrue(waitUntilHittable(texts, timeout: 10), app.debugDescription)
     }
 
     /// For a red test: everything whose frame has the middle of the element in it, the last one on top, and then all elements.

@@ -49,6 +49,23 @@ Tests: `road.rs` (`b87_every_request_with_every_level`: each row, level and way)
 
 Tests: `Tests/Build87SharesTests.swift` (the real server with each level is `testB87ThisIPhonesServerKeepsToWhatThePCMay`, which needs iOS), `Scripts/test_rules87.cjs`, `dashboard_reaches_the_iphone_over_wifi_without_a_cable` in `usb_bridge.rs`.
 
+### Texts
+
+**Problem.** A text from the other side stood only on the page of the device, went after ten minutes or one Copy, and sending one took six taps on the iPhone. Nobody saw it on the PC while the window was closed.
+
+**Rule.** The last ten of each direction, for all devices together, stay for one hour, also after Copy. They are only in memory, never on the disk, in the log or in a report. Each side has its own list, and **Clear** deletes it at once. The switch **Text in both directions** of each device stays. When it goes off, or the trust ends, the texts of this device go in both directions. From outside no text goes.
+
+| Part | Where | What to know before changing it |
+| --- | --- | --- |
+| The list on the PC | `Companion/src/clipboard.rs`, `phone_tunnel.rs` (`text_from_phone`, `text_to_phone`, `texts`) | A text is new until somebody has copied it or looked at the list (`looked_at`). One that was sent is written down only after the iPhone has taken it. `Item` has no `Debug`, so it can't come into a log line. |
+| The window | `Companion/ui/app.js` (section TEXTS), `/_nx_ui/clipboard/list`, `seen`, `clear` | The button beside the sign of the connection opens the list on every page, with a dot for a new one. The bar at the bottom comes for each new one, with its beginning. `txChosen`: the only device is chosen already, with several somebody chooses, and one that has gone isn't replaced. The list counts as seen only while the window is in front. |
+| The notice of Windows | `Companion/src/notice.rs`, `windows_tray.rs` (`notice`, `opens_the_window`) | Only when the window wasn't in front in the last 4 seconds: it says so with each status (`X-NX-Front`). The notice has the name of the device and never the words. A click opens the window, and the next window in front shows the list (`show_texts`, once). Windows shows no notice while it is told to be quiet, and a notice of the tray has no room for a Copy button. |
+| The iPhone | `App/PassedText.swift` (`TextsFromPCs`, `TextTarget`), `App/MyDevicesPages.swift` (`TextsButton`, `TextsSheet`) | The symbol stands where the sun was. The sun was **Keep screen awake** and is in the three dashes now. The sheet closes after **Send**. |
+
+Left out: **Send to my PC** in the share menu of other apps. It needs an app extension with an ID of its own.
+
+Tests: `Tests/Build87TextsTests.swift`, `testATextFromAPCComesOnceAndEnds` (changed), `clipboard.rs` (`b87_eleven_texts_leave_the_last_ten_of_each_direction`, `b87_a_text_stays_for_one_hour_also_after_copy`, `b87_clear_and_the_end_of_the_trust_take_them_at_once`), `notice.rs`, `windows_tray.rs` (`b87_a_click_on_the_notice_shows_the_texts_once`, only Windows), `b85_details_and_text_for_a_trusted_iphone` (changed), `Scripts/test_my_devices85.cjs`. Not tested: the notice on a real Windows.
+
 ## Build 86, local development, not finished
 
 Branch `dev/build86`, on top of `a590203` (Build 85). Version 2.0.86 in both apps. **Away** opens the files of a PC from outside its home network. The Companion has a door of its own for it, and an iPhone gets a key for this door at home. Away is switched on in both apps. Away has been tried over mobile data with the real app and the real Companion (`d59d56f`): one copy to the iPhone and one to the PC, without an error.

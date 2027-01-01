@@ -14,6 +14,8 @@
 <div class="toast" id="toast" role="status"><i></i><span></span></div>
 <div class="scrim" id="scrim" hidden><div class="dlg" role="dialog" aria-modal="true" aria-labelledby="dlgT"><h3 id="dlgT"></h3><p id="dlgP"></p><div class="acts"><button class="btn gray" id="dlgNo" style="height:38px">Cancel</button><button class="btn red" id="dlgYes" style="height:38px">Delete</button></div></div></div>
 <div class="scrim" id="awScrim" hidden></div>
+<div class="scrim" id="txScrim" hidden><div class="dlg txdlg" role="dialog" aria-modal="true" aria-labelledby="txT"><h3 id="txT">Texts</h3><div id="txList"></div><div id="txTo"></div><textarea id="txText" rows="3" maxlength="100000" placeholder="Text or a link" aria-label="Text to send"></textarea><div class="acts"><button type="button" class="btn gray" data-tx="clear" title="Deletes the list on this PC at once">Clear</button><span class="txgap"></span><button type="button" class="btn gray" data-tx="close">Close</button><button type="button" class="btn gray" data-tx="paste">Paste</button><button type="button" class="btn blue" data-tx="send">Send</button></div></div></div>
+<div class="txbar" id="txBar" role="status" hidden></div>
 <div class="scrim" id="awAsk" hidden></div>
 <div class="scrim" id="ask" hidden><div class="dlg conflict" role="dialog" aria-modal="true" aria-labelledby="askT"><h3 id="askT"></h3><p id="askP"></p><label class="all"><span class="sw"><input type="checkbox" id="askAll"><span></span></span>Do this for every conflict</label><div class="acts wrap"><button class="btn gray" data-c="skip" style="height:38px">Skip</button><button class="btn gray" data-c="keep" style="height:38px">Keep both</button><button class="btn green" data-c="replace" style="height:38px">Replace</button></div></div></div>
 <div class="viewer" id="viewer" hidden><div class="vbar"><b id="vName"></b><button class="btn gray sm" id="vFull" hidden>Load original</button><button class="btn green sm" id="vSave">Save to PC</button><button class="btn gray sm vx" id="vClose" title="Close (Esc)"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>Close</button></div><div class="vbody" id="vBody"></div></div>
@@ -34,8 +36,11 @@
     <a class="nav" href="#" title="iPhone Files"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="2" width="10" height="20" rx="2.5"></rect><path d="M11 18h2"></path></svg>iPhone Files</a>
     <div style="flex-grow: 1"></div>
     <a class="nav" href="#" title="Settings"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.8 1.2V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-2.8-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0-1.2-2.8H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.2-2.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 2.8-1.2V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 2.8 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0 1.2 2.8H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"></path></svg>Settings</a>
-    <div style="margin-top: 10px; padding: 12px 14px; border-radius: 16px; background: rgba(52,199,89,.10); display: flex; align-items: center; gap: 10px; font-size: 13px; color: #1E7B34">
+    <div class="pillrow">
+    <div id="pill" style="padding: 12px 14px; border-radius: 16px; background: rgba(52,199,89,.10); display: flex; align-items: center; gap: 10px; font-size: 13px; color: #1E7B34">
       <div class="dot" style="width: 8px; height: 8px; border-radius: 50%; background: #34C759"></div>Connected over Wi-Fi
+    </div>
+    <button type="button" id="txBtn" class="txbtn" title="Texts" aria-label="Texts"></button>
     </div>
   </aside>
 <div class="pages"><div class="pg" data-pg="home"><main class="scroll-y" style="position: relative; z-index: 1; flex-grow: 1; min-width: 0; box-sizing: border-box; padding: 36px 48px; display: flex; flex-direction: column; gap: 22px">

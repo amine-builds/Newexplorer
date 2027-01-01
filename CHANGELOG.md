@@ -15,6 +15,9 @@ Development build. Paired device testing is pending. Both the iPhone app and the
 - A new device begins with Look and copy. You choose it in the question on the PC.
 - A rule that gets narrower counts at once. A copy that runs stops, and the original stays.
 - **What this PC may see** on the page of a PC belongs to this PC now: Photos, App files, On My iPhone and iCloud Drive, with the same three levels. What was set before is taken over.
+- **Texts** have a symbol of their own: in the app at the top, in the Companion beside the sign of the connection. It shows the last ten of each direction for one hour, each with **Copy**, and a field with **Paste** and **Send**. **Clear** deletes them at once.
+- When a text comes, the Companion shows a bar on every page. When its window is closed, Windows says from which device it is, without its words.
+- **Keep screen awake** stands in the three dashes now.
 - Replacing, renaming, moving and deleting from outside is one switch for each device. It is off at first, and it never allows more than at home.
 
 ### 2.0.86 (build 86)
