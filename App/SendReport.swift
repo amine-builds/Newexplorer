@@ -164,19 +164,25 @@ final class NXReportSource: @unchecked Sendable {
 // MARK: - The PC's answer
 
 enum NXSendReport {
-    enum Outcome: Equatable {
+    enum Outcome: Codable, Equatable {
         case sent, noFolder, folderMissing, nameTaken, tooSoon, notTrusted, olderCompanion
         case failed(Int)
+        /// Build 86: it has left this iPhone and no answer came, and this Companion can't say whether it has it.
+        case noReply
+        /// Build 86: the app isn't ready to make one.
+        case notMade
 
         var text: String {
             switch self {
-            case .sent: return "Report sent. It is in the report folder on your PC, and Google Drive uploads it from there."
+            case .sent: return "Report sent. Saved in the report folder on your PC."
             case .noFolder: return "Choose a report folder on the PC first: NewExplorer Companion, Settings > About > Report folder."
             case .folderMissing: return "The report folder isn't there. Is Google Drive running on the PC?"
             case .nameTaken: return "There is already a file named LATEST-REPORT.md in that folder that NewExplorer didn't make. Rename it or choose another folder."
             case .tooSoon: return "A report was sent a moment ago. Try again in a few seconds."
             case .notTrusted: return "Trust this PC first, then send the report."
             case .olderCompanion: return "Update NewExplorer Companion on the PC, or share the report."
+            case .noReply: return "No reply from the PC. The report may already be saved there, so look in its report folder before you send another one."
+            case .notMade: return "The report couldn't be made. Try again in a moment."
             case .failed(let code): return "The PC couldn't save the report (HTTP \(code)). You can share it instead."
             }
         }
@@ -196,40 +202,47 @@ enum NXSendReport {
         }
     }
 
+    /// The request can't have reached a PC, so it can go to any other one too.
+    static func neverArrived(_ error: Error) -> Bool {
+        if error is WebDAVCertificateChallenge { return true }
+        guard let code = (error as? URLError)?.code else { return false }
+        return [.cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .notConnectedToInternet].contains(code)
+    }
+
     // MARK: A report that waits
 
-    static let markKey = "reportWhenConnected.v1"
-    /// A mark older than this is removed without sending.
-    static let markLife: TimeInterval = 7 * 24 * 3600
-
-    private static let markScreenKey = "reportWhenConnected.screen"
-
-    static func setMark(_ defaults: UserDefaults = .standard, screen: NXReportScreen? = nil, now: Date = Date()) {
-        defaults.set(now.timeIntervalSince1970, forKey: markKey)
-        defaults.set(screen.flatMap { try? JSONEncoder().encode($0) }, forKey: markScreenKey)
+    /// Build 86: a tap whose report hasn't gone yet. It stays until it has.
+    struct Kept: Codable, Equatable {
+        /// The PC knows by it whether it has the report of this tap already.
+        var number = PassedText.newNumber()
+        /// What the screen showed at the tap.
+        var screen: NXReportScreen?
+        /// The PC that may have it already, by its certificate. From then on it goes to no other one.
+        var pc: String?
+        /// Why the PC didn't take it the last time.
+        var why: Outcome?
     }
 
-    /// What the screen showed when the waiting report was asked for.
-    static func markScreen(_ defaults: UserDefaults = .standard) -> NXReportScreen? {
-        defaults.data(forKey: markScreenKey).flatMap { try? JSONDecoder().decode(NXReportScreen.self, from: $0) }
+    static let keptKey = "reportThatWaits.v1"
+    /// The time and the screen, as the versions before this one have kept them.
+    static let markKey = "reportWhenConnected.v1", markScreenKey = "reportWhenConnected.screen"
+
+    static func keep(_ one: Kept, _ defaults: UserDefaults = .standard) {
+        drop(defaults)
+        defaults.set(try? JSONEncoder().encode(one), forKey: keptKey)
     }
 
-    static func clearMark(_ defaults: UserDefaults = .standard) {
-        defaults.removeObject(forKey: markKey)
-        // What Build 85 has asked for it.
-        defaults.removeObject(forKey: "reportWhenConnected.about")
-        defaults.removeObject(forKey: markScreenKey)
+    static func drop(_ defaults: UserDefaults = .standard) {
+        for key in [keptKey, markKey, markScreenKey, "reportWhenConnected.about"] { defaults.removeObject(forKey: key) }
     }
 
-    /// Whether a mark waits. One older than 7 days is removed here.
-    static func markWaits(_ defaults: UserDefaults = .standard, now: Date = Date()) -> Bool {
-        guard defaults.object(forKey: markKey) != nil else { return false }
-        let set = Date(timeIntervalSince1970: defaults.double(forKey: markKey))
-        guard now.timeIntervalSince(set) <= markLife, now >= set.addingTimeInterval(-60) else {
-            clearMark(defaults)
-            return false
-        }
-        return true
+    static func kept(_ defaults: UserDefaults = .standard) -> Kept? {
+        if let one = defaults.data(forKey: keptKey).flatMap({ try? JSONDecoder().decode(Kept.self, from: $0) }) { return one }
+        guard defaults.object(forKey: markKey) != nil else { return nil }
+        // It gets its number now, and keeps it.
+        let one = Kept(screen: defaults.data(forKey: markScreenKey).flatMap { try? JSONDecoder().decode(NXReportScreen.self, from: $0) })
+        keep(one, defaults)
+        return one
     }
 }
 
@@ -241,35 +254,41 @@ struct NXReportTarget {
     let supportsReport: Bool
     /// The connection of an open pane, which may have died meanwhile.
     let fromPane: Bool
-    /// Sends; an HTTP answer is an outcome, a connection without an answer throws.
-    let send: @MainActor (Data) async throws -> NXSendReport.Outcome
+    /// The PC, by its certificate.
+    let pc: String?
+    /// Build 86: it confirms a report that it has saved already, when it comes again with the same number.
+    let knowsAgain: Bool
+    /// Sends the body with the number of the tap; an HTTP answer is an outcome, a connection without an answer throws.
+    let send: @MainActor (Data, String) async throws -> NXSendReport.Outcome
     /// Closes a session made only for this report.
     let close: @MainActor () -> Void
 
-    init(supportsReport: Bool, fromPane: Bool, send: @escaping @MainActor (Data) async throws -> NXSendReport.Outcome,
-         close: @escaping @MainActor () -> Void = {}) {
+    init(supportsReport: Bool, fromPane: Bool, pc: String? = nil, knowsAgain: Bool = true,
+         send: @escaping @MainActor (Data, String) async throws -> NXSendReport.Outcome, close: @escaping @MainActor () -> Void = {}) {
         self.supportsReport = supportsReport
         self.fromPane = fromPane
+        self.pc = pc
+        self.knowsAgain = knowsAgain
         self.send = send
         self.close = close
     }
 
     init(session: WebDAVSession, fromPane: Bool, made: Bool) {
-        self.init(supportsReport: session.capabilities.supportsReport, fromPane: fromPane,
-                  send: { try await session.sendDiagnosticsReport($0) },
+        self.init(supportsReport: session.capabilities.supportsReport, fromPane: fromPane, pc: session.capabilities.peerID,
+                  knowsAgain: session.capabilities.knowsReportsAgain, send: { try await session.sendDiagnosticsReport($0, number: $1) },
                   close: { if made { session.disconnect() } })
     }
 
     /// Build 86: the open panes that a report may go through, the cable first. Never over Away: from outside the PC takes no report. And only
-    /// to a PC that is trusted on both sides and not disconnected.
+    /// to a PC that is trusted on both sides and not disconnected. `only`: no other PC than this one.
     @MainActor
-    static func panes<S>(_ open: [S], way: (S) -> CompanionLink, pc: (S) -> String?, trust: TrustedPCs) -> [S] {
-        let may = open.filter { way($0) != .away && mayGo(to: pc($0), trust) }
+    static func panes<S>(_ open: [S], way: (S) -> CompanionLink, pc: (S) -> String?, only: String? = nil, trust: TrustedPCs) -> [S] {
+        let may = open.filter { way($0) != .away && mayGo(to: pc($0), only: only, trust) }
         return may.filter { way($0) == .usb } + may.filter { way($0) != .usb }
     }
     @MainActor
-    static func mayGo(to pc: String?, _ trust: TrustedPCs) -> Bool {
-        guard let r = CompanionPeer.normalized(pc).flatMap({ trust.records[$0] }) else { return false }
+    static func mayGo(to pc: String?, only: String? = nil, _ trust: TrustedPCs) -> Bool {
+        guard only == nil || CompanionPeer.same(pc, pinned: only), let r = CompanionPeer.normalized(pc).flatMap({ trust.records[$0] }) else { return false }
         return r.state == .trusted && !r.disconnected && !r.pcPaused
     }
 }
@@ -287,34 +306,38 @@ final class NXReportSender: ObservableObject {
     @Published private(set) var sending = false
     @Published var notice: String?
     @Published private(set) var place: Place = .menu
-    /// The screen at the tap.
-    private var shown: NXReportScreen?
-    /// One line of status while a mark waits.
-    @Published private(set) var waiting = false
+    /// The report that waits.
+    @Published private(set) var kept: NXSendReport.Kept?
 
     /// A PC of this iPhone that is at hand now, at home. `true`: a new session only, the cable first, then the Wi-Fi link (R1-06).
-    private var findPC: (@MainActor (Bool) async -> NXReportTarget?)?
+    /// Build 86: with a certificate no other PC than this one.
+    private var findPC: (@MainActor (Bool, String?) async -> NXReportTarget?)?
     /// How the report's body is made; the app's by default, replaced in tests.
     var makeBody: @MainActor (NXReportScreen?) async -> Data? = { await NXReportSource.shared.body($0) }
     /// What the screen shows now.
     var screen: @MainActor () -> NXReportScreen? = { NXReportSource.shared.screenNow() }
-    /// Without one a report that is kept would never go.
-    var hasTrustedPC: @MainActor () -> Bool = { TrustedPCs.shared.records.values.contains { $0.state == .trusted } }
+    /// Without one a report that is kept would never go. With a certificate: this one is still trusted.
+    var hasTrustedPC: @MainActor (String?) -> Bool = { pc in TrustedPCs.shared.records.values.contains { $0.state == .trusted && (pc == nil || $0.fingerprint == pc) } }
+    /// The PC takes one report every 5 seconds. One that has waited comes again after this time.
+    var pause: UInt64 = 6_000_000_000
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        waiting = NXSendReport.markWaits(defaults)
+        kept = NXSendReport.kept(defaults)
     }
 
-    func configure(findPC: @escaping @MainActor (Bool) async -> NXReportTarget?) {
+    func configure(findPC: @escaping @MainActor (Bool, String?) async -> NXReportTarget?) {
         self.findPC = findPC
     }
 
-    nonisolated static let kept = "The report is kept. It goes to your PC by itself when this iPhone is at home."
+    nonisolated static let isKept = "The report is kept. It goes to your PC by itself when this iPhone is at home, with everything the app has noted until then."
     nonisolated static let nobody = "No PC is trusted yet. Pair yours in My devices first, then send the report."
+    nonisolated static let trustEnded = "A report waited for a PC that isn't trusted any more, so it is gone. Send a new one."
+    /// What the PC said to one that waits, and when it goes.
+    nonisolated static func waits(_ why: NXSendReport.Outcome) -> String { "A report still waits. \(why.text) It goes the next time you open NewExplorer at home." }
 
-    var statusLine: String? { waiting ? "A report goes to your PC by itself when this iPhone is at home." : nil }
+    var statusLine: String? { kept.map { $0.why.map(Self.waits) ?? "A report goes to your PC by itself when this iPhone is at home." } }
 
     /// "Send report to PC": this tap sends it.
     func send(from place: Place) {
@@ -322,70 +345,98 @@ final class NXReportSender: ObservableObject {
         // Build 80 (R1-06): set before the task starts, so a second tap right after can't start another.
         sending = true
         self.place = place
-        shown = screen()
-        Task { await run(marked: false) }
+        let one = NXSendReport.Kept(screen: screen())
+        Task { await run(one, waited: false) }
     }
 
-    /// The PC isn't at hand: a dated mark, and what the screen showed.
-    private func keep() {
-        guard hasTrustedPC() else { notice = Self.nobody; return }
-        NXSendReport.setMark(defaults, screen: shown)
-        waiting = true
-        notice = Self.kept
-    }
-
-    /// The cable or Wi-Fi link to the PC is ready and the app is in front: a waiting mark sends once.
+    /// The cable or Wi-Fi link to the PC is ready and the app is in front: a report that waits is tried once.
     func linkReady() {
-        guard !sending else { return }
-        guard NXSendReport.markWaits(defaults) else { waiting = false; return }
-        sending = true
+        guard !sending, let one = NXSendReport.kept(defaults) else { return }
         place = .menu
-        shown = NXSendReport.markScreen(defaults)
-        Task { await run(marked: true) }
+        // No other PC gets it, because this one may have it already.
+        if let pc = one.pc, !hasTrustedPC(pc) {
+            keep(nil)
+            notice = Self.trustEnded
+            return
+        }
+        sending = true
+        Task { await run(one, waited: true) }
+    }
+
+    private func keep(_ one: NXSendReport.Kept?) {
+        if let one { NXSendReport.keep(one, defaults) } else { NXSendReport.drop(defaults) }
+        kept = one
+    }
+
+    /// No PC has it, as far as this iPhone knows: it waits for the next time at home.
+    private func isNotGone(_ one: NXSendReport.Kept, waited: Bool) {
+        guard waited || hasTrustedPC(nil) else { notice = Self.nobody; return }
+        keep(one)
+        if !waited { notice = Self.isKept }
     }
 
     /// Ends when the report went or failed; `sending` was set by the caller.
-    func run(marked: Bool) async {
+    func run(_ report: NXSendReport.Kept, waited: Bool) async {
         sending = true
         defer { sending = false }
-        guard let found = await findPC?(false) else {
-            if !marked { keep() }
-            return
-        }
+        guard let found = await findPC?(false, report.pc) else { return isNotGone(report, waited: waited) }
         defer { found.close() }
-        guard found.supportsReport else {
-            if !marked { notice = NXSendReport.Outcome.olderCompanion.text }
-            return
+        var (one, outcome) = await give(report, to: found, waited: waited)
+        // Build 80 (R1-06): an open pane's connection that gave no answer may have died; one more try over a new session, the cable first, then
+        // the Wi-Fi link. An HTTP answer is never tried again. Build 86: with the same number, and not with another PC when this one may have it.
+        if outcome == nil, found.fromPane, let fresh = await findPC?(true, one.pc) {
+            defer { fresh.close() }
+            (one, outcome) = await give(one, to: fresh, waited: waited)
         }
-        guard let body = await makeBody(shown) else { return }
-        let outcome: NXSendReport.Outcome
-        do {
-            outcome = try await found.send(body)
-        } catch {
-            // Build 80 (R1-06): an open pane's connection that gave no answer may have died; one more try over a new
-            // session, the cable first, then the Wi-Fi link. An HTTP answer is never tried again.
-            if found.fromPane, let fresh = await findPC?(true), fresh.supportsReport {
-                defer { fresh.close() }
-                outcome = (try? await fresh.send(body)) ?? .failed(0)
-            } else {
-                outcome = .failed(0)
-            }
-        }
-        NXDiagnostics.shared.event("report_sent", item: marked ? 1 : 0, code: outcome == .sent ? 1 : 0)
+        NXDiagnostics.shared.event("report_sent", item: waited ? 1 : 0, code: outcome == .sent ? 1 : 0)
         // No answer: the PC isn't there any more, so the report waits for it.
-        if outcome == .failed(0) {
-            if !marked { keep() }
-            return
-        }
+        guard let outcome else { return isNotGone(one, waited: waited) }
         if case let .failed(status) = outcome {
             NXProblem.note(ExplorerError(outcome.text, status: status), doing: .sendReport, at: .pc(nil))
         }
-        if outcome == .sent, marked || NXSendReport.markWaits(defaults) {
-            NXSendReport.clearMark(defaults)
-            waiting = false
+        switch outcome {
+        case .sent:
+            keep(nil)
+            notice = outcome.text
+        case .noReply:
+            // Nobody knows, so it doesn't go again by itself.
+            if waited { keep(nil) }
+            notice = outcome.text
+        default:
+            // Build 86: one that waits stays, and says why. In a message only when that is new.
+            let before = kept?.why
+            if var waiting = waited ? one : kept {
+                waiting.why = outcome
+                keep(waiting)
+            }
+            if !waited { notice = outcome.text } else if before != outcome { notice = Self.waits(outcome) }
         }
-        // A waiting mark that didn't go through stays until it does, or until 7 days have passed.
-        if !marked || outcome == .sent { notice = outcome.text }
+    }
+
+    /// One try with this PC. Nil: no answer. Then `pc` says whether the report can have arrived there.
+    private func give(_ one: NXSendReport.Kept, to found: NXReportTarget, waited: Bool) async -> (NXSendReport.Kept, NXSendReport.Outcome?) {
+        var one = one
+        guard found.supportsReport else { return (one, .olderCompanion) }
+        // The app was closed during the last try, and this Companion can't say what has become of it.
+        if one.pc != nil, !found.knowsAgain { return (one, .noReply) }
+        guard let body = await makeBody(one.screen) else { return (one, waited ? nil : .notMade) }
+        // Written down before it goes: when the app is closed meanwhile, the next try asks the same PC.
+        let before = one.pc
+        one.pc = found.pc
+        if waited { keep(one) }
+        do {
+            var outcome = try await found.send(body, one.number)
+            if outcome == .tooSoon, waited {
+                try? await Task.sleep(nanoseconds: pause)
+                outcome = try await found.send(body, one.number)
+            }
+            // With any other no it doesn't have it.
+            one.pc = outcome == .tooSoon ? before : nil
+            return (one, outcome)
+        } catch {
+            if NXSendReport.neverArrived(error) { one.pc = before; return (one, nil) }
+            return (one, found.knowsAgain ? nil : .noReply)
+        }
     }
 }
 

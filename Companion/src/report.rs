@@ -28,6 +28,12 @@ pub const MAX_TEXT: usize = 150 * 1024;
 pub const PER_DAY: usize = 30;
 /// One report every this often.
 pub const MIN_GAP: Duration = Duration::from_secs(5);
+/// Build 86: this Companion knows a report again by the number of its tap (`X-NX-Item`) and confirms one that it has saved already.
+pub const KNOWN_AGAIN: &str = "report-known-again";
+/// So many of the last numbers are kept, also after a restart.
+const REMEMBERED: usize = 20;
+/// The same report comes again while it is still being written: its answer waits for the end, at most this long.
+const UNTIL_WRITTEN: Duration = Duration::from_secs(20);
 
 const PROBLEMS: usize = 60;
 const COPIES: usize = 40;
@@ -50,6 +56,8 @@ pub struct Last {
 struct Saved {
     folder: Option<String>,
     last: Option<Last>,
+    /// The numbers of the iPhones' last reports that were saved, the newest at the end.
+    numbers: Vec<String>,
 }
 
 impl Saved {
@@ -58,10 +66,11 @@ impl Saved {
         Saved {
             folder: v.get("folder").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_string),
             last: v.get("last").and_then(|l| Some(Last { utc_ms: l.get("utc_ms")?.as_u64()?, from: word(l, "from")?, result: word(l, "result")? })),
+            numbers: v.get("numbers").and_then(Value::as_array).into_iter().flatten().filter_map(|n| crate::clipboard::clean_id(n.as_str())).take(REMEMBERED).collect(),
         }
     }
     fn to_json(&self) -> Value {
-        json!({ "folder": self.folder, "last": self.last.as_ref().map(|l| json!({ "utc_ms": l.utc_ms, "from": l.from, "result": l.result })) })
+        json!({ "folder": self.folder, "last": self.last.as_ref().map(|l| json!({ "utc_ms": l.utc_ms, "from": l.from, "result": l.result })), "numbers": self.numbers })
     }
 }
 
@@ -132,6 +141,22 @@ impl Store {
     fn note(&self, from: &str, result: &str, utc_ms: u64) {
         let _ = self.change(|s| s.last = Some(Last { utc_ms, from: from.into(), result: result.into() }));
     }
+
+    fn has(&self, number: &str) -> bool {
+        self.saved.lock().unwrap_or_else(|p| p.into_inner()).numbers.iter().any(|n| n == number)
+    }
+
+    /// The report of this tap is in the folder. Known from now on, also when the file can't be written.
+    fn remember(&self, number: &str) {
+        let add = |s: &mut Saved| {
+            s.numbers.push(number.to_string());
+            let old = s.numbers.len().saturating_sub(REMEMBERED);
+            s.numbers.drain(..old);
+        };
+        if self.change(add).is_err() {
+            add(&mut self.saved.lock().unwrap_or_else(|p| p.into_inner()));
+        }
+    }
 }
 
 static STORE: OnceLock<Store> = OnceLock::new();
@@ -175,7 +200,8 @@ fn write_through(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// One report at a time, and one every 5 s.
 pub struct Turns {
     busy: AtomicBool,
-    last: Mutex<Option<Instant>>,
+    /// When the last one began, and the number of its tap.
+    last: Mutex<Option<(Instant, Option<String>)>>,
 }
 
 static TURNS: Turns = Turns::new();
@@ -194,22 +220,30 @@ impl Turns {
         Turns { busy: AtomicBool::new(false), last: Mutex::new(None) }
     }
 
-    /// `None` when a report is being made or the last one began less than 5 s ago (429).
-    fn take(&self, now: Instant) -> Option<Turn<'_>> {
+    /// `None` when a report is being made or the last one began less than 5 s ago (429). Build 86: the same report again, because the first
+    /// try saved nothing, needn't wait.
+    fn take(&self, now: Instant, number: Option<&str>) -> Option<Turn<'_>> {
         let mut last = self.last.lock().unwrap_or_else(|p| p.into_inner());
-        if last.is_some_and(|t| now.saturating_duration_since(t) < MIN_GAP) {
+        let again = number.is_some() && last.as_ref().is_some_and(|(_, n)| n.as_deref() == number);
+        if !again && last.as_ref().is_some_and(|(t, _)| now.saturating_duration_since(*t) < MIN_GAP) {
             return None;
         }
         if self.busy.swap(true, Ordering::AcqRel) {
             return None;
         }
-        *last = Some(now);
+        *last = Some((now, number.map(str::to_string)));
         Some(Turn(self))
+    }
+
+    /// This very report is being written now.
+    fn writes(&self, number: Option<&str>) -> bool {
+        let last = self.last.lock().unwrap_or_else(|p| p.into_inner());
+        number.is_some() && self.busy.load(Ordering::Acquire) && last.as_ref().is_some_and(|(_, n)| n.as_deref() == number)
     }
 }
 
 pub fn take_turn() -> Option<Turn<'static>> {
-    TURNS.take(Instant::now())
+    TURNS.take(Instant::now(), None)
 }
 
 // MARK: - The iPhone's part
@@ -1489,13 +1523,19 @@ pub fn plan_files(folder: &Path, stem: &str) -> Result<Plan, WriteError> {
 }
 
 /// Writes the planned files: the dated pair first, then LATEST-REPORT.md in place. True when a dated pair was written.
+/// Build 86: when a later one of the three can't be written, the pair goes again. The report counts as not saved, and comes again whole.
 pub fn write_planned(plan: &Plan, md: &str, records: &str) -> Result<bool, WriteError> {
-    if let Some(name) = &plan.name {
-        write_through(&plan.dir.join(format!("{name}.md")), md.as_bytes()).map_err(failed)?;
-        write_through(&plan.dir.join(format!("{name}-records.txt")), records.as_bytes()).map_err(failed)?;
+    let latest = || overwrite_latest(&plan.dir.join(LATEST), md.as_bytes());
+    let Some(name) = &plan.name else { return latest().map(|_| false) };
+    let (text, rows) = (plan.dir.join(format!("{name}.md")), plan.dir.join(format!("{name}-records.txt")));
+    write_through(&text, md.as_bytes()).map_err(failed)?;
+    let done = write_through(&rows, records.as_bytes()).map_err(failed).and_then(|_| {
+        latest().inspect_err(|_| { let _ = fs::remove_file(&rows); })
+    });
+    if done.is_err() {
+        let _ = fs::remove_file(&text);
     }
-    overwrite_latest(&plan.dir.join(LATEST), md.as_bytes())?;
-    Ok(plan.name.is_some())
+    done.map(|_| true)
 }
 
 /// Plans and writes in one step, for the tests that don't look at the text.
@@ -1607,15 +1647,37 @@ fn connection_word(road: Road) -> &'static str {
 }
 
 /// `POST /_nx/v1/diagnostics/report`, from the iPhone: its records and summary, then this PC's own.
-/// `road` is the way that it came: the report names the iPhone's connection by it.
-pub fn from_phone(body: &[u8], road: Road) -> (u16, Value) {
-    let Some(_turn) = take_turn() else {
-        return (429, json!({ "error": "too_soon" }));
+/// `road` is the way that it came: the report names the iPhone's connection by it. Build 86: `number` is the one of the tap.
+pub fn from_phone(body: &[u8], number: Option<&str>, road: Road) -> (u16, Value) {
+    once(number, &TURNS, store(), UNTIL_WRITTEN, || {
+        let Some(phone) = parse_phone_body(body) else {
+            return (400, json!({ "error": "bad_report" }));
+        };
+        make(Asker::Iphone, connection_word(road), Ok(phone), store())
+    })
+}
+
+/// Build 86: one tap is one report. When the answer to it was lost, the iPhone sends it again with the same number. One that is saved already
+/// is confirmed, and one that is still being written is waited for.
+fn once(number: Option<&str>, turns: &Turns, store: &Store, most: Duration, write: impl FnOnce() -> (u16, Value)) -> (u16, Value) {
+    let confirmed = || number.is_some_and(|n| store.has(n)).then(|| {
+        crate::nxlog::event("report_written", "", json!({ "outcome": "done", "kind": "known_again" }));
+        (200, json!({ "ok": true, "again": true }))
+    });
+    let began = Instant::now();
+    let _turn = loop {
+        if let Some(answer) = confirmed() { return answer; }
+        if let Some(turn) = turns.take(Instant::now(), number) { break turn; }
+        if !turns.writes(number) || began.elapsed() >= most {
+            return (429, json!({ "error": "too_soon" }));
+        }
+        std::thread::sleep(Duration::from_millis(50));
     };
-    let Some(phone) = parse_phone_body(body) else {
-        return (400, json!({ "error": "bad_report" }));
-    };
-    make(Asker::Iphone, connection_word(road), Ok(phone), store())
+    // It can have been saved between the look and the turn.
+    if let Some(answer) = confirmed() { return answer; }
+    let answer = write();
+    if let (200, Some(number)) = (answer.0, number) { store.remember(number); }
+    answer
 }
 
 #[cfg(test)]
@@ -1897,11 +1959,85 @@ mod tests {
     fn one_report_at_a_time_and_one_every_five_seconds() {
         let turns = Turns::new();
         let t = Instant::now();
-        let first = turns.take(t).expect("the first one");
-        assert!(turns.take(t + Duration::from_secs(6)).is_none(), "one at a time");
+        let first = turns.take(t, None).expect("the first one");
+        assert!(turns.take(t + Duration::from_secs(6), None).is_none(), "one at a time");
         drop(first);
-        assert!(turns.take(t + Duration::from_secs(1)).is_none(), "one every 5 s");
-        assert!(turns.take(t + MIN_GAP).is_some());
+        assert!(turns.take(t + Duration::from_secs(1), None).is_none(), "one every 5 s");
+        assert!(turns.take(t + MIN_GAP, None).is_some());
+    }
+
+    /// Build 86: the answer to a report is lost, and the iPhone sends it again with the number of the same tap. It is confirmed and not saved
+    /// twice, also after a restart and while the first one is still being written. What wasn't saved is written at once.
+    #[test]
+    fn b86_one_tap_is_saved_once() {
+        let base = temp();
+        let folder = base.join("Drive");
+        fs::create_dir(&folder).unwrap();
+        let (one, two, three) = ("a".repeat(32), "b".repeat(32), "c".repeat(32));
+        let store = Store::open(&base);
+        store.set_folder(&json!({ "path": folder.to_str().unwrap() })).unwrap();
+        let phone = || parse_phone_body(summary().to_string().as_bytes()).unwrap();
+        let day = 1_798_725_600_000u64;
+        let write = |store: &Store, at: u64| make_at(Asker::Iphone, &pc(), &[], Ok(phone()), store, day + at, 0);
+        let pairs = || fs::read_dir(folder.join(SUBFOLDER)).map_or(0, |d| d.filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with("-records.txt")).count());
+        let known = (200, json!({ "ok": true, "again": true }));
+        let turns = Turns::new();
+        let wait = Duration::from_secs(5);
+        assert_eq!(once(Some(&one), &turns, &store, wait, || write(&store, 0)).0, 200);
+        assert_eq!(once(Some(&one), &turns, &store, wait, || panic!("written twice")), known);
+        // Another tap right after it is another report, and has to wait its 5 s. So has one of an app that sends no number.
+        assert_eq!(once(Some(&two), &turns, &store, wait, || write(&store, 1000)).0, 429);
+        assert_eq!(once(None, &turns, &store, wait, || write(&store, 1000)).0, 429);
+        // The Companion starts again in between.
+        let later = Store::open(&base);
+        assert_eq!(once(Some(&one), &Turns::new(), &later, wait, || panic!("written twice")), known);
+        assert_eq!(pairs(), 1);
+        // The second try comes while the first one is still being written.
+        let turns = Turns::new();
+        std::thread::scope(|s| {
+            let (begun, begins) = std::sync::mpsc::channel();
+            let (two, turns, later, write) = (&two, &turns, &later, &write);
+            let first = s.spawn(move || once(Some(two), turns, later, wait, || { begun.send(()).unwrap(); std::thread::sleep(Duration::from_millis(300)); write(later, 60_000) }).0);
+            begins.recv().unwrap();
+            assert_eq!(once(Some(two), turns, later, wait, || panic!("written twice")), known);
+            assert_eq!(first.join().unwrap(), 200);
+        });
+        assert_eq!(pairs(), 2);
+        // Nothing was saved the first time: no five seconds for the same tap, and then it is there.
+        let turns = Turns::new();
+        later.set_folder(&json!({ "clear": true })).unwrap();
+        assert_eq!(once(Some(&three), &turns, &later, wait, || write(&later, 120_000)), (409, json!({ "error": "no_folder" })));
+        later.set_folder(&json!({ "path": folder.to_str().unwrap() })).unwrap();
+        assert_eq!(once(Some(&three), &turns, &later, wait, || write(&later, 121_000)).0, 200);
+        assert_eq!(pairs(), 3);
+        // Only the last ones are remembered, and nothing that isn't a number.
+        for i in 0..REMEMBERED + 5 { later.remember(&format!("{i:032}")); }
+        assert!(!later.has(&one) && later.has(&format!("{:032}", REMEMBERED + 4)));
+        let file: Value = serde_json::from_slice(&fs::read(base.join(FILE_NAME)).unwrap()).unwrap();
+        assert_eq!(file["numbers"].as_array().unwrap().len(), REMEMBERED);
+        assert!(Saved::from_json(&json!({ "numbers": ["../x", "short", 7, null] })).numbers.is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Build 86: when the last of the three files can't be written, the report counts as not saved. So the dated pair goes, and the same tap
+    /// brings one pair in the end and not two.
+    #[test]
+    fn b86_a_report_is_saved_whole_or_not_at_all() {
+        let base = temp();
+        let (stem, dir) = (stem(1_798_725_600_000, 0), base.join(SUBFOLDER));
+        let plan = plan_files(&base, &stem).unwrap();
+        fs::write(dir.join(LATEST), b"someone else's words").unwrap();
+        assert_eq!(write_planned(&plan, "# NewExplorer report\n", "r"), Err(WriteError::NameTaken));
+        let names = |d: &Path| { let mut n: Vec<_> = fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect(); n.sort(); n };
+        assert_eq!(names(&dir), [LATEST]);
+        assert_eq!(fs::read(dir.join(LATEST)).unwrap(), b"someone else's words");
+        fs::remove_file(dir.join(LATEST)).unwrap();
+        // A folder stands where the records go.
+        let plan = plan_files(&base, &stem).unwrap();
+        fs::create_dir(dir.join(format!("{stem}-records.txt"))).unwrap();
+        assert!(write_planned(&plan, "# NewExplorer report\n", "r").is_err());
+        assert_eq!(names(&dir), [format!("{stem}-records.txt")]);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

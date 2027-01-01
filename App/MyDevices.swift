@@ -16,8 +16,12 @@ struct PCRow: Identifiable, Equatable {
     var tag: String?
     var cable = false
     var wifi = false
-    /// Build 86: a pane has it open from outside.
+    /// The Wi-Fi link goes to it and is up. Otherwise only a pane has it open over Wi-Fi.
+    var linked = false
+    /// Build 86: a pane has it open from outside, and it answers.
     var away = false
+    /// A pane has it open from outside, also when it doesn't answer now.
+    var hasFolderOutside = false
     /// Wi-Fi was chosen by hand while the cable is in.
     var wantsWiFi = false
     /// Connect was pressed, and the Wi-Fi link is still at another PC (`LinkTurn`).
@@ -27,6 +31,8 @@ struct PCRow: Identifiable, Equatable {
 
     static let onlyCable = "cable"
     var id: String { fingerprint ?? server?.id ?? Self.onlyCable }
+    /// The cable and the link know by themselves that the PC is here. Of one that only a pane has open each answer says it.
+    var saysItself: Bool { cable || linked }
     /// It can be reached now, on any way.
     var here: Bool { atHome || away }
     /// Over the cable or Wi-Fi.
@@ -122,7 +128,7 @@ struct PCRow: Identifiable, Equatable {
     /// All of them. `cable`: the PC on the cable now. `link`: the saved PC that the Wi-Fi link goes to, while it is up. `panes`: the
     /// PCs that a pane has open over Wi-Fi. `away`: from outside.
     static func list(servers: [SavedWebDAVServer], records: [String: PCTrustRecord], cable: (fingerprint: String?, name: String)?, link: String?,
-                     panes: Set<String>, away: Set<String> = [], pages: [String: PCPages.Page], waiting: String? = nil, wantsWiFi: (String?) -> Bool) -> [PCRow] {
+                     panes: Set<String>, away: Set<String> = [], foldersOutside: Set<String> = [], pages: [String: PCPages.Page], waiting: String? = nil, wantsWiFi: (String?) -> Bool) -> [PCRow] {
         var rows: [PCRow] = []
         // An older Companion doesn't say on the cable which PC it is.
         let unnamed = cable.flatMap { one in
@@ -134,8 +140,10 @@ struct PCRow: Identifiable, Equatable {
             let fp = fingerprint(of: server)
             var row = PCRow(server: server, fingerprint: fp, title: server.title)
             row.cable = cable.map { CompanionPeer.same($0.fingerprint, pinned: fp) || (unnamed != nil && unnamed == server.id) } ?? false
-            row.wifi = link == server.id || (fp.map(panes.contains) ?? false)
+            row.linked = link == server.id
+            row.wifi = row.linked || (fp.map(panes.contains) ?? false)
             row.away = fp.map(away.contains) ?? false
+            row.hasFolderOutside = fp.map { away.contains($0) || foldersOutside.contains($0) } ?? false
             row.wantsWiFi = wantsWiFi(fp)
             row.waits = waiting == server.id && !row.here
             row.record = fp.flatMap { records[$0] }
@@ -202,8 +210,10 @@ final class MyDevices: ObservableObject {
     let openings = PassthroughSubject<Opening, Never>()
     /// The PCs that a pane has open over Wi-Fi, by certificate. The main screen says it.
     var panes: () -> Set<String> = { [] }
-    /// The same from outside.
+    /// The same from outside, as long as the PC answers.
     var panesAway: () -> Set<String> = { [] }
+    /// Also those that don't answer now.
+    var foldersOutside: () -> Set<String> = { [] }
 
     /// Closes the pages, then the pane opens it with its own questions (a password, for example).
     func open(_ what: Opening.What, in pane: String) {
@@ -235,7 +245,7 @@ final class MyDevices: ObservableObject {
         return PCRow.list(servers: SavedWebDAVServers.shared.all, records: TrustedPCs.shared.records,
                    cable: bridge.usbOutboundReady ? bridge.connectedPeer.map { ($0.fingerprint, $0.pcName) } : nil,
                    link: link,
-                   panes: open, away: panesAway(), pages: PCPages.shared.pages, waiting: bridge.linkWaitsFor, wantsWiFi: { ChosenWay.shared.wantsWiFi($0) })
+                   panes: open, away: panesAway(), foldersOutside: foldersOutside(), pages: PCPages.shared.pages, waiting: bridge.linkWaitsFor, wantsWiFi: { ChosenWay.shared.wantsWiFi($0) })
     }
 
     /// The PCs that were open from outside at the last `note`.
@@ -246,9 +256,27 @@ final class MyDevices: ObservableObject {
         // Build 86: nobody says it when Away's time is over, so the pages look again.
         let areAway = panesAway()
         if areAway != wereAway { wereAway = areAway; objectWillChange.send() }
-        for row in rows() where row.open {
+        let all = rows()
+        for row in all where row.here { WaySwitch.shared.isHere(row.fingerprint) }
+        for row in all where row.open && row.saysItself {
             if let pc = row.fingerprint, let way = row.inUse { PCPages.shared.here(pc, way: way.rawValue) }
         }
+    }
+
+    /// Build 86: a PC has answered over Wi-Fi or from outside.
+    func answered(_ pc: String?, over link: CompanionLink, isNews: Bool = true, trust: TrustedPCs? = nil, pages: PCPages? = nil) {
+        guard let pc = CompanionPeer.normalized(pc) else { return }
+        let trust = trust ?? .shared, pages = pages ?? .shared
+        if link == .away { trust.answersAgain(pc) }
+        if trust.records[pc]?.state == .trusted { pages.here(pc, way: link.rawValue) }
+        if isNews { objectWillChange.send() }
+    }
+
+    /// Build 86: it hasn't, or its door has turned this iPhone away. Its folder stays open, and the next answer brings everything back.
+    func isSilent(_ pc: String?, over link: CompanionLink, _ no: AwayWay.No = .noAnswer, trust: TrustedPCs? = nil) {
+        guard let pc = CompanionPeer.normalized(pc) else { return }
+        if link == .away { (trust ?? .shared).outside(no, of: pc) }
+        objectWillChange.send()
     }
 }
 
@@ -260,14 +288,27 @@ extension USBBridgeService {
               let auth = SavedWebDAVServers.shared.auth(for: server),
               let session = await Self.connectWithin(UInt64(one.seconds ?? 10), { try await PCRefinder.open(server, auth: auth) }) else { return false }
         session.disconnect()
-        guard CompanionPeer.same(session.capabilities.peerID, pinned: one.pc) else { return false }
-        // The link for the PC goes there too. The search may have given it a new address.
-        if let now = wifiLinkCandidates.first(where: { PCRow.fingerprint(of: $0) == one.pc }), TrustedPCs.shared.allowsRoute(now) {
-            USBSettings.shared.wifiLinkServerID = now.id
-            USBSettings.shared.wifiLink = true
-            refreshWiFiLink()
+        return CompanionPeer.same(session.capabilities.peerID, pinned: one.pc)
+    }
+
+    /// Build 86: the PC has answered. The link goes there too, and only when it is up the PC is connected. The search may have given it a new
+    /// address. Nil: it is ready, or it waits for another PC's copy and the page says so. Otherwise why it isn't.
+    func getsReady(_ one: WaySwitch.Try, within seconds: Double = 6) async -> String? {
+        guard one.link == .wifi else { return nil }
+        guard let server = wifiLinkCandidates.first(where: { PCRow.fingerprint(of: $0) == one.pc }), TrustedPCs.shared.allowsRoute(server) else { return WaySwitch.isNotReady }
+        USBSettings.shared.wifiLinkServerID = server.id
+        USBSettings.shared.wifiLink = true
+        refreshAndHurryWiFiLink()
+        if linkWaitsFor == server.id { return nil }
+        let end = ProcessInfo.processInfo.systemUptime + seconds
+        func isReady() -> Bool {
+            guard wifiOutboundReady, let id = linkedServerID, let linked = wifiLinkCandidates.first(where: { $0.id == id }) else { return false }
+            return PCRow.fingerprint(of: linked) == one.pc
         }
-        return true
+        while !isReady(), ProcessInfo.processInfo.systemUptime < end, !Task.isCancelled { try? await Task.sleep(nanoseconds: 100_000_000) }
+        if isReady() { return nil }
+        if case let .failed(words) = wifiLinkState { return words }
+        return WaySwitch.isNotReady
     }
 
     /// The cable goes to the PC with this certificate.
@@ -284,8 +325,31 @@ extension USBBridgeService {
     /// For the details on a PC's page, over the way that is in use.
     func detailsSession(_ row: PCRow) async -> WebDAVSession? {
         if row.inUse == .usb { return await cableSession(to: row.fingerprint) }
-        if row.inUse == .away, let server = row.server, AwayLock.shared.holds { return try? await AwayWay.open(server) }
-        guard row.inUse == .wifi, let server = row.server, let auth = SavedWebDAVServers.shared.auth(for: server) else { return nil }
+        if row.inUse == .away || row.inUse == nil && row.hasFolderOutside { return await outsideSession(row) }
+        guard row.inUse == .wifi, let server = row.server else { return nil }
+        return await wifiSession(server)
+    }
+
+    /// Only while Face ID holds, so nobody is asked. Nobody there: then the page says so. Build 86: also after that it goes on asking while a pane
+    /// has the folder open, so the PC comes back by itself.
+    private func outsideSession(_ row: PCRow) async -> WebDAVSession? {
+        guard let server = row.server, AwayLock.shared.holds else { return nil }
+        do { return try await AwayWay.open(server) } catch {
+            guard !Task.isCancelled else { return nil }
+            if let no = error as? AwayWay.Refused { MyDevices.shared.isSilent(row.fingerprint, over: .away, no.isSure ? no.no : .noAnswer) }
+            else if PCAnswers.isNoAnswer(error) { MyDevices.shared.isSilent(row.fingerprint, over: .away) }
+            return nil
+        }
+    }
+
+    /// The PC with this certificate over Wi-Fi, also when the link goes to another one. Nil when it isn't here.
+    func wifiSession(to pc: String) async -> WebDAVSession? {
+        guard WiFiStatus.shared.isOnWiFi, let server = wifiLinkCandidates.first(where: { PCRow.fingerprint(of: $0) == pc }) else { return nil }
+        return await wifiSession(server)
+    }
+
+    private func wifiSession(_ server: SavedWebDAVServer) async -> WebDAVSession? {
+        guard let auth = SavedWebDAVServers.shared.auth(for: server) else { return nil }
         return await Self.connectWithin(8) {
             try await WebDAVSession.connect(url: server.urlString, link: .wifi, auth: auth, pinnedCertSHA256: server.pinnedCertSHA256,
                                             displayName: server.title)

@@ -311,6 +311,8 @@ impl ServerConfig {
             "pairing-v2",
             // Build 80 (NX080-05): `POST /_nx/v1/diagnostics/report` writes a report into the folder chosen here.
             crate::report::FEATURE,
+            // Build 86: a report carries the number of its tap, and one that is saved already is confirmed.
+            crate::report::KNOWN_AGAIN,
             // Build 83 (section 2): PC-side file copy between two folders in the same share (`/_nx/v1/copy`).
             crate::server_copy::FEATURE,
             // Build 83 (section 3): inline X-NX-SHA256 for < 4 MiB GETs and revision-checked stat?sha256=1.
@@ -1587,7 +1589,8 @@ fn handle_fast_api(
             write_simple_response(writer, 413, "Payload Too Large", "application/json", b"{\"error\":\"too_large\"}", false, &[])?;
             return Ok((false, 0));
         };
-        let (code, answer) = crate::report::from_phone(&body, config.road);
+        let number = crate::clipboard::clean_id(head.header("x-nx-item"));
+        let (code, answer) = crate::report::from_phone(&body, number.as_deref(), config.road);
         let reason = match code { 200 => "OK", 400 => "Bad Request", 409 => "Conflict", 429 => "Too Many Requests", 507 => "Insufficient Storage", _ => "Error" };
         write_simple_response(writer, code, reason, "application/json; charset=utf-8", answer.to_string().as_bytes(), keep_alive, &[])?;
         return Ok((keep_alive, 0));
@@ -5153,10 +5156,13 @@ mod tests {
         let mut answer = Vec::new();
         let _ = s.read_to_end(&mut answer);
         assert!(String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 413"), "{}", String::from_utf8_lossy(&answer));
-        // No folder chosen in tests: 409 no_folder, and the answer has no path.
-        let (code, _, answer) = raw_request(addr, "POST", route, &[auth], body);
-        assert_eq!(code, 409);
-        assert_eq!(String::from_utf8_lossy(&answer), r#"{"error":"no_folder"}"#);
+        // No folder chosen in tests: 409 no_folder, and the answer has no path. Build 86: the same tap again needn't wait.
+        assert!(caps.split(',').any(|c| c.trim() == "report-known-again"), "{caps}");
+        for _ in 0..2 {
+            let (code, _, answer) = raw_request(addr, "POST", route, &[auth, ("X-NX-Item", "0123456789abcdef0123456789abcdef")], body);
+            assert_eq!(code, 409);
+            assert_eq!(String::from_utf8_lossy(&answer), r#"{"error":"no_folder"}"#);
+        }
         // At once again: too soon. The cable session gets as far.
         assert_eq!(raw_request(addr, "POST", route, &[auth], body).0, 429);
         tunnels.set_usb_unlocked(Some("PHONE-C".to_string()));

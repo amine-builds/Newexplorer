@@ -13,8 +13,10 @@ final class WaySwitch: ObservableObject {
         var otherStays = false
         /// Build 86: Connect tries another way after this one, so a no isn't shown (`BestWay`).
         var goesOn = false
-        /// No longer than this. Nil: as long as it needs.
+        /// The PC has to answer within this time. Nil: as long as it needs.
         var seconds: Double?
+        /// Build 86: the PC has answered, and its connection is being made ready.
+        var found = false
     }
     struct No: Equatable {
         let of: Try
@@ -31,35 +33,49 @@ final class WaySwitch: ObservableObject {
     @Published private(set) var switched = 0
     /// The last connection to a PC has just broken by itself. Red for as long as a failed switch.
     @Published private(set) var broke = false
+    /// Build 86: the PC has answered at home and its connection didn't get ready. So for a minute, or until the next try, its page doesn't say that
+    /// nothing answers there.
+    @Published private(set) var notReady: No?
+    static let showsNotReady: Double = 60
 
     private let chosen: ChosenWay
     private let reach: @MainActor (Try) async -> Bool
+    /// Build 86: after the answer. Nil: the connection is ready. Otherwise why it isn't.
+    private let ready: @MainActor (Try) async -> String?
     private let showsNo: Double
     private let isOnWiFi: () -> Bool
     private var clearing: Task<Void, Never>?
+    private var forgetting: Task<Void, Never>?
 
+    /// A test that gives only its own `reach` has a connection that is ready at once.
     init(chosen: ChosenWay = .shared, showsNo: Double = WaySwitch.showsNo, isOnWiFi: @escaping () -> Bool = { WiFiStatus.shared.isOnWiFi },
-         reach: @escaping @MainActor (Try) async -> Bool = { await USBBridgeService.shared.reaches($0) }) {
+         reach: (@MainActor (Try) async -> Bool)? = nil, ready: (@MainActor (Try) async -> String?)? = nil) {
         self.chosen = chosen
         self.showsNo = showsNo
         self.isOnWiFi = isOnWiFi
-        self.reach = reach
+        self.ready = ready ?? (reach == nil ? { await USBBridgeService.shared.getsReady($0) } : { _ in nil })
+        self.reach = reach ?? { await USBBridgeService.shared.reaches($0) }
     }
 
     nonisolated static func name(_ link: CompanionLink) -> String { link == .usb ? "the cable" : "Wi-Fi" }
     nonisolated private static func atTheBeginning(_ link: CompanionLink) -> String { link == .usb ? "The cable" : "Wi-Fi" }
 
-    nonisolated static func tryingTitle(_ one: Try) -> String { "Connecting over \(name(one.link))…" }
-    nonisolated static func noTitle(_ one: Try) -> String { one.otherStays ? "\(atTheBeginning(one.link)) didn’t answer" : "Not connected" }
+    nonisolated static func tryingTitle(_ one: Try) -> String { one.found ? "PC found. Connecting…" : "Connecting over \(name(one.link))…" }
+    nonisolated static func noTitle(_ one: Try) -> String { one.otherStays ? "\(atTheBeginning(one.link)) \(one.found ? "didn’t get ready" : "didn’t answer")" : "Not connected" }
     /// "The cable stays in use".
     nonisolated static func stays(_ one: Try) -> String? { one.otherStays ? "\(atTheBeginning(other(one.link))) stays in use" : nil }
     /// Build 86: off Wi-Fi nothing was looked for there, so it doesn't say that the PC wasn't found.
     nonisolated static func notFound(onWiFi: Bool) -> String { onWiFi ? "Not found on the cable or in this Wi-Fi. Is the PC on, and is the Companion open?" : "This iPhone isn’t on Wi-Fi. Join the Wi-Fi of the PC, or connect the cable." }
     /// The cable was the last way that was tried, and there is no other one.
     nonisolated static let cableSaysNothing = "The cable didn’t answer. Is the Companion open on the PC?"
+    /// Build 86: when nobody has said why.
+    nonisolated static let isNotReady = "Your PC answers, but it isn’t connected yet. Tap Connect again in a moment."
 
     nonisolated static func tryingWords(_ one: Try) -> String { tryingTitle(one) + (stays(one).map { " \($0) until it works." } ?? "") }
-    nonisolated static func noWords(_ one: Try, onWiFi: Bool) -> String { stays(one).map { "\(noTitle(one)). \($0). Copies go on." } ?? (one.link == .usb && !onWiFi ? cableSaysNothing : notFound(onWiFi: onWiFi)) }
+    /// `why`: the PC was found, and this stood in the way then.
+    nonisolated static func noWords(_ one: Try, onWiFi: Bool, why: String? = nil) -> String {
+        stays(one).map { "\(noTitle(one)). \(why.map { $0 + " " } ?? "")\($0). Copies go on." } ?? why ?? (one.link == .usb && !onWiFi ? cableSaysNothing : notFound(onWiFi: onWiFi))
+    }
     nonisolated static func other(_ link: CompanionLink) -> CompanionLink { link == .usb ? .wifi : .usb }
 
     /// True when the way works and is used from now on.
@@ -68,12 +84,21 @@ final class WaySwitch: ObservableObject {
         guard trying == nil else { return false }
         clearing?.cancel()
         no = nil
+        notReady = nil
         broke = false
         trying = one
+        var one = one
         let began = ProcessInfo.processInfo.systemUptime
-        let works: Bool
-        if let most = one.seconds { works = await BestWay.within(most) { [reach = self.reach] in await reach(one) } } else { works = await reach(one) }
+        if let most = one.seconds { one.found = await BestWay.within(most) { [reach = self.reach, one] in await reach(one) } } else { one.found = await reach(one) }
+        // Build 86: an answer isn't a connection yet.
+        var why: String?
+        if one.found {
+            trying = one
+            why = await ready(one)
+        }
+        let works = one.found && why == nil
         trying = nil
+        if let why, !one.otherStays { noteNotReady(No(of: one, words: why)) }
         let place = NXPlace.pc(one.link)
         if works {
             // Wi-Fi stays chosen only when the cable was there too. After Connect without a cable, the next cable counts first, as always.
@@ -82,7 +107,8 @@ final class WaySwitch: ObservableObject {
             NXStep.ended(.switchWay, at: place, began: began)
         } else if !one.goesOn {
             let onWiFi = isOnWiFi()
-            no = No(of: one, words: NXProblem.hint(Self.noWords(one, onWiFi: onWiFi), doing: .switchWay, at: place, why: onWiFi || one.otherStays ? .noAnswer : .offline))
+            no = No(of: one, words: NXProblem.hint(Self.noWords(one, onWiFi: onWiFi, why: why), doing: .switchWay, at: place,
+                                                     why: why != nil ? .cantConnect : onWiFi || one.otherStays ? .noAnswer : .offline))
             failures += 1
             clearSoon()
         }
@@ -95,6 +121,25 @@ final class WaySwitch: ObservableObject {
         clearing?.cancel()
         broke = true
         clearSoon()
+    }
+
+    private func noteNotReady(_ one: No) {
+        notReady = one
+        forgetting?.cancel()
+        forgetting = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.showsNotReady * 1_000_000_000))
+            if !Task.isCancelled { self?.notReady = nil }
+        }
+    }
+
+    /// Build 86: it is connected now, on whatever way.
+    func isHere(_ pc: String?) { if let notReady, notReady.of.pc == pc { self.notReady = nil } }
+
+    /// Build 86: what stands under Connect of this PC, as far as the last try at home knows it. Red only when it is a no.
+    func words(for pc: String?) -> (String, isRed: Bool)? {
+        if let trying, trying.pc == pc { return (Self.tryingWords(trying), false) }
+        if let no, no.of.pc == pc { return (no.words, true) }
+        return notReady.flatMap { $0.of.pc == pc ? ($0.words, true) : nil }
     }
 
     private func clearSoon() {

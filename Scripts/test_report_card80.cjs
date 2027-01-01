@@ -47,7 +47,7 @@ const settle = () => new Promise(r => setImmediate(r));
   engine.pickAnswer = "G:\\My Drive\\NewExplorer";
   await handlers.tRepSend(); await settle();
   assert.equal(engine.picks, 2); assert.equal(engine.sends, 1);
-  assert.deepEqual(toasts.at(-1), ["ok", "Report saved. Google Drive uploads it when it is running and online."]);
+  assert.deepEqual(toasts.at(-1), ["ok", "Saved in the report folder on this PC."]);
   // With a folder: the path and the last report.
   assert.equal(els.tRepPath.textContent, "G:\\My Drive\\NewExplorer");
   assert.match(els.tRepLast.textContent, /^Last report: .+, from the PC, saved\.$/);

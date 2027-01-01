@@ -34,8 +34,11 @@ private final class RecordingCompanion: @unchecked Sendable {
     private let lock = NSLock()
     private var mark = "RUN-1"
     private var heads: [String] = []
+    /// What its answers carry besides, each line with its end.
+    private let more: String
 
-    init() throws {
+    init(more: String = "") throws {
+        self.more = more
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         listener = try NWListener(using: params)
@@ -46,11 +49,7 @@ private final class RecordingCompanion: @unchecked Sendable {
         listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
         listener.newConnectionHandler = { [weak self] connection in
             connection.start(queue: .global())
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, _ in
-                guard let self, let data else { return connection.cancel() }
-                let answer = self.answer(String(decoding: data, as: UTF8.self))
-                connection.send(content: answer, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
-            }
+            self?.read(connection, Data())
         }
         listener.start(queue: .global())
         guard ready.wait(timeout: .now() + 5) == .success, let port = listener.port?.rawValue else {
@@ -59,7 +58,25 @@ private final class RecordingCompanion: @unchecked Sendable {
         return port
     }
 
+    /// The whole request with its body, then the answer.
+    private func read(_ connection: NWConnection, _ before: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, _, _ in
+            guard let self, let data, !data.isEmpty else { return connection.cancel() }
+            let all = before + data, text = String(decoding: all, as: UTF8.self)
+            guard let head = text.range(of: "\r\n\r\n") else { return self.read(connection, all) }
+            let length = text[..<head.lowerBound].components(separatedBy: "\r\n").first { $0.lowercased().hasPrefix("content-length:") }
+                .flatMap { Int($0.dropFirst(15).trimmingCharacters(in: .whitespaces)) } ?? 0
+            guard text[head.upperBound...].utf8.count >= length else { return self.read(connection, all) }
+            connection.send(content: self.answer(String(text[..<head.upperBound])), isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
+        }
+    }
+
     func stop() { listener.cancel() }
+    /// The numbers that requests carried (`PassedText.header`).
+    var numbers: [String] {
+        lock.withLock { heads }.flatMap { $0.components(separatedBy: "\r\n") }.filter { $0.lowercased().hasPrefix("x-nx-item:") }
+            .map { $0.dropFirst(10).trimmingCharacters(in: .whitespaces) }
+    }
     func restart() { lock.withLock { mark = "RUN-2"; heads = [] } }
     /// The first line of each request since the last start, and the mark that it carried.
     var requests: [(line: String, mark: String?)] {
@@ -76,7 +93,7 @@ private final class RecordingCompanion: @unchecked Sendable {
         if let sent, !sent.hasSuffix(now) {
             return Data("HTTP/1.1 409 Conflict\r\nX-NX-Refusal: root-changed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
         }
-        return Data(("HTTP/1.1 200 OK\r\nX-NewExplorer-Companion: 1\r\nX-NewExplorer-Version: 2.0.84\r\nX-NX-Root: \(now)\r\n"
+        return Data(("HTTP/1.1 200 OK\r\nX-NewExplorer-Companion: 1\r\nX-NewExplorer-Version: 2.0.84\r\nX-NX-Root: \(now)\r\n\(more)"
             + "Content-Length: 0\r\nConnection: close\r\n\r\n").utf8)
     }
 }
@@ -130,6 +147,42 @@ final class Build84Tests: MadeUpCableTestCase {
         pc.restart()
         await cable.companionPing()
         XCTAssertEqual(pc.requests.count, 0)
+    }
+
+    /// Build 86: each try of a report carries the number of its tap, so the PC saves it only once.
+    func testB86TheReportCarriesTheNumberOfItsTap() async throws {
+        let pc = try RecordingCompanion(more: "X-NewExplorer-Capabilities: report-v1,report-known-again\r\n")
+        defer { pc.stop() }
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try pc.start())", link: .wifi, auth: .none)
+        defer { session.disconnect() }
+        XCTAssertTrue(session.capabilities.supportsReport)
+        XCTAssertTrue(session.capabilities.knowsReportsAgain)
+        let number = PassedText.newNumber()
+        for _ in 0..<2 { _ = try await session.sendDiagnosticsReport(Data("{}\n".utf8), number: number) }
+        XCTAssertEqual(pc.numbers, [number, number])
+    }
+
+    /// Build 86: a folder stays open when its PC is off. The first request without an answer says so, and the next answer brings the PC back.
+    func testB86ARequestWithoutAnAnswerMakesThePCSilent() async throws {
+        let id = (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "")
+        let pc = try RecordingCompanion(more: "X-NX-Peer-Id: \(id)\r\n")
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try pc.start())", link: .wifi, auth: .none)
+        defer { session.disconnect() }
+        await session.companionPing()
+        XCTAssertFalse(PCAnswers.shared.isSilent(id, over: .wifi))
+        pc.stop()
+        for _ in 0..<50 where !PCAnswers.shared.isSilent(id, over: .wifi) {
+            await session.companionPing()
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertTrue(PCAnswers.shared.isSilent(id, over: .wifi))
+
+        let again = try RecordingCompanion(more: "X-NX-Peer-Id: \(id)\r\n")
+        defer { again.stop() }
+        let later = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try again.start())", link: .wifi, auth: .none)
+        defer { later.disconnect() }
+        await later.companionPing()
+        XCTAssertFalse(PCAnswers.shared.isSilent(id, over: .wifi))
     }
 
     /// What a Replace has to put beside another thing is named as Keep both names it.

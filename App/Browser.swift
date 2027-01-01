@@ -1103,23 +1103,25 @@ struct ExplorerView: View {
     /// Build 80 (NX080-05): the PC for Send report, found as `makeDiagnosticsReport()` finds it: a Companion pane, the
     /// cable first, else a session made over the cable or the paired Wi-Fi link (closed afterwards). Build 80 (R1-06):
     /// `fresh` leaves the panes out, for a second try when an open pane's connection gave no answer. Build 86: only a trusted PC,
-    /// and never over Away.
-    private func findReportCompanion(fresh: Bool) async -> NXReportTarget? {
+    /// and never over Away. With `only` no other PC than this one, because it may have the report already.
+    private func findReportCompanion(fresh: Bool, only: String?) async -> NXReportTarget? {
         if !fresh {
             let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
             var sessions: [WebDAVSession] = []
             for pane in panes {
                 if case let .webdav(session, _) = pane.location, session.capabilities.isCompanion { sessions.append(session) }
             }
-            let may = NXReportTarget.panes(sessions, way: { $0.activeLink }, pc: { $0.capabilities.peerID }, trust: .shared)
+            let may = NXReportTarget.panes(sessions, way: { $0.activeLink }, pc: { $0.capabilities.peerID }, only: only, trust: .shared)
             if let session = may.first { return NXReportTarget(session: session, fromPane: true, made: false) }
         }
         func target(_ made: WebDAVSession) -> NXReportTarget? {
-            guard NXReportTarget.mayGo(to: made.capabilities.peerID, .shared) else { made.disconnect(); return nil }
+            guard NXReportTarget.mayGo(to: made.capabilities.peerID, only: only, .shared) else { made.disconnect(); return nil }
             return NXReportTarget(session: made, fromPane: false, made: true)
         }
         if usbBridge.usbOutboundReady, let made = try? await usbBridge.makeUSBWebDAVSession(), let found = target(made) { return found }
         if usbBridge.wifiOutboundReady, let made = try? await usbBridge.makeWiFiLinkWebDAVSession(), let found = target(made) { return found }
+        // The Wi-Fi link goes to another PC.
+        if let only, let made = await usbBridge.wifiSession(to: only), let found = target(made) { return found }
         return nil
     }
 
@@ -1245,10 +1247,12 @@ struct ExplorerView: View {
          "batch_rename": batchRenameRequest != nil, "text_editor": editingFile != nil]
     }
 
-    /// Build 86: the way that a pane uses now. Away counts as long as the PC can be used from outside (`TrustedPCs.awayUntil`).
+    /// Build 86: the way that a pane uses now. Away counts as long as the PC can be used from outside (`TrustedPCs.awayUntil`), and a PC that
+    /// doesn't answer any more isn't connected, though its folder is still open.
     private func wayOf(_ pane: Pane, usbReady: Bool) -> ConnectionRoute? {
         let route = ConnectionIndicator.route(for: pane.location, usbConnected: usbReady)
         if route == .away, case let .webdav(session, _) = pane.location, TrustedPCs.shared.awayUntil(session.capabilities.peerID) == nil { return nil }
+        if route == .companionWiFi, case let .webdav(session, _) = pane.location, PCAnswers.shared.isSilent(session.capabilities.peerID, over: .wifi) { return nil }
         return route
     }
 
@@ -1296,15 +1300,18 @@ struct ExplorerView: View {
     /// Build 85: the PCs that a pane has open over Wi-Fi, by certificate.
     private func pcsInPanes() -> Set<String> {
         guard WiFiStatus.shared.isOnWiFi else { return [] }
-        return Set(openCompanionSessions().filter { $0.activeLink == .wifi }.compactMap { CompanionPeer.normalized($0.capabilities.peerID) })
+        return Set(openCompanionSessions().filter { $0.activeLink == .wifi }.compactMap { CompanionPeer.normalized($0.capabilities.peerID) }
+            .filter { !PCAnswers.shared.isSilent($0, over: .wifi) })
     }
 
     /// Build 86: the same for the way in from outside. What nobody may use any more, what is closed by now, or a PC that
     /// didn't answer the last try isn't open.
     private func pcsFromOutside() -> Set<String> {
+        foldersFromOutside().filter { TrustedPCs.shared.awayUntil($0) != nil }
+    }
+    private func foldersFromOutside() -> Set<String> {
         guard Away.isBuilt else { return [] }
-        return Set(openCompanionSessions().filter { $0.activeLink == .away }.compactMap { CompanionPeer.normalized($0.capabilities.peerID) }
-            .filter { TrustedPCs.shared.awayUntil($0) != nil })
+        return Set(openCompanionSessions().filter { $0.activeLink == .away }.compactMap { CompanionPeer.normalized($0.capabilities.peerID) })
     }
 
     /// Build 76 (NX076-08): the device each open pane reaches, for the connection details. Only reads.
@@ -1542,14 +1549,14 @@ struct ExplorerView: View {
         // Build 80 (NX080-05): Send report's hooks, in one modifier so that the compiler can still check this body.
         .modifier(SendReportHooks(bridge: usbBridge, scenePhase: scenePhase, makeBody: { await makeReportBody(screen: $0) },
                                   screen: { reportScreen() },
-                                  findPC: { await findReportCompanion(fresh: $0) }))
+                                  findPC: { await findReportCompanion(fresh: $0, only: $1) }))
         .modifier(StepHooks(scenePhase: scenePhase, tab: activeTab, pages: openPages))
         // Build 83 (review repair 2): move open PC folders onto the cable as soon as it is ready, and back when out.
         .modifier(RouteSyncHooks(bridge: usbBridge, transfersMoving: transfers.moving, panesStarted: panesStarted,
                                  sessionIDs: openCompanionSessions().map(ObjectIdentifier.init), fromOutside: openCompanionSessions().contains { $0.activeLink == .away },
                                  sync: { syncOpenPCFolders() }))
         // Build 85: the panel, the page of a PC, and which PC is here.
-        .modifier(MyDevicesHost(scenePhase: scenePhase, panes: { pcsInPanes() }, panesAway: { pcsFromOutside() }, copies: { transfers.running }, show: { if tabMode { activeTab = $0 == "B" ? 1 : 0 } }))
+        .modifier(MyDevicesHost(scenePhase: scenePhase, panes: { pcsInPanes() }, panesAway: { pcsFromOutside() }, foldersOutside: { foldersFromOutside() }, copies: { transfers.running }, show: { if tabMode { activeTab = $0 == "B" ? 1 : 0 } }))
         // A Shortcut or Siri asked to open a favorite location: it opens in the pane in front once the panes are ready.
         .onChange(of: panesStarted) { _, _ in openShortcutRequest() }
         .onChange(of: shortcuts.favorite) { _, _ in openShortcutRequest() }
@@ -2469,7 +2476,7 @@ private struct SendReportHooks: ViewModifier {
     let scenePhase: ScenePhase
     let makeBody: @MainActor (NXReportScreen?) async -> Data
     let screen: @MainActor () -> NXReportScreen
-    let findPC: @MainActor (Bool) async -> NXReportTarget?
+    let findPC: @MainActor (Bool, String?) async -> NXReportTarget?
 
     func body(content: Content) -> some View {
         content

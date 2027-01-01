@@ -158,6 +158,54 @@ enum DeviceWords {
     }
 }
 
+/// Build 86: a pane keeps its folder when the PC doesn't answer any more, so an open folder alone doesn't say that the PC is here. Here stands
+/// for each PC and way whether the last request had an answer. The cable knows by itself when it is out.
+final class PCAnswers: @unchecked Sendable {
+    static let shared = PCAnswers()
+    /// So often an answer is passed on, for "Last seen".
+    static let pause: TimeInterval = 15
+
+    private struct One { var answered: TimeInterval?, told: TimeInterval?, isSilent = false }
+    private let lock = NSLock()
+    private var ways: [String: One] = [:]
+
+    private func name(_ pc: String?, _ link: CompanionLink) -> String? { link == .usb ? nil : CompanionPeer.normalized(pc).map { link.rawValue + $0 } }
+
+    /// The PC has answered. `isNews`: it was silent. `isDue`: it is time to write down that it was here.
+    func heard(_ pc: String?, over link: CompanionLink, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> (isNews: Bool, isDue: Bool) {
+        guard let name = name(pc, link) else { return (false, false) }
+        return lock.withLock {
+            var one = ways[name] ?? One()
+            let news = one.isSilent, due = news || one.told.map { now - $0 >= Self.pause } ?? true
+            one.answered = now
+            one.isSilent = false
+            if due { one.told = now }
+            ways[name] = one
+            return (news, due)
+        }
+    }
+
+    /// A request that began then had no answer. True: that is news. Not when the PC has answered another one since.
+    func noAnswer(_ pc: String?, over link: CompanionLink, since began: TimeInterval) -> Bool {
+        guard let name = name(pc, link) else { return false }
+        return lock.withLock {
+            var one = ways[name] ?? One()
+            guard !one.isSilent, one.answered.map({ $0 < began }) ?? true else { return false }
+            one.isSilent = true
+            ways[name] = one
+            return true
+        }
+    }
+
+    func isSilent(_ pc: String?, over link: CompanionLink) -> Bool { name(pc, link).map { name in lock.withLock { ways[name]?.isSilent ?? false } } ?? false }
+
+    /// Nobody was there. A line that breaks in the middle isn't enough: the next request shows it.
+    static func isNoAnswer(_ error: Error) -> Bool {
+        guard let code = (error as? URLError)?.code else { return false }
+        return [.timedOut, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff].contains(code)
+    }
+}
+
 /// The last that was seen of each trusted PC, so that its page also has something to show while the PC isn't there. By its certificate,
 /// so a new address changes nothing. It goes when the PC is removed.
 @MainActor

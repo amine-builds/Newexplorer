@@ -3683,6 +3683,13 @@ final class USBBridgeService: ObservableObject {
         if inBackground && !pcCopying { link.pause() }
     }
 
+    /// Build 86: the PC has just answered, so a link that waits for its next try, up to 15 seconds, tries at once.
+    func refreshAndHurryWiFiLink() {
+        let before = wifiLink
+        refreshWiFiLink()
+        if let wifiLink, wifiLink === before, !wifiOutboundReady { wifiLink.resume(refreshIdle: true) }
+    }
+
     /// Build 75 (NX075-08, F-14): in the background with nothing copying, the Wi-Fi link stops keeping
     /// connections open to the PC, so iOS isn't asked to reconnect again and again.
     /// Build 83 (review repair 2, rule 2): whether the 2-second foreground cable watcher should run.

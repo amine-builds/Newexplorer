@@ -149,17 +149,17 @@ final class Build80AppTests: XCTestCase {
         XCTAssertEqual(NXReportScreen.copies(own: false, pc: sends.here(at: 12), saves: []), 0)
     }
 
-    func testTheMarkLivesSevenDaysAndIsRemovedAfterSuccess() {
+    /// Build 86: it stays until it has gone, and not for 7 days only. One that an older version has kept gets its number now.
+    func testAReportThatWaitsStaysUntilItHasGone() {
         let defaults = UserDefaults(suiteName: "B80-mark-" + UUID().uuidString)!
-        let start = Date(timeIntervalSince1970: 1_766_400_000)
-        XCTAssertFalse(NXSendReport.markWaits(defaults, now: start))
-        NXSendReport.setMark(defaults, now: start)
-        XCTAssertTrue(NXSendReport.markWaits(defaults, now: start.addingTimeInterval(6 * 24 * 3600)))
-        XCTAssertFalse(NXSendReport.markWaits(defaults, now: start.addingTimeInterval(7 * 24 * 3600 + 1)), "gone after 7 days")
-        XCTAssertNil(defaults.object(forKey: NXSendReport.markKey), "and removed")
-        NXSendReport.setMark(defaults, now: start)
-        NXSendReport.clearMark(defaults)
-        XCTAssertFalse(NXSendReport.markWaits(defaults, now: start))
+        XCTAssertNil(NXSendReport.kept(defaults))
+        defaults.set(Date(timeIntervalSince1970: 1_766_400_000).timeIntervalSince1970, forKey: NXSendReport.markKey)
+        let one = NXSendReport.kept(defaults)
+        XCTAssertNotNil(PassedText.number(one?.number))
+        XCTAssertNil(defaults.object(forKey: NXSendReport.markKey))
+        XCTAssertEqual(NXSendReport.kept(defaults), one, "the number stays the same")
+        NXSendReport.drop(defaults)
+        XCTAssertNil(NXSendReport.kept(defaults))
     }
 
     func testThePCsAnswersInWords() {
@@ -171,7 +171,7 @@ final class Build80AppTests: XCTestCase {
         XCTAssertEqual(NXSendReport.outcome(status: 403, body: body("not_trusted")), .notTrusted)
         XCTAssertEqual(NXSendReport.outcome(status: 404, body: Data()), .olderCompanion)
         XCTAssertEqual(NXSendReport.outcome(status: 507, body: body("write_failed")), .failed(507))
-        XCTAssertEqual(NXSendReport.Outcome.sent.text, "Report sent. It is in the report folder on your PC, and Google Drive uploads it from there.")
+        XCTAssertEqual(NXSendReport.Outcome.sent.text, "Report sent. Saved in the report folder on your PC.")
         XCTAssertEqual(NXSendReport.Outcome.folderMissing.text, "The report folder isn't there. Is Google Drive running on the PC?")
         XCTAssertEqual(NXSendReport.Outcome.notTrusted.text, "Trust this PC first, then send the report.")
         XCTAssertEqual(NXSendReport.Outcome.olderCompanion.text, "Update NewExplorer Companion on the PC, or share the report.")
