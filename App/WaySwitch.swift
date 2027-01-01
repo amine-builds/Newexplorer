@@ -17,10 +17,14 @@ final class WaySwitch: ObservableObject {
         var found = false
         /// Build 86: Connect found no cable to this PC. When one comes meanwhile, it counts.
         var takesCable = false
+        /// Build 86: the other way was there at the tap and has gone since.
+        var otherWent = false
     }
     struct No: Equatable {
         let of: Try
         let words: String
+        /// The PC was found, and this stood in the way then.
+        var why: String?
     }
     /// Build 86: what becomes of the connection after the answer. `waits`: the link is busy with another PC's copy and goes to this one afterwards.
     enum Ready: Equatable { case yes(CompanionLink), waits(String), no(String) }
@@ -50,6 +54,10 @@ final class WaySwitch: ObservableObject {
     private let showsNo: Double
     private let looksAgain: Double
     private let isOnWiFi: () -> Bool
+    /// Build 86: this way to this PC is there now, as far as the iPhone knows without asking.
+    private let isThere: @MainActor (String, CompanionLink) -> Bool
+    /// `ChosenWay.timesOut` when the last try began.
+    private var outs = 0
     private var clearing: Task<Void, Never>?
     private var forgetting: Task<Void, Never>?
     private var watching: Task<Void, Never>?
@@ -58,11 +66,13 @@ final class WaySwitch: ObservableObject {
 
     /// A test that gives only its own `reach` has a connection that is ready at once.
     init(chosen: ChosenWay = .shared, showsNo: Double = WaySwitch.showsNo, looksAgain: Double = 0.5, isOnWiFi: @escaping () -> Bool = { WiFiStatus.shared.isOnWiFi },
+         isThere: (@MainActor (String, CompanionLink) -> Bool)? = nil,
          reach: (@MainActor (Try) async -> Bool)? = nil, ready: (@MainActor (Try, Bool) async -> Ready?)? = nil) {
         self.chosen = chosen
         self.showsNo = showsNo
         self.looksAgain = looksAgain
         self.isOnWiFi = isOnWiFi
+        self.isThere = isThere ?? (reach == nil ? { USBBridgeService.shared.isThere($0, over: $1) } : { _, _ in true })
         self.ready = ready ?? (reach == nil ? { await USBBridgeService.shared.getsReady($0, begins: $1) } : { one, _ in .yes(one.link) })
         self.reach = reach ?? { await USBBridgeService.shared.reaches($0) }
     }
@@ -71,7 +81,7 @@ final class WaySwitch: ObservableObject {
     nonisolated private static func atTheBeginning(_ link: CompanionLink) -> String { link == .usb ? "The cable" : "Wi-Fi" }
 
     nonisolated static func tryingTitle(_ one: Try) -> String { one.found ? "PC found. Connecting…" : "Connecting over \(name(one.link))…" }
-    nonisolated static func noTitle(_ one: Try) -> String { one.otherStays ? "\(atTheBeginning(one.link)) \(one.found ? "didn’t get ready" : "didn’t answer")" : "Not connected" }
+    nonisolated static func noTitle(_ one: Try) -> String { one.otherStays ? "\(atTheBeginning(one.link)) \(one.found ? "didn’t get ready" : "didn’t answer")" : one.otherWent ? "Your PC isn’t connected any more" : "Not connected" }
     /// "The cable stays in use".
     nonisolated static func stays(_ one: Try) -> String? { one.otherStays ? "\(atTheBeginning(other(one.link))) stays in use" : nil }
     /// Build 86: off Wi-Fi nothing was looked for there, so it doesn't say that the PC wasn't found.
@@ -81,15 +91,24 @@ final class WaySwitch: ObservableObject {
     /// Build 86: when nobody has said why.
     nonisolated static let isNotReady = "Your PC answers, but it isn’t connected yet. Tap Connect again in a moment."
 
+    /// Build 86: the way that was in use has gone during the try, and the other one didn't work.
+    nonisolated private static func bothAreGone(_ one: Try, why: String?) -> String {
+        let went = one.link == .wifi ? "The cable is out" : "Wi-Fi is gone"
+        return why.map { "\(went). \($0)" } ?? "\(went), and \(one.link == .wifi ? "Wi-Fi" : "the cable") didn’t answer."
+    }
+    /// What the bubble says under the title of a no.
+    nonisolated static func underTitle(_ no: No) -> String { stays(no.of).map { $0 + ". Copies go on." } ?? (no.of.otherWent ? bothAreGone(no.of, why: no.why) : no.words) }
+
     nonisolated static func tryingWords(_ one: Try) -> String { tryingTitle(one) + (stays(one).map { " \($0) until it works." } ?? "") }
     /// `why`: the PC was found, and this stood in the way then.
     nonisolated static func noWords(_ one: Try, onWiFi: Bool, why: String? = nil) -> String {
-        stays(one).map { "\(noTitle(one)). \(why.map { $0 + " " } ?? "")\($0). Copies go on." } ?? why ?? (one.link == .usb && !onWiFi ? cableSaysNothing : notFound(onWiFi: onWiFi))
+        if one.otherWent { return "\(noTitle(one)). \(bothAreGone(one, why: why))" }
+        return stays(one).map { "\(noTitle(one)). \(why.map { $0 + " " } ?? "")\($0). Copies go on." } ?? why ?? (one.link == .usb && !onWiFi ? cableSaysNothing : notFound(onWiFi: onWiFi))
     }
     nonisolated static func saysNo(_ one: Try, onWiFi: Bool, why: String?) -> No {
         var one = one
         one.found = why != nil
-        return No(of: one, words: noWords(one, onWiFi: onWiFi, why: why))
+        return No(of: one, words: noWords(one, onWiFi: onWiFi, why: why), why: why)
     }
     nonisolated static func other(_ link: CompanionLink) -> CompanionLink { link == .usb ? .wifi : .usb }
 
@@ -99,8 +118,37 @@ final class WaySwitch: ObservableObject {
         guard trying == nil, !connects else { return false }
         forgetAll()
         let end = await attempt(one)
-        if case let .no(why) = end { say(Self.saysNo(one, onWiFi: isOnWiFi(), why: why), found: why != nil) }
+        if case let .no(why) = end { say(saysNo(as: asItIs(one), why: why), found: why != nil) }
         return end == .works
+    }
+
+    /// Build 86: with the other way as it is now, not as it was at the tap.
+    private func asItIs(_ one: Try) -> Try {
+        guard one.otherStays || one.otherWent else { return one }
+        var one = one
+        one.otherStays = isThere(one.pc, Self.other(one.link))
+        one.otherWent = !one.otherStays
+        return one
+    }
+
+    /// Build 86: a connection has come or gone. What is said follows at once.
+    func look() {
+        if let trying, asItIs(trying) != trying { self.trying = asItIs(trying) }
+        if let waiting, asItIs(waiting.of) != waiting.of {
+            let now = asItIs(waiting.of)
+            if now.otherStays {
+                // The cable is back, and it counts first again. So nobody waits for the Wi-Fi any more.
+                watching?.cancel()
+                self.waiting = nil
+            } else { self.waiting = No(of: now, words: waiting.words) }
+        }
+        if let no, no.of.otherStays, !asItIs(no.of).otherStays { self.no = saysNo(as: asItIs(no.of), why: no.why) }
+    }
+
+    /// With no way left, no choice stays either: what comes next counts as always, the cable first.
+    private func saysNo(as one: Try, why: String?) -> No {
+        if one.otherWent { chosen.choose(.usb, for: one.pc) }
+        return Self.saysNo(one, onWiFi: isOnWiFi(), why: why)
     }
 
     /// Build 86: Connect, with more than one way. Nobody can begin another try between two of them.
@@ -128,19 +176,23 @@ final class WaySwitch: ObservableObject {
     func attempt(_ one: Try) async -> End {
         trying = one
         defer { trying = nil }
+        outs = chosen.timesOut
         var one = one
         let began = ProcessInfo.processInfo.systemUptime
         if let most = one.seconds { one.found = await BestWay.within(most) { [reach = self.reach, one] in await reach(one) } } else { one.found = await reach(one) }
         guard one.found else { return .no(nil) }
         // Build 86: an answer isn't a connection yet.
+        one = asItIs(one)
         trying = one
-        switch await ready(one, true) {
+        let end = await ready(one, true)
+        one = asItIs(one)
+        switch end {
         case let .yes(link)?:
             works(one, over: link, began: began)
             return .works
         case let .waits(words)?:
             waiting = No(of: one, words: words)
-            watch(one)
+            watch()
             return .waits
         case let .no(words)?:
             if !one.otherStays { noteNotReady(No(of: one, words: words)) }
@@ -152,36 +204,38 @@ final class WaySwitch: ObservableObject {
     private func works(_ one: Try, over link: CompanionLink, began: Double) {
         waiting = nil
         notReady = nil
-        // Wi-Fi stays chosen only when the cable was there too. After Connect without a cable, the next cable counts first, as always.
-        chosen.choose(one.otherStays ? one.link : .usb, for: one.pc)
+        // Wi-Fi stays chosen only when the cable is there too, and was all the time. After Connect without a cable, or when it was pulled out
+        // meanwhile, the next cable counts first, as always.
+        chosen.choose(asItIs(one).otherStays && chosen.timesOut == outs ? one.link : .usb, for: one.pc)
         switched += 1
         NXStep.ended(.switchWay, at: .pc(link), began: began)
     }
 
     private func say(_ one: No, found: Bool) {
         no = No(of: one.of, words: NXProblem.hint(one.words, doing: .switchWay, at: .pc(one.of.link),
-                                                 why: found ? .cantConnect : isOnWiFi() || one.of.otherStays ? .noAnswer : .offline))
+                                                 why: found ? .cantConnect : isOnWiFi() || one.of.otherStays ? .noAnswer : .offline), why: one.why)
         failures += 1
         clearSoon()
     }
 
     /// Until the copy of the other PC has ended, and then until this PC is connected or not.
-    private func watch(_ one: Try) {
+    private func watch() {
         watching = Task { [weak self, looksAgain] in
             while true {
                 try? await Task.sleep(nanoseconds: UInt64(looksAgain * 1_000_000_000))
-                guard !Task.isCancelled, let now = await self?.ready(one, false), !Task.isCancelled else {
+                guard !Task.isCancelled, let of = self?.waiting?.of, let now = await self?.ready(of, false), !Task.isCancelled else {
                     if !Task.isCancelled { self?.waiting = nil }
                     return
                 }
-                guard let self, self.waiting?.of == one else { return }
+                guard let self, self.waiting != nil else { return }
+                let one = self.asItIs(of)
                 switch now {
                 case let .yes(link): return self.works(one, over: link, began: ProcessInfo.processInfo.systemUptime)
                 case let .waits(words): if self.waiting?.words != words { self.waiting = No(of: one, words: words) }
                 case let .no(words):
                     self.waiting = nil
                     if !one.otherStays { self.noteNotReady(No(of: one, words: words)) }
-                    return self.say(Self.saysNo(one, onWiFi: self.isOnWiFi(), why: words), found: true)
+                    return self.say(self.saysNo(as: one, why: words), found: true)
                 }
             }
         }
@@ -242,7 +296,7 @@ final class WaySwitch: ObservableObject {
 enum BestWay {
     /// Where Away can be tried too, the Wi-Fi gets this long. At home the PC answers at once, and in another Wi-Fi it can't.
     nonisolated static let homeAtMost = 3.0
-    /// How a try over Away ended. `stopped`: by the person, at Face ID for example.
+    /// How a try over Away ended. `stopped`: it was called off, or another one was running. A no to Face ID is a `no` with words of its own.
     enum AwayEnd: Equatable { case open, stopped, no(String) }
 
     /// What goes to this PC over the cable. A cable to another PC doesn't count.

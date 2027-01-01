@@ -87,6 +87,9 @@ final class ChosenWay: @unchecked Sendable {
     static let shared = ChosenWay()
     private let lock = NSLock()
     private var onWiFi = Set<String>()
+    private var outs = 0
+    /// Build 86: how often a cable has gone. A Switch that began before that leaves no choice behind.
+    var timesOut: Int { lock.withLock { outs } }
 
     func wantsWiFi(_ peerID: String?) -> Bool {
         guard let peer = CompanionPeer.normalized(peerID) else { return false }
@@ -97,7 +100,7 @@ final class ChosenWay: @unchecked Sendable {
         lock.withLock { if link == .wifi { _ = onWiFi.insert(peer) } else { onWiFi.remove(peer) } }
     }
     /// The cable is out: the next one that comes in counts first again.
-    func cableIsOut() { lock.withLock { onWiFi.removeAll() } }
+    func cableIsOut() { lock.withLock { onWiFi.removeAll(); outs += 1 } }
 }
 
 /// Build 84: the mark that the PC has refused in its last answer.

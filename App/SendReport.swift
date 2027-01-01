@@ -172,18 +172,22 @@ enum NXSendReport {
         /// Build 86: the app isn't ready to make one.
         case notMade
 
-        var text: String {
+        var text: String { text(on: nil) }
+
+        /// Build 86: with the name of the PC, because there can be two.
+        func text(on pc: String?) -> String {
+            let at = pc ?? "the PC"
             switch self {
-            case .sent: return "Report sent. Saved in the report folder on your PC."
-            case .noFolder: return "Choose a report folder on the PC first: NewExplorer Companion, Settings > About > Report folder."
-            case .folderMissing: return "The report folder isn't there. Is Google Drive running on the PC?"
-            case .nameTaken: return "There is already a file named LATEST-REPORT.md in that folder that NewExplorer didn't make. Rename it or choose another folder."
+            case .sent: return "Report sent. Saved in the report folder on \(pc ?? "your PC")."
+            case .noFolder: return "Choose a report folder on \(at) first: NewExplorer Companion, Settings > About > Report folder."
+            case .folderMissing: return "The report folder isn't there. Is Google Drive running on \(at)?"
+            case .nameTaken: return "There is already a file named LATEST-REPORT.md in \(pc.map { "the report folder on \($0)" } ?? "that folder") that NewExplorer didn't make. Rename it or choose another folder."
             case .tooSoon: return "A report was sent a moment ago. Try again in a few seconds."
-            case .notTrusted: return "Trust this PC first, then send the report."
-            case .olderCompanion: return "Update NewExplorer Companion on the PC, or share the report."
-            case .noReply: return "No reply from the PC. The report may already be saved there, so look in its report folder before you send another one."
+            case .notTrusted: return "Trust \(pc ?? "this PC") first, then send the report."
+            case .olderCompanion: return "Update NewExplorer Companion on \(at), or share the report."
+            case .noReply: return "No reply from \(at). The report may already be saved there, so look in its report folder before you send another one."
             case .notMade: return "The report couldn't be made. Try again in a moment."
-            case .failed(let code): return "The PC couldn't save the report (HTTP \(code)). You can share it instead."
+            case .failed(let code): return "\(pc ?? "The PC") couldn't save the report (HTTP \(code)). You can share it instead."
             }
         }
     }
@@ -221,11 +225,15 @@ enum NXSendReport {
         var pc: String?
         /// Why the PC didn't take it the last time.
         var why: Outcome?
+        /// And which PC that was.
+        var by: String?
     }
 
     /// So many wait, the newest ones.
     static let most = 5
     static let keptKey = "reportsThatWait.v2"
+    /// One more had to wait than can, so the oldest one went, and nobody has read that yet.
+    static let goneKey = "reportsThatWait.oneIsGone"
     /// What the versions before this one have kept: one with its number, and before that only the time and the screen.
     static let oneKey = "reportThatWaits.v1", markKey = "reportWhenConnected.v1", markScreenKey = "reportWhenConnected.screen"
 
@@ -241,6 +249,8 @@ enum NXSendReport {
         let before = read(Kept.self, oneKey) ?? (defaults.object(forKey: markKey) == nil ? nil : Kept(screen: read(NXReportScreen.self, markScreenKey)))
         if let before, !all.contains(where: { $0.number == before.number }) { all.insert(before, at: 0) }
         if before != nil || all.count > most {
+            // Written down first: when the app is closed right now, nobody knows it otherwise.
+            if all.count > most { defaults.set(true, forKey: goneKey) }
             all = Array(all.suffix(most))
             // One without a number gets it now, and keeps it.
             keep(all, defaults)
@@ -310,7 +320,8 @@ final class NXReportSender: ObservableObject {
     @Published private(set) var sending = false
     /// The number of the tap that has no answer yet. Until then there is no second one.
     @Published private(set) var tap: String?
-    @Published var notice: String?
+    /// Nil: read.
+    @Published var notice: String? { didSet { if notice == nil, oldValue != nil { isRead() } } }
     @Published private(set) var place: Place = .menu
     /// Every tap without its answer, the oldest first. The one of now is among them, so it is there too when the app is closed meanwhile.
     @Published private(set) var kept: [NXSendReport.Kept]
@@ -331,6 +342,13 @@ final class NXReportSender: ObservableObject {
     private var turns: [String] = []
     /// The number that is on its way.
     private var onTheWay: String?
+    /// What has become of the reports, until somebody has read it: first the one of the tap, then the earlier ones.
+    private var news: [News] = []
+    /// So many of them are in the message that is on the screen. And whether it says that the oldest one is gone.
+    private var shown = 0, showsGone = false
+    private var hasUntold = false
+    /// How a PC is called in My devices.
+    var nameOf: @MainActor (String?) -> String? = { pc in MyDevices.shared.rows().first { CompanionPeer.same($0.fingerprint, pinned: pc) }?.titleWithTag }
     /// The PC has said no to these since the last time that all of them had a turn.
     private var refused = Set<String>()
 
@@ -341,27 +359,80 @@ final class NXReportSender: ObservableObject {
 
     func configure(findPC: @escaping @MainActor (Bool, String?) async -> NXReportTarget?) {
         self.findPC = findPC
+        // The app was closed before anybody could read it.
+        if defaults.bool(forKey: NXSendReport.goneKey) { tell() }
     }
 
     nonisolated static let triesAgain = "NewExplorer tries again when you open it at home."
-    nonisolated static let isKept = "The report is kept. \(triesAgain) It has the screen of this tap and the latest notes of the app."
     /// One more than can wait.
     nonisolated static let oldestIsGone = "Only the last \(NXSendReport.most) wait, so the oldest one is gone."
-    nonisolated static let nobody = "No PC is trusted yet. Pair yours in My devices first, then send the report."
-    nonisolated static let trustEnded = "A report waited for a PC that isn't trusted any more, so it is gone. Send a new one."
-    nonisolated static func haveGone(_ count: Int) -> String {
-        count == 1 ? NXSendReport.Outcome.sent.text : "\(count) reports sent. Saved in the report folder on your PC."
+
+    /// What became of one report.
+    struct News: Equatable {
+        enum End: Equatable {
+            case said(NXSendReport.Outcome)
+            /// The one of the tap waits. `unconfirmed`: that PC may have it already.
+            case kept, unconfirmed
+            /// It goes on waiting, because a PC has said no.
+            case waits(NXSendReport.Outcome)
+            /// No PC is trusted, or not any more the one that the report waited for.
+            case nobody, trustEnded
+        }
+        /// The report's.
+        var number = ""
+        /// The one of the tap. The others are from earlier ones.
+        var isNew = false
+        var end: End
+        var pc: String?
     }
-    /// How many wait, and what the PC has said to them.
-    nonisolated static func waits(_ all: [NXSendReport.Kept]) -> String? {
+
+    /// The report of the tap. Each sentence says that it is this one.
+    nonisolated static func words(new end: News.End, on pc: String?) -> String {
+        switch end {
+        case .said(.sent): return "New report saved in the report folder on \(pc ?? "your PC")."
+        case .said(.noReply): return "No reply to the new report from \(pc ?? "your PC"). It may already be saved there, so look in its report folder before you send another one."
+        case let .said(no): return "New report not sent. \(no.text(on: pc))"
+        case let .waits(no): return "New report not sent yet. \(no.text(on: pc)) \(triesAgain)"
+        case .kept: return "New report not sent yet. \(triesAgain) It has the screen of this tap and the latest notes of the app."
+        case .unconfirmed: return "New report not confirmed yet by \(pc ?? "your PC"). \(triesAgain)"
+        case .nobody, .trustEnded: return "New report not sent. No PC is trusted yet. Pair yours in My devices first, then send it again."
+        }
+    }
+
+    /// The reports of earlier taps: how many, and on which PC.
+    nonisolated static func words(earlier all: [(end: News.End, pc: String?)]) -> [String] {
+        func count(_ n: Int) -> String { n == 1 ? "One earlier report" : "\(n) earlier reports" }
+        func each(_ end: News.End) -> [(pc: String, count: Int)] {
+            var found: [(pc: String, count: Int)] = []
+            for one in all where one.end == end {
+                let pc = one.pc ?? "your PC"
+                if let at = found.firstIndex(where: { $0.pc == pc }) { found[at].count += 1 } else { found.append((pc, 1)) }
+            }
+            return found
+        }
+        var words: [String] = []
+        let saved = each(.said(.sent))
+        if saved.count == 1 { words.append("\(count(saved[0].count)) \(saved[0].count == 1 ? "was" : "were") saved on \(saved[0].pc).") }
+        if saved.count > 1 { words.append("Earlier reports: " + saved.map { "\($0.count) saved on \($0.pc)" }.joined(separator: ", ") + ".") }
+        for one in each(.said(.noReply)) {
+            words.append("\(count(one.count)) got no reply from \(one.pc). \(one.count == 1 ? "It" : "They") may already be saved there, so look in its report folder.")
+        }
+        let ended = all.filter { $0.end == .trustEnded }.count
+        if ended > 0 { words.append("\(count(ended)) waited for a PC that isn't trusted any more, so \(ended == 1 ? "it is" : "they are") gone.") }
+        return words
+    }
+
+    /// How many wait, and what a PC has said to them. `earlier`: in a message, where the one of the tap can stand too.
+    nonisolated static func waits(_ all: [NXSendReport.Kept], earlier: Bool = false, name: (String?) -> String? = { _ in nil }) -> String? {
         guard !all.isEmpty else { return nil }
         var whys: [String] = []
-        for one in all { if let why = one.why?.text, !whys.contains(why) { whys.append(why) } }
-        return ([all.count == 1 ? "A report waits." : "\(all.count) reports wait."] + whys + [triesAgain]).joined(separator: " ")
+        for one in all { if let why = one.why?.text(on: name(one.by)), !whys.contains(why) { whys.append(why) } }
+        let begins = earlier ? (all.count == 1 ? "One earlier report waits." : "\(all.count) earlier reports wait.") : all.count == 1 ? "A report waits." : "\(all.count) reports wait."
+        return ([begins] + whys + [triesAgain]).joined(separator: " ")
     }
 
     /// Under the button. Without the tap of now, which has its own sign.
-    var statusLine: String? { Self.waits(kept.filter { $0.number != tap }) }
+    var statusLine: String? { Self.waits(kept.filter { $0.number != tap }, name: nameOf) }
 
     /// "Send report to PC": this tap sends it. Reports that wait go on waiting for their turn meanwhile.
     func send(from place: Place) {
@@ -370,6 +441,14 @@ final class NXReportSender: ObservableObject {
         let one = NXSendReport.Kept(screen: screen())
         tap = one.number
         self.place = place
+        // What stood there about earlier reports, and nobody has read it, comes with the next message.
+        for at in news.indices.reversed() where news[at].isNew {
+            switch news[at].end {
+            case .said(.sent), .said(.noReply), .waits: news[at].isNew = false
+            default: news.remove(at: at)
+            }
+        }
+        (shown, showsGone) = (0, false)
         notice = nil
         write(one)
         turns.insert(one.number, at: 0)
@@ -397,9 +476,30 @@ final class NXReportSender: ObservableObject {
         NXSendReport.keep(kept, defaults)
     }
 
-    /// After a tap its own words, so they are alone. What was in line comes under words that nobody has read yet.
-    private func say(_ words: String) {
-        if let notice, notice != words { self.notice = notice + "\n\n" + words } else { notice = words }
+    /// The same report can have a second answer before anybody has read the first one. Then only the last one counts.
+    private func add(_ one: News) {
+        hasUntold = true
+        guard let at = news.firstIndex(where: { $0.number == one.number }) else { return news.append(one) }
+        (news[at].end, news[at].pc) = (one.end, one.pc)
+    }
+
+    /// The message with everything that nobody has read yet. The report of the tap stands first, whatever came before its answer.
+    private func tell() {
+        let new = news.last(where: \.isNew), earlier = news.filter { !$0.isNew }, isGone = defaults.bool(forKey: NXSendReport.goneKey)
+        var others = Self.words(earlier: earlier.map { ($0.end, nameOf($0.pc)) })
+        // How many that are is counted now.
+        if earlier.contains(where: { if case .waits = $0.end { return true } else { return false } }),
+           let words = Self.waits(kept.filter { $0.number != new?.number && $0.number != tap }, earlier: true, name: nameOf) { others.append(words) }
+        if isGone { others.append(Self.oldestIsGone) }
+        let words = [new.map { Self.words(new: $0.end, on: nameOf($0.pc)) }, others.isEmpty ? nil : others.joined(separator: " ")].compactMap { $0 }
+        (shown, showsGone, hasUntold) = (news.count, isGone, false)
+        if !words.isEmpty { notice = words.joined(separator: "\n\n") }
+    }
+
+    private func isRead() {
+        news.removeFirst(min(shown, news.count))
+        if showsGone { defaults.removeObject(forKey: NXSendReport.goneKey) }
+        (shown, showsGone) = (0, false)
     }
 
     private func begin() {
@@ -410,7 +510,7 @@ final class NXReportSender: ObservableObject {
 
     private func work() async {
         defer { sending = false }
-        var gone = 0, hasNews = false, silent = Set<String>(), reached = false
+        var silent = Set<String>(), reached = false
         while !turns.isEmpty {
             // The PC has just had one.
             if reached { try? await Task.sleep(nanoseconds: pause) }
@@ -422,7 +522,7 @@ final class NXReportSender: ObservableObject {
             // No other PC gets it, because this one may have it already.
             if let pc = one.pc, !hasTrustedPC(pc) {
                 drop(number)
-                say(Self.trustEnded)
+                add(News(number: number, end: .trustEnded, pc: pc))
                 reached = false
                 continue
             }
@@ -440,49 +540,47 @@ final class NXReportSender: ObservableObject {
             if case let .failed(status) = outcome {
                 NXProblem.note(ExplorerError(outcome.text, status: status), doing: .sendReport, at: .pc(nil))
             }
-            switch outcome {
-            case .sent:
+            // Of `noReply` nobody knows whether it has arrived, so it doesn't go again by itself.
+            if isTap || outcome == .sent || outcome == .noReply {
                 drop(number)
+                add(News(number: number, isNew: isTap, end: .said(outcome), pc: pc))
                 if isTap {
-                    say(outcome.text)
+                    tell()
                     // The PC takes reports now, so the older ones have a turn too.
-                    refused = []
-                    line(up: kept.map(\.number))
-                } else { gone += 1 }
-            case .noReply:
-                // Nobody knows, so it doesn't go again by itself.
-                drop(number)
-                say(outcome.text)
-            default:
-                if isTap {
-                    drop(number)
-                    say(outcome.text)
-                } else if outcome != .tooSoon {
-                    // Build 86: one that waits stays, and says why. In a message only when that is new.
-                    refused.insert(number)
-                    var waiting = after
-                    waiting.why = outcome
-                    if one.why != outcome { hasNews = true }
-                    write(waiting)
+                    if outcome == .sent {
+                        refused = []
+                        line(up: kept.map(\.number))
+                    }
                 }
+            } else if outcome != .tooSoon {
+                // Build 86: one that waits stays, and says why. In a message only when that is new.
+                refused.insert(number)
+                var waiting = after
+                (waiting.why, waiting.by) = (outcome, pc)
+                if one.why != outcome { add(News(number: number, end: .waits(outcome), pc: pc)) }
+                write(waiting)
             }
         }
-        if gone > 0 { say(Self.haveGone(gone)) }
-        if hasNews, let words = statusLine { say(words) }
+        if hasUntold { tell() }
     }
 
     private func staysAfterTheTap(_ one: NXSendReport.Kept) {
-        guard hasTrustedPC(nil) else {
+        if hasTrustedPC(nil) {
+            write(one)
+            if kept.count > NXSendReport.most {
+                defaults.set(true, forKey: NXSendReport.goneKey)
+                drop(kept[0].number)
+            }
+            add(News(number: one.number, isNew: true, end: one.pc == nil ? .kept : .unconfirmed, pc: one.pc))
+        } else {
             drop(one.number)
-            return say(Self.nobody)
+            add(News(number: one.number, isNew: true, end: .nobody))
         }
-        write(one)
-        let isOver = kept.count > NXSendReport.most
-        if isOver { drop(kept[0].number) }
-        say(Self.isKept + (isOver ? " " + Self.oldestIsGone : ""))
+        tell()
     }
 
-    /// One report with its PC, and with a second connection when the first one is dead. No outcome: no answer, or nobody is here.
+    /// One report with its PC, and with a second connection when the first one is dead. No outcome: no answer, or nobody is here. The last one is
+    /// the PC that has answered, or else the one that hasn't.
     private func tryOut(_ report: NXSendReport.Kept, isTap: Bool, silent: Set<String>) async -> (NXSendReport.Kept, NXSendReport.Outcome?, String?) {
         func isSilent(_ pc: String?) -> Bool { !isTap && pc.map(silent.contains) == true }
         // This PC has just not answered the report before.
@@ -496,6 +594,7 @@ final class NXReportSender: ObservableObject {
         if outcome == nil, found.fromPane, let fresh = await findPC?(true, one.pc) {
             defer { fresh.close() }
             (one, outcome) = await give(one, to: fresh, isTap: isTap)
+            if outcome != nil { return (one, outcome, fresh.pc) }
         }
         return (one, outcome, found.pc)
     }

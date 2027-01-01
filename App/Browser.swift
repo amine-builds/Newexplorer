@@ -3883,7 +3883,7 @@ extension ExplorerView {
         if DebugScreens.has("testing-notice") {
             logs.notice = "The PC is copying to or from this iPhone. Wait until it has finished, or cancel it first."
         }
-        if DebugScreens.has("report") { NXReportSender.shared.notice = NXSendReport.Outcome.nameTaken.text }
+        if DebugScreens.has("report") { NXReportSender.shared.notice = NXReportSender.words(new: .said(.nameTaken), on: nil) }
         if let request = DebugScreens.value("sheet") {
             Task {
                 try? await Task.sleep(nanoseconds: 700_000_000)
