@@ -1680,6 +1680,8 @@ fn handle_ui_connection(
                 cfg.phone_tunnels.change_trust(action, pairing)
             };
             if action == "forget" { ui.previews.clear(); }
+            // Build 86: a question of this iPhone to be let in from outside goes too.
+            if matches!(action, "disconnect" | "revoke" | "forget") || action == "deny" && v["word"] == "away" { cfg.away.forget_question(pairing); }
             match outcome {
                 Ok(()) => {
                     let body = trust_list_json(&ui, &cfg, &status);
@@ -7009,6 +7011,50 @@ mod tests {
         away.key_asked(&phones, pair, &"3".repeat(32), &key).unwrap();
         assert_eq!(answer(serde_json::json!({ "action": "answer", "pairing_id": pair, "number": "3".repeat(32), "yes": true })), 200);
         assert!(phones.has_away_key(pair) && window().get("ask").is_none());
+    }
+
+    /// Build 86: an iPhone's question to be let in from outside ends with what the window does to it, and isn't there again after "Connect".
+    #[test]
+    fn b86_a_question_goes_when_the_window_ends_the_trust() {
+        struct Way;
+        impl crate::away::WayIn for Way {
+            fn open(&self, _port: u16, _: &crate::away::keys::Own) -> Result<(), crate::away::NoWay> { Ok(()) }
+            fn close(&self) {}
+        }
+        let (cfg, st, ui, local, _phone) = ir_fixture();
+        cfg.away.use_way(Arc::new(Way));
+        let (pair, other) = ("pair-a-000000000000000000000031", "pair-b-000000000000000000000031");
+        for (n, one) in [pair, other].iter().enumerate() {
+            let info = crate::phone_tunnel::PhoneInfo { id: format!("PHONE-{n}"), name: "Phone".into(), key: Some(format!("{n}").repeat(43)), ..Default::default() };
+            cfg.phone_tunnels.offer_pairing(one, &info).unwrap();
+            cfg.phone_tunnels.change_trust("approve", one).unwrap();
+        }
+        let addr = local.local_addr().unwrap();
+        let does = |body: serde_json::Value| {
+            let (c, s, u) = (cfg.clone(), st.clone(), ui.clone());
+            thread::scope(|scope| {
+                let task = scope.spawn(|| handle_ui_connection(local.accept().unwrap().0, c, s, Default::default(), u).unwrap());
+                let (code, _) = http_call(addr, "POST", "/_nx_ui/trust", &[("Cookie", "nx_ui=test")], body.to_string().as_bytes());
+                task.join().unwrap();
+                code
+            })
+        };
+        let public = crate::away::keys::clean_public_key(&format!("04{}", "ab".repeat(64))).unwrap();
+        let asks = |n: &str| cfg.away.key_asked(&cfg.phone_tunnels, pair, &n.repeat(32), &public).unwrap()["state"].clone();
+        let asked = || cfg.away.question(&cfg.phone_tunnels).map(|q| q.0);
+        // Another word, and another iPhone, have nothing to do with it.
+        assert_eq!((asks("1"), does(serde_json::json!({ "action": "deny", "pairing_id": pair, "word": "clipboard" }))), (serde_json::json!("waiting"), 200));
+        does(serde_json::json!({ "action": "disconnect", "pairing_id": other }));
+        assert_eq!(asked().as_deref(), Some(pair));
+        does(serde_json::json!({ "action": "deny", "pairing_id": pair, "word": "away" }));
+        assert_eq!(asked(), None, "not allowed");
+        asks("2");
+        does(serde_json::json!({ "action": "disconnect", "pairing_id": pair }));
+        does(serde_json::json!({ "action": "connect", "pairing_id": pair }));
+        assert_eq!(asked(), None, "disconnected, and connected again");
+        assert_eq!((asks("3"), asked().as_deref()), (serde_json::json!("waiting"), Some(pair)), "it may ask again");
+        does(serde_json::json!({ "action": "revoke", "pairing_id": pair }));
+        assert!(!cfg.away.waits(pair), "the trust has ended");
     }
 
     fn check_wake_listings(addr: SocketAddr, cookie: (&str, &str), binding: &str, epoch: &str) {

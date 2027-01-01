@@ -23,10 +23,12 @@ use super::{keys::Own, lock, Away, NoWay, WayIn};
 use crate::server::Rooms;
 use crate::trust::certificate_hash;
 
-/// Before the lock. When the places are taken, the one that has waited longest goes, never the new one, and without an answer.
+/// Before the lock. When the places are taken, one that waits goes (`who_goes`), never the new one, and without an answer.
 const MOST_THREADS: usize = 128;
 const MOST_WAITING: usize = 64;
 const MOST_FROM_ONE_ADDRESS: usize = 16;
+/// An iPhone on mobile data needs a few tenths of a second for its greeting. Whoever still waits after this long can go first.
+const WAITED_ENOUGH: Duration = Duration::from_secs(1);
 /// Behind the lock, counted apart from the connections at home.
 const MOST_INSIDE: usize = 24;
 /// The whole greeting takes at most this long.
@@ -59,6 +61,26 @@ struct Inside {
     socket: TcpStream,
 }
 
+/// Somebody before the lock.
+struct Waits {
+    number: usize,
+    from: IpAddr,
+    socket: TcpStream,
+    since: Instant,
+}
+
+/// Who goes when one more comes `from` there. `w`: the longest waiting first. An address with all its places gives its own oldest. When all
+/// places are taken, the oldest goes if it has waited enough. Else a few strangers could push out an iPhone in the middle of its greeting
+/// just by calling often, so then the address with the most places gives its oldest.
+fn who_goes(w: &[Waits], from: IpAddr, now: Instant) -> Option<usize> {
+    let places = |ip: IpAddr| w.iter().filter(|x| x.from == ip).count();
+    if places(from) >= MOST_FROM_ONE_ADDRESS { return w.iter().position(|x| x.from == from); }
+    if w.len() < MOST_WAITING { return None; }
+    if now.saturating_duration_since(w[0].since) >= WAITED_ENOUGH { return Some(0); }
+    let most = w.iter().map(|x| places(x.from)).max()?;
+    w.iter().position(|x| places(x.from) == most)
+}
+
 #[derive(Default)]
 struct List {
     inside: Vec<Inside>,
@@ -72,7 +94,7 @@ struct Opening {
     greeting: Duration,
     open: Arc<AtomicBool>,
     list: Mutex<List>,
-    waiting: Mutex<Vec<(usize, IpAddr, TcpStream)>>,
+    waiting: Mutex<Vec<Waits>>,
     threads: AtomicUsize,
 }
 
@@ -190,7 +212,7 @@ impl Opening {
         let mut l = lock(&self.list);
         l.closed = true;
         for one in &l.inside { cut(&one.socket); }
-        for (_, _, socket) in lock(&self.waiting).iter() { cut(socket); }
+        for one in lock(&self.waiting).iter() { cut(&one.socket); }
     }
 
     /// Calls come in here. It ends within a moment after "closed", and with it the port is free.
@@ -219,14 +241,12 @@ impl Opening {
     }
 
     fn takes_a_place(&self, number: usize, from: IpAddr, socket: TcpStream) {
-        let mut w = lock(&self.waiting);
-        let same = w.iter().filter(|x| x.1 == from).count();
-        let goes = if same >= MOST_FROM_ONE_ADDRESS { w.iter().position(|x| x.1 == from) } else if w.len() >= MOST_WAITING { Some(0) } else { None };
-        if let Some(i) = goes { cut(&w.remove(i).2); }
-        w.push((number, from, socket));
+        let (mut w, now) = (lock(&self.waiting), Instant::now());
+        if let Some(i) = who_goes(&w, from, now) { cut(&w.remove(i).socket); }
+        w.push(Waits { number, from, socket, since: now });
     }
 
-    fn leaves_the_place(&self, number: usize) { lock(&self.waiting).retain(|x| x.0 != number); }
+    fn leaves_the_place(&self, number: usize) { lock(&self.waiting).retain(|x| x.number != number); }
 
     fn greet(self: &Arc<Self>, number: usize, mut socket: TcpStream, config: Arc<ServerConfig>) {
         let greeted = ServerConnection::new(config).ok().filter(|_| self.open.load(SeqCst))

@@ -63,10 +63,20 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// For an opening, or for a name that was just typed: at once.
+    /// For a name that was just typed: at once.
     pub fn new(home: Option<Ipv4Addr>) -> Plan {
         static NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Plan { home, number: NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ..Default::default() }
+    }
+
+    /// Away was opened with the same name as before: at once. But what Dynu has said about waiting still counts, and the same question
+    /// isn't asked again after a final no.
+    pub fn opened(&self, home: Option<Ipv4Addr>) -> Plan {
+        match self.last {
+            Some(Said::Later) => Plan { last: self.last, next_ms: self.next_ms, ..Plan::new(home) },
+            Some(said) if said.is_final() => Plan { last: self.last, ..Plan::new(home) },
+            _ => Plan::new(home),
+        }
     }
 
     /// Milliseconds until the next question. None: there is none, because this PC is in no network, or the last answer was final.

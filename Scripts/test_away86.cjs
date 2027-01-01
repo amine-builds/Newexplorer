@@ -62,7 +62,10 @@ const words=(b,...all)=>{ const t=text(b.innerHTML); for(const w of all) assert.
   context.DV.devs=[phone(),phone({pairing_id:'p2',name:'Tablet'}),phone({pairing_id:'p3',name:'Old one',allow:[]}),phone({pairing_id:'p4',name:'Away here',paused:true}),phone({pairing_id:'p5',name:'Gone',state:'revoked'})]; state(open);
   const t=words(awTop,'Then it closes by itself.','May come in|My phone and Tablet','Last use|Today, ','Address and port|203.0.113.7|Port 28431','Change','Kept out today|12'); for(const no of ['Old one','Away here','Gone','undefined','null']) assert.ok(!t.includes(no),no);
   words(awHome,'My phone and Tablet may come in from outside.');
-  context.DV.devs=[phone({allow:[]})]; state({...open,last_use:null,address:''}); words(awTop,'Nobody yet','You allow a phone on its page.','Last use|Not yet','Not typed yet','Type it'); words(awHome,'No phone is allowed to come in yet.');
+  context.DV.devs=[phone({allow:[]})]; state({...open,last_use:null,address:''}); words(awTop,'Nobody yet','You allow a phone on its page.','Last use|Not yet','Not typed yet','Type it'); words(awHome,'No phone is set up to come in yet.');
+  // Allowed here, and its Set up is still to come: it has no key, so it doesn't come in.
+  context.DV.devs=[phone({away_key:false}),phone({pairing_id:'p2',name:'Tablet'})]; state({...open,last_use:null,left:open.left-60}); assert.ok(!words(awTop,'May come in|Tablet').includes('My phone')); words(awHome,'Tablet may come in from outside.');
+  context.DV.devs=[phone({away_key:false})]; state({...open,left:open.left-120}); words(awTop,'Nobody yet'); words(awHome,'No phone is set up to come in yet.'); context.DV.devs=[phone()];
   // An answer that comes a second later doesn't draw the card again. Another end does.
   state(open); const n=awTop.drawn, was=awTop.innerHTML; state({...open,left:open.left-1}); assert.equal(awTop.drawn,n); state({...open,left:open.left-3600}); assert.notEqual(awTop.innerHTML,was);
  }

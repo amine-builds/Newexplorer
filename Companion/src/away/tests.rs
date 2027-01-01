@@ -3,6 +3,11 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::time::Instant;
 
+thread_local! {
+    /// What this test's thread has told the log about Away. The report goes by the last one.
+    pub(super) static STEPS: std::cell::RefCell<Vec<(&'static str, &'static str)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 const NOW: u64 = 1_800_000_000;
 const DAY: u64 = 24 * HOUR;
 
@@ -222,16 +227,22 @@ fn b86_after_a_restart_only_the_rest_of_the_time_is_left() {
         let copy = folder("restart-copy");
         fs::copy(dir.join(FILE), copy.join(FILE)).unwrap();
         let (away, way) = start(&pc, &copy);
-        let out = (away.left(), way.open.load(SeqCst), away.window()["notice"].is_string(), saved(&copy)["end"].is_null());
+        let said = STEPS.with_borrow(|s| *s.last().unwrap());
+        let out = (away.left(), way.open.load(SeqCst), away.window()["notice"].is_string(), saved(&copy)["end"].is_null(), said);
         let _ = away.close();
         out
     };
     let port = port as u64;
-    assert_eq!(again(2 * HOUR as i64), (9 * HOUR, port, false, false), "the rest, at the same port");
-    assert_eq!(again(11 * HOUR as i64), (0, 0, false, true), "its time was over");
-    assert_eq!(again(400 * DAY as i64), (0, 0, false, true));
-    assert_eq!(again(-300), (11 * HOUR, port, false, false), "a clock that was put right: never more than before");
-    assert_eq!(again(-301), (0, 0, true, true), "the clock was set back: closed, and the card says why");
+    assert_eq!(again(2 * HOUR as i64), (9 * HOUR, port, false, false, ("open", "restart")), "the rest, at the same port");
+    assert_eq!(again(11 * HOUR as i64), (0, 0, false, true, ("closed", "time")), "its time was over, and the report hears it too");
+    assert_eq!(again(400 * DAY as i64), (0, 0, false, true, ("closed", "time")));
+    assert_eq!(again(-300), (11 * HOUR, port, false, false, ("open", "restart")), "a clock that was put right: never more than before");
+    assert_eq!(again(-301), (0, 0, true, true, ("closed", "clock_back")), "the clock was set back: closed, and the card says why");
+    // Closed before the restart: there is nothing new to say.
+    away.close().unwrap();
+    let before = STEPS.with_borrow(|s| s.len());
+    start(&Pc::new(), &dir);
+    assert_eq!(STEPS.with_borrow(|s| s.len()), before);
 }
 
 #[test]
@@ -403,6 +414,50 @@ fn b86_dynu_is_asked_only_while_away_is_open() {
     wake();
     thread::sleep(Duration::from_millis(50));
     assert_eq!(pc.asked(), 5, "closed: never again");
+}
+
+/// "Come back later" means 10 minutes, also when Away is closed and opened again meanwhile. Another answer doesn't hold up an opening.
+#[test]
+fn b86_dynus_ten_minutes_count_over_closing_and_opening() {
+    let pc = Pc::new();
+    let (away, _) = start(&pc, &folder("again"));
+    away.set_name("my-pc.example.net", "secret words").unwrap();
+    lock(&pc.answers).extend([Some("911"), Some("good"), Some("good"), Some("911"), Some("good"), Some("badauth")]);
+    let word = || away.window()["dynu"].as_str().unwrap().to_string();
+    let quiet = |n: usize| { away.changed.notify_all(); thread::sleep(Duration::from_millis(50)); assert_eq!(pc.asked(), n); };
+    let again = || { away.close().unwrap(); away.open(12).unwrap(); };
+    away.open(12).unwrap();
+    until("asked at the opening", || pc.asked() == 1 && word() == "later");
+    pc.pass(5);
+    again();
+    quiet(1);
+    assert_eq!(word(), "later", "and the card says why");
+    pc.pass(594);
+    quiet(1);
+    pc.pass(1);
+    until("10 minutes after the answer", || { away.changed.notify_all(); pc.asked() == 2 && word() == "good" });
+    again();
+    until("after a good answer at once", || pc.asked() == 3 && word() == "good");
+    // Closed while the question is on its way: its answer counts for the next opening.
+    away.close().unwrap();
+    let slow = lock(&pc.asking);
+    away.open(12).unwrap();
+    until("on its way", || pc.asked() == 4);
+    away.close().unwrap();
+    drop(slow);
+    until("the answer has come", || away.inner().dynu.word() == "later");
+    away.open(12).unwrap();
+    quiet(4);
+    // Another name or password: at once.
+    away.set_name("my-pc.example.net", "new words").unwrap();
+    until("typed anew", || pc.asked() == 5 && word() == "good");
+    // A final no stays one until something is typed.
+    pc.pass(600);
+    until("asked again", || { away.changed.notify_all(); pc.asked() == 6 && word() == "bad_login" });
+    again();
+    quiet(6);
+    assert_eq!(word(), "bad_login");
+    away.close().unwrap();
 }
 
 #[test]

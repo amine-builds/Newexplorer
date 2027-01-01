@@ -2783,6 +2783,8 @@ const AW_DYNU = {
 function awState() { return (ST && ST.away) || { built: false }; }
 function awBuilt() { return !!awState().built; }
 function awMay(d) { return d.state === "approved" && !d.paused && (d.allow || []).includes("away"); }
+/* Allowed is not enough: without its key a phone can't come in. */
+const awComes = d => awMay(d) && !!d.away_key;
 function awOf(d) { return !awBuilt() ? "Build 86" : !awMay(d) ? "Not allowed" : !d.away_key ? "Not set up" : awState().open ? "Ready" : "Closed"; }
 /* The same words as the engine's `shared`, said while somebody types. */
 function awShared(typed) {
@@ -2813,15 +2815,15 @@ function awCard(s, devs) {
   if (!s.built) return "";
   const notes = awNotes(s);
   if (!s.open) return `<section class="card aw"><div class="awline">${awTile()}<div class="dvgrow"><b class="awh">Away is closed</b><small>Nobody gets in from outside. ${awLink("help", "Router help")}</small></div><div class="awseg" role="group" aria-label="How long">${[[12, "12 hours"], [168, "7 days"]].map(([h, t]) => `<button type="button" data-aw="hours" data-h="${h}" aria-pressed="${AW.hours === h}">${t}</button>`).join("")}</div>${awBtn("open", "Open")}</div>${notes}</section>`;
-  const may = devs.filter(awMay).map(d => esc(dvName(d))), last = s.last_use, who = last && devs.find(d => d.pairing_id === last.pairing), when = last && dvWhen(last.at);
+  const may = devs.filter(awComes).map(d => esc(dvName(d))), last = s.last_use, who = last && devs.find(d => d.pairing_id === last.pairing), when = last && dvWhen(last.at);
   const good = (AW_DYNU[s.dynu] || [""])[0], where = s.name || s.address;
   return `<section class="card aw open"><div class="awline">${awTile(true)}<div class="dvgrow"><b class="awh">Away is open until ${esc(awUntil(s))}</b><small>Then it closes by itself.</small></div>${awBtn("close", "Close now")}</div>${notes}
     <div class="dvfacts awfacts">${awFact("May come in", may.length ? dvAnd(may) : "Nobody yet", may.length ? "" : "You allow a phone on its page.")}${awFact("Last use", last ? when[0].toUpperCase() + when.slice(1) : "Not yet", who ? esc(dvName(who)) : "")}${awFact(s.name ? "Name and port" : "Address and port", where ? esc(where) : "Not typed yet", `Port ${+s.port} · ${awLink("name", where ? "Change" : "Type it")}${good ? `<br>${good}` : ""}`)}${awFact("Kept out today", String(+s.kept_out || 0))}</div></section>`;
 }
 function awHomeCard(s, devs) {
   if (!s.built) return "";
-  const may = devs.filter(awMay).map(d => esc(dvName(d)));
-  return `<section class="card aw${s.open ? " open" : ""}"><div class="awline">${awTile(s.open)}<div class="dvgrow"><b class="awh">${s.open ? "Away is open until " + esc(awUntil(s)) : "Away is closed"}</b><small>${!s.open ? "Nobody gets in from outside." : may.length ? dvAnd(may) + " may come in from outside." : "No phone is allowed to come in yet."}</small></div>${s.open ? awBtn("close", "Close now") : awLink("devices", "Open ›")}</div></section>`;
+  const may = devs.filter(awComes).map(d => esc(dvName(d)));
+  return `<section class="card aw${s.open ? " open" : ""}"><div class="awline">${awTile(s.open)}<div class="dvgrow"><b class="awh">${s.open ? "Away is open until " + esc(awUntil(s)) : "Away is closed"}</b><small>${!s.open ? "Nobody gets in from outside." : may.length ? dvAnd(may) + " may come in from outside." : "No phone is set up to come in yet."}</small></div>${s.open ? awBtn("close", "Close now") : awLink("devices", "Open ›")}</div></section>`;
 }
 /* The window for the address: a name at Dynu, or the address as the router shows it. */
 function awNameDlg(s, by) {

@@ -851,6 +851,7 @@ fn answer_requests(
                 }
                 (Some(pairing), Some(key)) if head.method == "POST" => {
                     if config.phone_tunnels.phone_revoked(&pairing, &key) {
+                        config.away.forget_question(&pairing);
                         (200, "OK", serde_json::json!({"state": "revoked"}).to_string())
                     } else {
                         // Unknown here: there is nothing left to revoke on this PC.

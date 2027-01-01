@@ -299,9 +299,11 @@ impl Away {
     pub fn date(&self) -> u64 { self.world.date() }
 
     /// The door's own certificate. It stays the same, because every iPhone knows it. A new one comes only while Away is closed, when
-    /// the old one is near its end or its key can't be read any more. The iPhones hear of it at home.
-    pub fn own(&self) -> Result<Own, AwayError> {
-        let (is_open, date) = (self.left() > 0, self.world.date());
+    /// the old one isn't good any more (`Own::holds`) or its key can't be read. The iPhones hear of it at home.
+    pub fn own(&self) -> Result<Own, AwayError> { self.own_while(self.left() > 0) }
+
+    fn own_while(&self, is_open: bool) -> Result<Own, AwayError> {
+        let date = self.world.date();
         let mut i = self.inner();
         if i.own.is_none() {
             i.own = i.saved.door.as_ref().and_then(|(certificate, key, until)| {
@@ -319,7 +321,7 @@ impl Away {
 
     /// Keeps it in `dir` from now on. If it was open when the Companion ended, it goes on for the rest of its time.
     pub fn use_dir(self: &Arc<Self>, dir: &Path) {
-        let rest = {
+        let (rest, was_open) = {
             let mut i = self.inner();
             let (saved, notice) = load(dir);
             if let Some(saved) = saved { i.saved = saved; }
@@ -332,10 +334,15 @@ impl Away {
             // The port of the first start stays, because the router's rule is made for it. Without a way in no file is made.
             let missing = self.built() && !dir.join(FILE).exists();
             if missing || was_open && (rest == 0 || !self.built()) { let _ = self.save(&mut i); }
-            rest
+            (rest, was_open)
         };
         if rest == 0 || !self.built() {
-            if let Some(n) = self.inner().notice { step("closed", n.word(), 0); }
+            // The report goes by the last word. So the end is written down too when it came while the PC was off.
+            match self.inner().notice {
+                Some(n) => step("closed", n.word(), 0),
+                None if was_open => step("closed", if rest == 0 { "time" } else { "by_hand" }, 0),
+                None => {}
+            }
             return;
         }
         let until = self.world.running_ms() + rest * 1000;
@@ -371,7 +378,8 @@ impl Away {
         if self.left() > 0 { return Err(AwayError::IsOpen); }
         // Its time is over, and the thread that closes it hasn't looked yet.
         self.end_now(Why::Time);
-        let own = self.own()?;
+        // After a restart it goes on, and an iPhone that is outside knows only the door of before.
+        let own = self.own_while(why == "restart")?;
         let port = {
             let mut i = self.inner();
             let now = self.world.date();
@@ -389,7 +397,7 @@ impl Away {
             i.open = Some(Open { end_ms: self.world.running_ms() + seconds * 1000 });
             i.opening += 1;
             i.notice = None;
-            i.dynu = dynu::Plan::new(self.world.home());
+            i.dynu = i.dynu.opened(self.world.home());
             i.opening
         };
         step("open", why, seconds);
@@ -545,8 +553,9 @@ impl Away {
                         None => Said::BadLogin,
                     };
                     let mut i = self.inner();
-                    // The name was changed or Away was closed meanwhile: this answer is about something else.
-                    if i.opening == opening && i.open.is_some() && i.dynu.said(plan, said, self.world.running_ms()) {
+                    // The name was changed or Away was opened anew meanwhile: this answer is about something else. Closed meanwhile it
+                    // counts all the same: after "come back later" the next opening waits too.
+                    if i.dynu.said(plan, said, self.world.running_ms()) {
                         crate::nxlog::event("away_name", "", json!({ "outcome": said.word() }));
                     }
                 }
@@ -610,6 +619,8 @@ impl Away {
 }
 
 fn step(state: &'static str, reason: &'static str, left: u64) {
+    #[cfg(test)]
+    tests::STEPS.with_borrow_mut(|s| s.push((state, reason)));
     crate::nxlog::event("away", "", json!({ "state": state, "reason": reason, "left": left }));
 }
 

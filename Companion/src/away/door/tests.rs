@@ -516,7 +516,8 @@ fn b86_the_end_cuts_everybody_within_two_seconds() {
         }
         assert!(!h.gets_in(&mine, &grant), "{what}");
         until("no half file stays under a real name", || !h.root.join("whole.bin").exists() && !h.root.join("pieces.bin").exists());
-        assert!(!h.names().iter().any(|n| n.starts_with(".NX-put-")), "{what}: {:?}", h.names());
+        // The thread of an upload that was cut takes its file away when it notices, which takes a moment on a busy PC.
+        until("no unfinished upload stays", || !h.names().iter().any(|n| n.starts_with(".NX-put-")));
         // What is in pieces stays unfinished, and can go on at home while the pairing holds.
         if n != 3 && n != 4 { assert_eq!(h.home("GET", &format!("/_nx/v1/upload/{up}/status"), &grant, &[], b"").0, 200, "{what}"); }
     }
@@ -575,24 +576,47 @@ fn b86_a_crowd_at_the_door_shuts_nobody_out() {
     assert!(t.elapsed() < Duration::from_secs(8));
 }
 
-/// 64 may wait at the door, 16 from one address. The one that has waited longest goes.
+/// 64 may wait at the door, 16 from one address. Whoever has waited enough goes first, and before that the address with the most places.
 #[test]
 fn b86_the_places_at_the_door() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let now = Instant::now() + Duration::from_secs(60);
+    let ip = |a: usize| IpAddr::from([203, 0, 113, a as u8]);
+    // Nobody is cut here, so one socket does for all of them.
+    let one = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let waits = |number: usize, from: usize, ms: u64| Waits { number, from: ip(from), socket: one.try_clone().unwrap(), since: now - Duration::from_millis(ms) };
+    let goes = |w: &[Waits], from: usize| who_goes(w, ip(from), now).map(|i| w[i].number);
+    // One address has 16 places, and then its own oldest goes, also while there is room.
+    let mut w: Vec<Waits> = (0..16).map(|n| waits(n, 1, 900)).collect();
+    assert_eq!((goes(&w, 1), goes(&w, 2)), (Some(0), None));
+    // The iPhone is in the middle of its greeting, with eight calls at once. Five strangers have all the other places and call again and again.
+    w = (0..8).map(|n| waits(n, 200, 300)).chain((8..64).map(|n| waits(n, 1 + n % 5, 100))).collect();
+    assert_eq!((goes(&w, 6), goes(&w, 1), goes(&w, 200)), (Some(8), Some(8), Some(8)), "the oldest of the address with the most places, never the iPhone");
+    // Only one place less in all. Then nobody goes.
+    let last = w.pop().unwrap();
+    assert_eq!(goes(&w, 6), None);
+    w.push(last);
+    // Somebody who says nothing and has waited a second goes before all others, whoever has more places.
+    w[0].since = now - Duration::from_secs(1);
+    assert_eq!(goes(&w, 6), Some(0));
+    w[0].since = now - Duration::from_millis(999);
+    assert_eq!(goes(&w, 6), Some(8));
+    // Each place another address: the oldest.
+    w = (0..64).map(|n| waits(n, n, 100)).collect();
+    assert_eq!(goes(&w, 200), Some(0));
+
+    // The door does as it says: the new one always gets its place, and the one that goes is cut.
     let h = Home::new("places");
     let opening = Opening { away: Arc::downgrade(&h.away), rooms: h.rooms.clone(), greeting: GREETING, open: Arc::new(AtomicBool::new(true)), list: Default::default(), waiting: Default::default(), threads: AtomicUsize::new(0) };
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let socket = || TcpStream::connect(l.local_addr().unwrap()).unwrap();
-    let who = |o: &Opening| lock(&o.waiting).iter().map(|x| x.0).collect::<Vec<_>>();
-    let ip = |a: usize| IpAddr::from([203, 0, 113, a as u8]);
-    for n in 0..20 { opening.takes_a_place(n, ip(1), socket()); }
+    let who = |o: &Opening| lock(&o.waiting).iter().map(|x| x.number).collect::<Vec<_>>();
+    let mut theirs = Vec::new();
+    for n in 0..20 { theirs.push(TcpStream::connect(l.local_addr().unwrap()).unwrap()); opening.takes_a_place(n, ip(1), theirs[n].try_clone().unwrap()); }
     assert_eq!(who(&opening), (4..20).collect::<Vec<_>>(), "its own oldest goes");
-    for n in 20..68 { opening.takes_a_place(n, ip(n), socket()); }
-    assert_eq!(who(&opening), (4..68).collect::<Vec<_>>());
-    opening.takes_a_place(68, ip(200), socket());
-    assert_eq!(who(&opening), (5..69).collect::<Vec<_>>(), "the oldest of all goes, never the new one");
+    theirs[0].set_read_timeout(Some(SOON)).unwrap();
+    assert!(dies(&mut theirs[0]) < SOON);
     opening.leaves_the_place(5);
     opening.leaves_the_place(99);
-    assert_eq!(who(&opening), (6..69).collect::<Vec<_>>());
+    assert_eq!(who(&opening), [4].into_iter().chain(6..20).collect::<Vec<_>>());
 }
 
 /// Behind the lock 24 at once, and they take no place of the ones at home.
@@ -712,9 +736,20 @@ fn b86_a_question_waits_ten_minutes_and_ends_with_its_iphone() {
     assert_eq!(asks(), "waiting");
     h.phones.change_trust("disconnect", A).unwrap();
     assert!(h.away.question(&h.phones).is_none());
+    // The window takes it away for good (`/_nx_ui/trust`), so it isn't there again after "Connect".
+    h.away.forget_question(A);
+    h.phones.change_trust("connect", A).unwrap();
+    assert!(h.away.question(&h.phones).is_none());
+    assert_eq!(asks(), "waiting");
     h.phones.change_trust("revoke", A).unwrap();
     assert!(h.away.answer(&h.phones, A, &number, true).is_err(), "no key for somebody who isn't trusted");
     assert!(!h.phones.has_away_key(A));
+    // The iPhone itself ends the trust, at home.
+    let (b, key) = (h.trust(B), format!("{B:k<43}"));
+    assert_eq!(h.step("POST", "/_nx/v1/away-key", &b, &number, &new_key().1).1["state"], "waiting");
+    assert!(h.away.waits(B));
+    assert_eq!(h.home("POST", "/_nx/v1/pairing/revoke", LANPASS, &[("X-NX-Pairing-Id", B), ("X-NX-Phone-Key", &key)], b"").0, 200);
+    assert!(!h.away.waits(B));
 }
 
 /// 6.4, number 8: what is saved comes back, and what is damaged stays closed.
@@ -753,12 +788,69 @@ fn b86_door_and_keys_after_a_restart() {
     assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, h.port)).is_err());
 }
 
+/// Everybody in the internet sees the door's certificate, and this code is public. So nothing in it may say which program it is.
+#[test]
+fn b86_the_doors_certificate_cant_be_recognized() {
+    const DAY: u64 = 24 * 3600;
+    let now = 1_800_000_000;
+    let all: Vec<Own> = (0..8).map(|_| Own::new(now).unwrap()).collect();
+    let has = |own: &Own, what: &[u8]| own.certificate.windows(what.len()).any(|w| w.eq_ignore_ascii_case(what));
+    // What stands between two tags of its text: here the one name, twice, and the two dates.
+    let parts = |own: &Own, tag: u8| -> Vec<Vec<u8>> {
+        let c = &own.certificate;
+        (0..c.len() - 2).filter(|&i| c[i] == tag && c.get(i + 2..i + 2 + c[i + 1] as usize).is_some_and(|t| t.len() >= 6 && t.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'Z')))
+            .map(|i| c[i + 2..i + 2 + c[i + 1] as usize].to_vec()).collect()
+    };
+    for own in &all {
+        // ("door" alone can come out of six to fourteen random letters once in a while. The length below leaves it out as a name.)
+        for word in ["invalid", "phone", "explorer", "companion", "rcgen", "localhost"] { assert!(!has(own, word.as_bytes()), "{word}"); }
+        // No other names, no purpose, nothing that nobody asked for: the number of each of these begins with 2.5.29. Four bytes of it, because two
+        // of them stand in a random key now and then.
+        assert!(!own.certificate.windows(4).any(|w| w == [0x06, 0x03, 0x55, 0x1d]), "no extensions");
+        let names = parts(own, 0x0c);
+        assert_eq!((names.len(), &names[0]), (2, &names[1]), "it signs itself: {names:?}");
+        assert!((6..=14).contains(&names[0].len()), "{names:?}");
+        assert!((700 * DAY..=800 * DAY).contains(&(own.until - now)) && own.holds(now), "{}", own.until - now);
+    }
+    for (i, a) in all.iter().enumerate() { for b in &all[i + 1..] {
+        assert_ne!(parts(a, 0x0c)[0], parts(b, 0x0c)[0]);
+        assert_ne!(parts(a, 0x17), parts(b, 0x17), "another beginning and another end");
+        assert_ne!(a.until, b.until);
+    } }
+}
+
+/// One of the first ones, which had a name of its own. It goes as soon as Away is closed, never while an iPhone may be outside.
+#[test]
+fn b86_an_old_certificate_of_the_door_goes_when_it_is_closed() {
+    let mut h = Home::new("old");
+    let (grant, mine) = h.let_in(A);
+    h.open();
+    let (dir, pc) = (h.dir.clone(), h.pc.clone());
+    let ends = |h: Home| { h.away.way.get().unwrap().close(); h.stop.store(true, SeqCst); let _ = TcpStream::connect(h.at_home); std::mem::forget(h); };
+    ends(h);
+    let old = rcgen::generate_simple_self_signed(vec!["door.invalid".to_string()]).unwrap();
+    let file = dir.join("settings/away.json");
+    let mut v: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    v["door_certificate"] = json!(crate::crypto::base64_encode(old.cert.der()));
+    v["door_key"] = json!(crate::crypto::base64_encode(&crate::trust::Protector::protect(&super::super::tests::Hidden(false), &old.key_pair.serialize_der()).unwrap()));
+    fs::write(&file, v.to_string()).unwrap();
+    let h = Home::start(dir, pc, GREETING);
+    let pin = certificate_hash(old.cert.der());
+    assert!(h.away.left() > 0);
+    assert_eq!(h.pin(), pin, "open again after the update: an iPhone outside knows only this one");
+    assert!(h.gets_in(&mine, &grant));
+    h.away.close().unwrap();
+    assert_ne!(h.pin(), pin);
+    h.away.open(12).unwrap();
+    assert!(h.gets_in(&mine, &grant), "with the same key, once the iPhone knows the new door");
+}
+
 /// The door keeps its certificate for as long as it can, and never changes it while somebody may be inside.
 #[test]
 fn b86_the_doors_certificate_changes_only_while_it_is_closed() {
     let mut h = Home::new("own");
-    let pin = h.pin();
-    h.pc.pass(699 * 24 * 3600);
+    let (pin, lasts) = (h.pin(), h.away.own().unwrap().until - h.away.date());
+    h.pc.pass(lasts - 101 * 24 * 3600);
     assert_eq!(h.pin(), pin);
     h.open();
     h.pc.pass(2 * 3600);

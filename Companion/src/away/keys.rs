@@ -6,7 +6,7 @@
 //! answer, and a repeated "done" ends only the older key of this change.
 use std::time::Duration;
 
-use rcgen::{Certificate, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, KeyPair, PublicKeyData, SerialNumber, SignatureAlgorithm};
+use rcgen::{Certificate, CertificateParams, DistinguishedName, DnType, KeyPair, PublicKeyData, SerialNumber, SignatureAlgorithm};
 use serde_json::{json, Value};
 
 use super::{lock, Away, AwayError};
@@ -15,11 +15,13 @@ use crate::phone_tunnel::PhoneTunnels;
 /// A question waits this long for an answer in the window.
 const WAITS: u64 = 10 * 60 * 1000;
 const DAY: u64 = 24 * 3600;
-/// How long the door's own certificate holds, and how long before its end a new one is made, always while Away is closed.
+/// How long the door's own certificate holds at most, and how long before its end a new one is made, always while Away is closed.
 const DOOR_HOLDS: u64 = 800 * DAY;
 const DOOR_NEW_BEFORE: u64 = 100 * DAY;
 
-/// The door's own certificate and its key. It names neither the app nor the PC nor a person: everybody who calls gets to see it.
+/// The door's own certificate and its key. Everybody who calls gets to see it. So it names neither the app nor the PC nor a person, and
+/// nothing in it is the same on every PC that could be left out or be another one each time: whoever knows this code and looks through the
+/// internet would find all of them by it. The iPhone compares the whole certificate and reads nothing in it.
 #[derive(Clone, PartialEq)]
 pub struct Own {
     pub certificate: Vec<u8>,
@@ -27,15 +29,21 @@ pub struct Own {
     pub until: u64,
 }
 
-fn door_params(date: u64) -> Option<CertificateParams> {
-    let mut p = CertificateParams::new(vec!["door.invalid".to_string()]).ok()?;
-    p.distinguished_name = named("door");
-    p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    p.serial_number = Some(serial()?);
-    let start = rcgen::date_time_ymd(1970, 1, 1);
-    p.not_before = start + Duration::from_secs(date.saturating_sub(DAY));
-    p.not_after = start + Duration::from_secs(date + DOOR_HOLDS);
-    Some(p)
+/// What stood in the certificates of the door at first, on every PC.
+const OLD_NAME: &[u8] = b"door.invalid";
+
+/// Some number below `most`, another one each time.
+fn some(most: u64) -> Option<u64> {
+    let mut b = [0u8; 8];
+    crate::crypto::fill_random(&mut b).ok()?;
+    Some(u64::from_le_bytes(b) % most)
+}
+
+/// A few letters that mean nothing.
+fn some_name() -> Option<DistinguishedName> {
+    let mut name = String::new();
+    for _ in 0..6 + some(9)? { name.push((b'a' + some(26)? as u8) as char); }
+    Some(named(&name))
 }
 
 fn named(name: &str) -> DistinguishedName {
@@ -61,20 +69,32 @@ impl PublicKeyData for PublicKey {
 impl Own {
     pub fn new(date: u64) -> Option<Own> {
         let key = KeyPair::generate().ok()?;
-        let certificate = door_params(date)?.self_signed(&key).ok()?;
-        Some(Own { certificate: certificate.der().to_vec(), key: key.serialize_der(), until: date + DOOR_HOLDS })
+        let until = date + DOOR_HOLDS - some(100 * DAY)?;
+        let mut p = CertificateParams::new(Vec::<String>::new()).ok()?;
+        p.distinguished_name = some_name()?;
+        p.serial_number = Some(serial()?);
+        let start = rcgen::date_time_ymd(1970, 1, 1);
+        p.not_before = start + Duration::from_secs(date.saturating_sub(DAY + some(20 * DAY)?));
+        p.not_after = start + Duration::from_secs(until);
+        let certificate = p.self_signed(&key).ok()?;
+        Some(Own { certificate: certificate.der().to_vec(), key: key.serialize_der(), until })
     }
 
     /// What the iPhone compares: the SHA-256 of the certificate.
     pub fn pin(&self) -> String { crate::trust::certificate_hash(&self.certificate) }
 
-    pub fn holds(&self, date: u64) -> bool { self.until.saturating_sub(date) > DOOR_NEW_BEFORE }
+    /// False: a new one is due, near its end or because it is one of the first ones, which can be recognized.
+    pub fn holds(&self, date: u64) -> bool {
+        self.until.saturating_sub(date) > DOOR_NEW_BEFORE && !self.certificate.windows(OLD_NAME.len()).any(|w| w == OLD_NAME)
+    }
 
     /// A certificate for the public half of an iPhone's key. It has no end, because only the list of this PC counts.
     pub fn for_phone(&self, public: &[u8]) -> Option<Vec<u8>> {
         let key = KeyPair::try_from(self.key.as_slice()).ok()?;
-        // Only its name and its key sign. So one with the same name does, whatever its number is.
-        let issuer: Certificate = door_params(self.until - DOOR_HOLDS)?.self_signed(&key).ok()?;
+        // The door signs with its key. Nobody compares the name of the one that signed.
+        let mut signer = CertificateParams::new(Vec::<String>::new()).ok()?;
+        signer.distinguished_name = some_name()?;
+        let issuer: Certificate = signer.self_signed(&key).ok()?;
         let mut p = CertificateParams::new(Vec::<String>::new()).ok()?;
         p.distinguished_name = named("phone");
         p.serial_number = Some(serial()?);
@@ -161,6 +181,9 @@ impl Away {
 
     /// The word was taken away, or the pairing ended: a question of this iPhone that still waits goes too.
     pub fn forget_question(&self, pairing: &str) { self.asks().0.retain(|x| x.pairing != pairing); }
+
+    #[cfg(test)]
+    pub(crate) fn waits(&self, pairing: &str) -> bool { self.asks().0.iter().any(|x| x.pairing == pairing) }
 
     /// The question that the window shows: pairing and number.
     pub fn question(&self, phones: &PhoneTunnels) -> Option<(String, String)> {
