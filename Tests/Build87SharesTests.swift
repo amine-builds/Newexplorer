@@ -50,11 +50,30 @@ final class Build87SharesTests: XCTestCase {
         XCTAssertEqual(no(list, share(.all), ["root": "icloud_drive"]), closed)
         XCTAssertNil(no(list, share(.all, app: false), ["root": "on_my_iphone"]))
         XCTAssertNil(no(list, share(.all, app: false), ["root": "pane_a"]))
+        // Its name says nothing about its place. With nothing open it is closed at once, and otherwise as soon as it is known where it lies.
+        XCTAssertEqual(no(list, .closed, ["root": "pane_a"]), closed)
+        XCTAssertEqual(PhoneGate.whyNot("GET", "/_nx_usb/files/list", ["root": "pane_a"], lies: "app_files", share(.all, app: false)), closed)
+        XCTAssertNil(PhoneGate.whyNot("GET", "/_nx_usb/files/list", ["root": "pane_a"], lies: "on_my_iphone", share(.all, app: false)))
+        XCTAssertEqual(no(list, share(.all), ["root": "something"]), closed)
         XCTAssertEqual(no(("PROPFIND", "/dav/app_files"), share(.all, app: false)), closed)
         XCTAssertNil(no(("PROPFIND", "/dav"), share(.all, app: false)))
         XCTAssertEqual(no(("GET", "/_nx_usb/photos/preview"), .closed), closed)
         // A piece of an upload doesn't name its place, so the upload does.
         XCTAssertEqual(PhoneGate.whyNot("PUT", "/_nx_usb/upload/1", [:], root: "app_files", share(.all, app: false)), closed)
+        XCTAssertEqual(PhoneGate.whyNot("POST", "/_nx_usb/upload/1/commit", [:], root: "on_my_iphone", lies: "app_files", share(.all, app: false)), closed)
+    }
+
+    /// The place of a folder is where it really lies, not the way that led to it.
+    func testB87WhereAFolderReallyLies() {
+        let app = "/var/mobile/Containers/Data/Application/1/Documents", drive = "/var/mobile/Library/Mobile Documents/com~apple~CloudDocs"
+        for (path, given, place) in [(app, nil, "app_files"), (app + "/Work/a.txt", .onMyIPhone, "app_files"), (app + "2/Work", nil, "on_my_iphone"),
+                                     (drive, nil, "icloud_drive"), (drive + "/Work", .onMyIPhone, "icloud_drive"), ("/var/mobile/Library/Mobile Documents/iCloud~x/Documents", nil, "icloud_drive"),
+                                     ("/var/mobile/elsewhere", .iCloudDrive, "icloud_drive"), ("/var/mobile/Containers/Shared/AppGroup/2/File Provider Storage/Work", nil, "on_my_iphone")]
+            as [(String, Place?, String)] {
+            XCTAssertEqual(PhonePlace.of(path, in: given, app: app), place, path)
+        }
+        XCTAssertEqual(PhonePlace.of(Location.documents.appendingPathComponent("not here yet/a.txt"), in: .onMyIPhone), "app_files")
+        XCTAssertEqual(PhonePlace.real(URL(fileURLWithPath: "/private/var/not here yet")), PhonePlace.real(URL(fileURLWithPath: "/var/not here yet")))
     }
 
     /// What was set for everybody is taken over, and a PC that had less never gets more by itself.

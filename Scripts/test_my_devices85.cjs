@@ -139,6 +139,11 @@ const page=(d,asked='ok')=>call('dvParts',d,asked).map(p=>p[1]).join('\n');
   await click(bar,{tx:'later',id:'5555666677778888'}); assert.ok(bar.innerHTML.includes('Phone a')&&btn.classes.has('new'),'the other one comes, and the sign stays');
   copied.length=asked.length=0; answers['/_nx_ui/clipboard/copy']={text:'line one and the rest'}; await click(bar,{tx:'copy',pid:'a',id:'1111222233334444'}); call('txDraw');
   assert.deepEqual([copied,asked.map(a=>a[1].pairing_id)],[['line one and the rest'],['a','a']]); assert.ok(bar.hidden);
+  // After Copy of the newest text the engine sends no older one. The sign stays as long as somebody hasn't seen one, and goes with the last one.
+  const signs=[]; for(const d of [news('c','7777888899990000',5,{new_texts:2}),news('c','x',5,{text:null,new_texts:1}),news('c','x',5,{text:null,new_texts:0})]){ context.DV.devs=[d]; call('txDraw'); signs.push([!bar.hidden,btn.classes.has('new')]); }
+  assert.deepEqual(signs,[[true,true],[false,true],[false,false]]);
+  // Copied here, and the engine doesn't know it yet: one of two is still new, one of one isn't.
+  for(const [n,on] of [[2,true],[1,false]]){ context.DV.devs=[news('c','abcdabcdabcdabcd',5,{new_texts:n})]; run("dvTaken.add('abcdabcdabcdabcd')"); call('txDraw'); assert.deepEqual([bar.hidden,btn.classes.has('new')],[true,on]); }
   // The list of both directions, and one device that is chosen already. With several somebody chooses, and nobody takes the place of one that has gone.
   answers['/_nx_ui/clipboard/seen']=answers['/_nx_ui/clipboard/list']={texts:[{id:'x1',pairing_id:'b',name:'Phone b',mine:false,new:true,begins:'from <i>it</i>',chars:13,ago:3},{id:'x2',pairing_id:'a',name:'Phone a',mine:true,new:false,begins:'to it',chars:5,ago:125}]};
   context.DV.devs=[news('b','5555666677778888',5)]; asked.length=0; await click(bar,{tx:'show'}); await 0; await 0;
@@ -156,6 +161,47 @@ const page=(d,asked='ok')=>call('dvParts',d,asked).map(p=>p[1]).join('\n');
   answers['/_nx_ui/clipboard/clear']={texts:[]}; await click(scrim,{tx:'clear'}); assert.ok(text(rows.innerHTML).includes('No texts now')&&made['#txScrim[data-tx="clear"]'].disabled);
   call('txClose'); assert.ok(!scrim.classes.has('on')); later(); assert.ok(scrim.hidden); box.value=''; asked.length=said.length=0;
  }
+ // 8f. A text stays with the device it was meant for, also after Close and when another device comes. Made-up phones a and b.
+ {
+  context.api=engine; const scrim=made['#txScrim'], bar=made['#txBar'], who=made['#txTo'], rows=made['#txList'], button=made['#txScrim[data-tx="send"]'], send='/_nx_ui/clipboard/send';
+  const a=phone({pairing_id:'a',name:'Phone a',allow:['clipboard']}), b=phone({pairing_id:'b',name:'Phone b',allow:['clipboard']}), list='/_nx_ui/clipboard/seen'; answers[list]={texts:[]};
+  const here=(...devs)=>{ context.DV.devs=devs; call('txDraw'); }, type=t=>{ box.value=t; box.on.input?.(); }, tap=pid=>scrim.on.click({target:{closest:()=>({dataset:{tx:'to',pid}})}}), sent=()=>asked.filter(x=>x[0]===send).map(x=>[x[1].pairing_id,x[1].text]);
+  const tries=async()=>{ await scrim.on.click({target:{closest:()=>({dataset:{tx:'send'}})}}); scrim.on.keydown({stopPropagation(){},preventDefault(){},key:'Enter',ctrlKey:true,target:box}); await 0; await 0; await 0; };
+  const reset=()=>{ call('txClose'); type(''); asked.length=said.length=0; run('TX.kept?.clear()'); };
+  // Nobody chose it: it was the only one. Then it goes, and another one comes.
+  reset(); here(a); call('txOpen'); assert.equal(text(who.innerHTML),'To Phone a'); type('for a'); here(); assert.ok(button.disabled&&text(who.innerHTML).includes('For Phone a, which can’t get it now'),who.innerHTML);
+  here(b); assert.ok(button.disabled&&text(who.innerHTML).includes('For Phone a, which can’t get it now')&&who.innerHTML.includes('data-pid="b" aria-pressed="false"'),who.innerHTML); await tries(); assert.deepEqual([sent(),box.value],[[],'for a']);
+  call('txClose'); call('txOpen'); here(b); assert.ok(button.disabled); await tries(); assert.deepEqual([sent(),box.value],[[],'for a'],'after Close too');
+  // It comes back, the first try goes wrong, and the second one brings the same text to the same phone.
+  here(a,b); assert.ok(!button.disabled&&who.innerHTML.includes('data-pid="a" aria-pressed="true"')); here(a); assert.equal(text(who.innerHTML),'To Phone a');
+  answers[send]=new Error('gone'); await call('txSend'); here(b); await tries(); here(a); delete answers[send]; await call('txSend'); assert.deepEqual([sent(),box.value],[[['a','for a'],['a','for a']],'']);
+  // An empty field again belongs to nobody, so the only one is chosen.
+  here(b); assert.equal(text(who.innerHTML),'To Phone b'); assert.ok(!button.disabled);
+  // Chosen with a tap, closed, and only the other one is there. A tap gives it to that one, nothing else does.
+  reset(); here(a,b); call('txOpen'); await tap('a'); type('chosen'); call('txClose'); here(b); call('txOpen'); assert.ok(button.disabled); await tries(); assert.deepEqual(sent(),[]);
+  await tap('b'); assert.ok(!button.disabled); await call('txSend'); assert.deepEqual(sent(),[['b','chosen']]);
+  // Begun while nobody or several were there: it waits for a tap.
+  for(const before of [[],[a,b]]) { reset(); here(...before); call('txOpen'); type('for nobody yet'); here(b); assert.ok(button.disabled&&who.innerHTML.includes('data-pid="b" aria-pressed="false"')); await tries(); assert.deepEqual(sent(),[]); }
+  // "Send text" on the page of b begins another text. The one for a is there again afterwards.
+  reset(); here(a,b); call('txOpen','a'); type('still for a'); call('txClose'); call('txOpen','b'); assert.deepEqual([box.value,run('TX.to')],['','b']); type('for b'); await call('txSend'); call('txClose');
+  call('txOpen'); assert.deepEqual([box.value,run('TX.to')],['still for a','a']); await call('txSend'); assert.deepEqual(sent(),[['b','for b'],['a','still for a']]);
+  // Paste counts as writing.
+  reset(); here(a); call('txOpen'); box.selectionStart=box.selectionEnd=0; answers.windows='pasted'; await call('txPaste'); here(b); assert.ok(button.disabled&&run('TX.to')==='a');
+  // 8g. An old list doesn't come back: an answer that was on its way at Clear or at Close, one that is overtaken, and a first answer that fails.
+  reset(); here(a); let open=[]; const old={texts:[{id:'o',pairing_id:'a',name:'Phone a',mine:false,begins:'an old one',chars:10,ago:5}]}, fresh={texts:[{...old.texts[0],id:'f',begins:'a new one'}]};
+  context.api=path=>new Promise((ok,no)=>open.push([path,ok,no])); const answer=async(n,what)=>{ open[n][what instanceof Error?2:1](what); for(let i=0;i<6;i++) await 0; }, now=()=>text(rows.innerHTML);
+  call('txOpen'); assert.ok(now().includes('One moment')); await answer(0,old); assert.ok(now().includes('an old one'));
+  call('txLoad'); const clear=scrim.on.click({target:{closest:()=>({dataset:{tx:'clear'}})}}); await answer(2,{texts:[]}); await clear; assert.ok(now().includes('No texts now')); await answer(1,old); assert.ok(now().includes('No texts now'),'an older answer after Clear');
+  call('txLoad'); call('txLoad'); await answer(4,fresh); await answer(3,old); assert.ok(now().includes('a new one'),'an older answer after a newer one');
+  call('txLoad'); call('txClose'); assert.equal(rows.innerHTML,''); await answer(5,old); assert.equal(rows.innerHTML,'','an older answer after Close'); call('txOpen'); await answer(6,new Error('gone')); assert.ok(now().includes('One moment')&&!now().includes('one·'),now());
+  // 8h. After its hour a text goes from the list and from the bar too, while the engine says nothing.
+  const clock=Date.now; try {
+   call('txShow',[{...old.texts[0],ago:3590},{...fresh.texts[0],ago:10}]); call('txOld'); assert.ok(now().includes('an old one')&&now().includes('a new one'));
+   context.Date=class extends Date { static now() { return clock()+11_000; } }; call('txOld'); assert.ok(!now().includes('an old one')&&now().includes('a new one'),now());
+   context.Date=Date; context.api=engine; reset(); here({...a,text:{id:'w',begins:'waits',chars:5,ago:3590}}); call('txOld'); assert.ok(!bar.hidden);
+   context.Date=class extends Date { static now() { return clock()+11_000; } }; call('txOld'); assert.ok(bar.hidden&&context.DV.devs[0].text===null);
+  } finally { context.Date=Date; }
+  reset(); context.DV.devs=[]; }
  // 8d. Switch: something is seen at once, also while nobody answers yet. A second tap does nothing. After a no, the button is there again.
  {
   let go, stop; asked.length=said.length=0; context.api=(path,init)=>{ asked.push([path,init.json]); return new Promise((ok,no)=>{ go=ok; stop=no; }); };

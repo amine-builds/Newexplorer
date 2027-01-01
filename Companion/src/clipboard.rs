@@ -3,6 +3,7 @@
 //! the disk, into the log or into a report.
 
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// The word in the capabilities of both sides.
@@ -11,6 +12,8 @@ pub const MAX_CHARS: usize = 100_000;
 pub const LIFE: Duration = Duration::from_secs(60 * 60);
 /// In each direction, for all devices together.
 pub const MOST: usize = 10;
+/// So often, at least, somebody looks for texts whose hour is over. A PC that was asleep does it soon after it wakes up.
+const LOOKS: Duration = Duration::from_secs(15);
 /// How many of the last items are remembered by their number, so that none comes twice.
 const REMEMBERED: usize = 32;
 
@@ -27,10 +30,44 @@ struct Item {
 }
 
 /// The newest one first.
-#[derive(Default)]
 pub struct Clipboard {
     items: VecDeque<Item>,
     seen: VecDeque<String>,
+    life: Duration,
+    /// A thread looks after the hour of each text.
+    watched: bool,
+}
+
+impl Default for Clipboard {
+    fn default() -> Self { Clipboard { items: VecDeque::new(), seen: VecDeque::new(), life: LIFE, watched: false } }
+}
+
+/// The list as the engine holds it. Every text goes when its hour is over, also when nobody asks for the list.
+#[derive(Default)]
+pub struct Kept(Arc<Mutex<Clipboard>>);
+
+impl Kept {
+    pub fn lock(&self) -> MutexGuard<'_, Clipboard> { self.0.lock().unwrap_or_else(|p| p.into_inner()) }
+
+    /// After a text was added. One thread is enough, and it ends with the last text.
+    pub fn watch(&self) {
+        let mut list = self.lock();
+        if list.watched || list.items.is_empty() { return; }
+        let of = Arc::downgrade(&self.0);
+        list.watched = std::thread::Builder::new().name("texts".into()).spawn(move || while let Some(list) = of.upgrade() {
+            let mut now = list.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(wait) = now.next_end(Instant::now()) else { now.watched = false; return };
+            drop(now);
+            drop(list);
+            std::thread::sleep(wait.min(LOOKS));
+        }).is_ok();
+    }
+
+    /// For tests: another time than one hour, and how many texts are in memory, without asking for the list.
+    #[cfg(test)]
+    pub fn set_life(&self, life: Duration) { self.lock().life = life; }
+    #[cfg(test)]
+    pub fn held(&self) -> usize { self.lock().items.len() }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,10 +150,16 @@ impl Clipboard {
         self.items.retain(|i| i.mine != mine || { count += 1; count <= MOST });
     }
 
-    /// The newest one of this iPhone that nobody has looked at.
+    /// The newest one of this iPhone, until somebody has copied it or looked at it. Then no older one takes its place: it is in the list.
     pub fn waiting(&mut self, phone: &str, now: Instant) -> Option<Waiting> {
         self.clear_old(now);
-        self.items.iter().find(|i| i.new && i.phone == phone).map(|i| i.shown(now))
+        self.items.iter().find(|i| !i.mine && i.phone == phone).filter(|i| i.new).map(|i| i.shown(now))
+    }
+
+    /// How many of this iPhone nobody has looked at, for the sign.
+    pub fn unseen(&mut self, phone: &str, now: Instant) -> usize {
+        self.clear_old(now);
+        self.items.iter().filter(|i| i.new && i.phone == phone).count()
     }
 
     pub fn list(&mut self, now: Instant) -> Vec<Waiting> {
@@ -147,7 +190,13 @@ impl Clipboard {
     }
 
     fn clear_old(&mut self, now: Instant) {
-        self.items.retain(|i| now.saturating_duration_since(i.at) < LIFE);
+        self.items.retain(|i| now.saturating_duration_since(i.at) < self.life);
+    }
+
+    /// How long until the oldest one goes. What is over goes now. None: no text is left.
+    fn next_end(&mut self, now: Instant) -> Option<Duration> {
+        self.clear_old(now);
+        self.items.iter().map(|i| self.life.saturating_sub(now.saturating_duration_since(i.at))).min()
     }
 }
 
@@ -191,6 +240,52 @@ mod tests {
         assert!(c.text("phone", ONE, last).is_some() && c.list(last)[0].ago == LIFE - Duration::from_secs(1));
         assert!(c.text("other", ONE, last).is_none(), "by its own phone only");
         assert!(c.list(t + LIFE).is_empty() && c.text("phone", ONE, t).is_none());
+    }
+
+    #[test]
+    fn b87_an_older_text_does_not_come_into_the_bar_after_copy() {
+        let (mut c, t) = (Clipboard::default(), Instant::now());
+        for n in 1..4 { c.put("phone", &number(n), &format!("in {n}"), t); }
+        c.put("other", &number(4), "theirs", t);
+        let bar = |c: &mut Clipboard, phone: &str| c.waiting(phone, t).map(|w| w.begins);
+        // An older one that was copied in the list takes nothing from the newest one.
+        c.taken("phone", &number(2));
+        assert_eq!((bar(&mut c, "phone").as_deref(), c.unseen("phone", t)), (Some("in 3"), 2));
+        c.taken("phone", &number(3));
+        assert_eq!((bar(&mut c, "phone"), bar(&mut c, "other").as_deref()), (None, Some("theirs")), "each device for itself");
+        assert_eq!((c.list(t).len(), c.unseen("phone", t)), (4, 1), "it is in the list, and the sign stays");
+        // What this PC sends changes nothing about it.
+        c.sent("other", &number(5), "mine", t);
+        assert_eq!(bar(&mut c, "other").as_deref(), Some("theirs"));
+        c.put("phone", &number(6), "the next one", t);
+        assert_eq!(bar(&mut c, "phone").as_deref(), Some("the next one"));
+        c.looked_at();
+        assert_eq!((bar(&mut c, "phone"), bar(&mut c, "other"), c.unseen("phone", t)), (None, None, 0));
+    }
+
+    /// Nobody asks for the list, and the text goes all the same. A later one has its own time.
+    #[test]
+    fn b87_after_its_hour_a_text_is_gone_without_a_question() {
+        let (kept, t) = (Kept::default(), Instant::now());
+        assert_eq!(kept.lock().next_end(t), None);
+        kept.lock().put("phone", ONE, "first", t);
+        kept.lock().sent("phone", TWO, "mine", t + Duration::from_secs(60));
+        assert_eq!(kept.lock().next_end(t + Duration::from_secs(61)), Some(LIFE - Duration::from_secs(61)));
+        for (after, next, held) in [(LIFE, Some(Duration::from_secs(60)), 1), (LIFE + Duration::from_secs(60), None, 0)] {
+            assert_eq!(kept.lock().next_end(t + after), next);
+            assert_eq!(kept.held(), held);
+        }
+        // The thread, with a shorter time.
+        kept.set_life(Duration::from_millis(400));
+        for round in 1..3 {
+            kept.lock().put("phone", &number(round), "text", Instant::now());
+            kept.watch();
+            kept.watch();
+            assert!(kept.held() == 1 && kept.lock().watched);
+            let until = Instant::now() + Duration::from_secs(10);
+            while kept.lock().watched && Instant::now() < until { std::thread::sleep(Duration::from_millis(20)); }
+            assert!(kept.held() == 0 && !kept.lock().watched, "round {round}");
+        }
     }
 
     #[test]

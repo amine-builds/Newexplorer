@@ -175,7 +175,12 @@ impl Home {
 
     /// The whole exchange: asked on the iPhone, allowed in the window, taken by the iPhone.
     fn let_in(&self, pairing: &str) -> (String, Id) {
-        let (grant, (private, public), number) = (self.trust(pairing), new_key(), "1".repeat(32));
+        self.sets_up(pairing, self.trust(pairing))
+    }
+
+    /// The same for a device that is trusted already.
+    fn sets_up(&self, pairing: &str, grant: String) -> (String, Id) {
+        let ((private, public), number) = (new_key(), "1".repeat(32));
         assert_eq!(self.step("POST", "/_nx/v1/away-key", &grant, &number, &public).1["state"], "waiting");
         self.away.answer(&self.phones, pairing, &number, true).unwrap();
         let (_, v) = self.step("GET", "/_nx/v1/away-key", &grant, &number, b"");
@@ -1001,7 +1006,7 @@ fn b87_the_switch_for_outside_is_for_one_device_and_never_more_than_at_home() {
     let go = |who: &(String, Id), method: &str, path: &str, more: &[(&str, &str)], body: &[u8]| h.outside(&who.1, method, path, &who.0, more, body).unwrap();
     let why = |a: &(u16, String, Vec<u8>)| a.1.lines().find_map(|l| l.strip_prefix("X-NX-Refusal: ").map(str::to_string)).unwrap_or_default();
     let level = |who| serde_json::from_slice::<Value>(&go(who, "GET", "/_nx/v1/caps", &[], b"").2).unwrap()["level"].as_str().unwrap().to_string();
-    let set = |places: Level, outside: bool| h.phones.change_rules(A, |r| { *r = Rules { outside, ..Rules::shared(places) }; Ok(()) }).unwrap();
+    let set = |places: Level, outside: bool| h.phones.change_rules(A, &h.root, |r| { *r = Rules { outside, ..Rules::shared(places) }; Ok(()) }).unwrap();
     let put = |name: &str| fs::write(h.root.join(name), b"hello").unwrap();
 
     // Off, as at first.
@@ -1036,6 +1041,32 @@ fn b87_the_switch_for_outside_is_for_one_device_and_never_more_than_at_home() {
     set(Level::All, false);
     assert_eq!(why(&ask(&mut line, "PUT", "/a.txt", &a.0, &[], b"two").unwrap()), "away");
     assert_eq!(fs::read(h.root.join("a.txt")).unwrap(), b"one");
+}
+
+/// Build 87: Away is turned off for a device and set up again, by the window and by the iPhone. What is there already is safe until somebody
+/// turns the switch on again.
+#[test]
+fn b87_away_that_is_set_up_again_changes_nothing_that_is_there() {
+    use crate::rules::{Level, Rules};
+    let mut h = Home::new("again");
+    let mut a = h.let_in(A);
+    h.open();
+    let go = |who: &(String, Id), method: &str, body: &[u8]| h.outside(&who.1, method, "/a.txt", &who.0, &[], body).unwrap().0;
+    for by_the_iphone in [false, true] {
+        h.phones.change_rules(A, &h.root, |r| { *r = Rules { outside: true, ..Rules::shared(Level::All) }; Ok(()) }).unwrap();
+        assert_eq!(go(&a, "PUT", b"new"), 204);
+        fs::write(h.root.join("a.txt"), b"hello").unwrap();
+        if by_the_iphone {
+            assert_eq!(h.step("DELETE", "/_nx/v1/away-key", &a.0, "", b"").0, 200);
+        } else {
+            h.phones.change_word("deny", A, "away").unwrap();
+        }
+        assert!(!h.gets_in(&a.1, &a.0));
+        a = h.sets_up(A, a.0);
+        assert!(h.gets_in(&a.1, &a.0));
+        for (method, body) in [("PUT", &b"new"[..]), ("DELETE", b"")] { assert_eq!(go(&a, method, body), 403, "{method} {by_the_iphone}"); }
+        assert_eq!(fs::read(h.root.join("a.txt")).unwrap(), b"hello");
+    }
 }
 
 /// The port is taken by another program: nothing opens, and the reason is said.

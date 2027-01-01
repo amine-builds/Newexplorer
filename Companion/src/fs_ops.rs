@@ -772,11 +772,13 @@ pub fn move_item_expecting(
     Ok(existed)
 }
 
+/// `stops`: asked when the copy is there, right before it gets its name. It hears whether that replaces a file.
 pub fn copy_item(
     canonical_root: &Path,
     src_logical: &str,
     dst_logical: &str,
     overwrite: bool,
+    stops: &dyn Fn(bool) -> Option<&'static str>,
 ) -> Result<bool, FsError> {
     let (src_norm, src_path) = resolve_jailed_path(canonical_root, src_logical)?;
     let (dst_norm, dst_path) = resolve_jailed_path(canonical_root, dst_logical)?;
@@ -803,7 +805,8 @@ pub fn copy_item(
         let _ = fs::remove_file(&staged);
         return Err(FsError::from(e));
     }
-    if let Err(e) = publish_file(&staged, &dst_path, existed && overwrite) {
+    let done = stops(existed).map_or(Ok(()), |why| Err(FsError::Forbidden(said(why))));
+    if let Err(e) = done.and_then(|()| publish_file(&staged, &dst_path, existed && overwrite)) {
         let _ = fs::remove_file(&staged);
         return Err(e);
     }
@@ -2142,6 +2145,25 @@ mod tests {
         upload(&|p| later(&OpenOptions::new().write(true).open(p).unwrap())).unwrap();
         assert_eq!(fs::read(root.join("a.bin")).unwrap(), b"new!");
         fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// Build 87: a WebDAV copy that may not end any more gets no name, nothing of it stays, and the file that was there is untouched.
+    #[test]
+    fn b87_a_copy_asks_once_more_before_it_gets_its_name() {
+        let dir = std::env::temp_dir().join(format!("nx-copyitem-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let root = fs::canonicalize(&dir).unwrap();
+        for (name, text) in [("a.txt", "new"), ("old.txt", "old")] { fs::write(root.join(name), text).unwrap(); }
+        for (to, replaces) in [("/old.txt", true), ("/free.txt", false)] {
+            let asked = std::cell::Cell::new(None);
+            let stops = |r: bool| { asked.set(Some((r, fs::read_dir(&root).unwrap().count()))); Some(NARROWED) };
+            assert!(matches!(copy_item(&root, "/a.txt", to, true, &stops), Err(FsError::Forbidden(m)) if &*m == NARROWED));
+            assert_eq!(asked.get(), Some((replaces, 3)), "{to}: the copy is there when it is asked");
+        }
+        assert_eq!((fs::read_dir(&root).unwrap().count(), fs::read(root.join("old.txt")).unwrap()), (2, b"old".to_vec()));
+        assert!(copy_item(&root, "/a.txt", "/old.txt", true, &|_| None).unwrap());
+        assert_eq!(fs::read(root.join("old.txt")).unwrap(), b"new");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Build 76 review (B76-03): an upload whose iPhone loses access publishes nothing, whether access

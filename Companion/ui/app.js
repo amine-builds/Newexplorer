@@ -2693,7 +2693,7 @@ function dvDraw() {
 }
 function trustRender(j) {
   DV.devs = j.devices || [];
-  for (const d of DV.devs) if (d.text && dvTaken.has(d.text.id)) { dvTake(d.pairing_id, d.text.id); d.text = null; }
+  for (const d of DV.devs) if (d.text && dvTaken.has(d.text.id)) { dvTake(d.pairing_id, d.text.id); d.text = null; d.new_texts--; }
   trustNote.hidden = !j.notice; trustNote.textContent = j.notice || "";
   const asks = DV.devs.filter(d => d.state === "pending");
   navs.find(n => n.dataset.nav === "devices").classList.toggle("navnew", asks.length > 0);
@@ -2797,11 +2797,28 @@ async function dvCopy(d, id) {
 /* Build 87: the last ten of each direction stay for one hour, only in the memory of the engine. The button at the bottom left opens the list on
    every page, and a bar on every page says that a new one has come. */
 const txBtn = $("#txBtn"), txBar = $("#txBar"), txScrim = $("#txScrim"), txList = $("#txList"), txTo = $("#txTo"), txText = $("#txText");
-const TX = { open: false, to: "", hidden: new Set(), bar: "", rows: "", who: "", item: null, from: null, hide: 0 };
+/* `to`, `name`: the device that the text in the field is for. `auto`: it was the only one, nobody tapped it. `begun`: something stands in the field.
+   `kept`: texts that were begun for other devices. `asked` and `shown` count the questions for the list, so that an older answer is known. */
+const TX = { open: false, to: "", name: "", auto: false, begun: false, kept: new Map(), hidden: new Set(), bar: "", rows: "", who: "", item: null, from: null, hide: 0, asked: 0, shown: 0, texts: [] };
+const TX_LIFE = 3600_000;
 txBtn.innerHTML = dvIcon("text");
 const txMay = d => d.state === "approved" && dvHere(d) && (d.allow || []).includes("clipboard");
-/* The only one is chosen already, and with several somebody chooses. One that has gone isn't replaced by another. */
-function txChosen(devs, to) { const can = devs.filter(txMay); return to ? can.find(d => d.pairing_id === to) || null : can.length === 1 ? can[0] : null; }
+/* For an empty field the only one is chosen already, and with several somebody chooses. One that has gone isn't replaced by another. */
+function txChosen(devs, to) { const can = devs.filter(txMay); return to ? can.find(d => d.pairing_id === to) || null : can.length === 1 && !TX.begun ? can[0] : null; }
+/* A text belongs to the device that stands there when its first letter is written, also when that one goes, when another one comes and after Close.
+   Only a tap gives it to another one. */
+function txMeant() {
+  const written = !!txText.value.trim();
+  if (!written && TX.auto) { TX.to = ""; TX.auto = false; }
+  if (written && !TX.begun && !TX.to) { const d = txChosen(DV.devs, ""); if (d) { TX.to = d.pairing_id; TX.name = dvName(d); TX.auto = true; } }
+  TX.begun = written;
+}
+/* Somebody has chosen this device. In an empty field the text comes back that was begun for it. */
+function txFor(pid) {
+  const d = DV.devs.find(x => x.pairing_id === pid), kept = TX.kept.get(pid);
+  TX.to = pid; TX.auto = false; TX.name = d ? dvName(d) : kept?.name || "";
+  if (kept && !TX.begun) { txText.value = kept.text; TX.begun = true; TX.kept.delete(pid); }
+}
 const txAgo = sec => sec < 60 ? "just now" : `${Math.floor(sec / 60)} min ago`;
 const txBegins = t => esc(t.begins) + (t.chars > t.begins.length ? "…" : "");
 function txRows(list) {
@@ -2810,51 +2827,75 @@ function txRows(list) {
 }
 function txWho(devs, to) {
   const can = devs.filter(txMay), one = txChosen(devs, to);
+  if (!can.length && to && TX.begun) return `For ${esc(TX.name || "another device")}, which can’t get it now.`;
   if (!can.length) return devs.some(d => d.state === "approved" && dvHere(d)) ? "To send a text, turn on “Text in both directions” on the page of the device in My devices." : "No device is here now.";
   if (can.length === 1 && one) return `To ${esc(dvName(one))}`;
-  return `<div class="awseg wide" role="group" aria-label="Send to">${can.map(d => `<button type="button" data-tx="to" data-pid="${esc(d.pairing_id)}" aria-pressed="${d === one}">${esc(dvName(d))}</button>`).join("")}</div>`;
+  // The text waits for its own device. The others are there to tap.
+  const waits = to && !one ? `<p class="dvp">For ${esc(TX.name || "another device")}, which can’t get it now.</p>` : "";
+  return waits + `<div class="awseg wide" role="group" aria-label="Send to">${can.map(d => `<button type="button" data-tx="to" data-pid="${esc(d.pairing_id)}" aria-pressed="${d === one}">${esc(dvName(d))}</button>`).join("")}</div>`;
 }
 function txBarHtml(d) {
   return `<div class="txgrow"><b>Text from ${esc(dvName(d))}</b><small>${txBegins(d.text)}</small></div><button type="button" class="btn blue sm" data-tx="copy" data-pid="${esc(d.pairing_id)}" data-id="${esc(d.text.id)}">Copy</button><button type="button" class="btn gray sm" data-tx="show">Show</button><button type="button" class="dvlink" data-tx="later" data-id="${esc(d.text.id)}" aria-label="Close">×</button>`;
 }
-/* After each answer of the engine about the devices. Only what has changed is drawn again. */
+/* After each answer of the engine about the devices. Only what has changed is drawn again. The bar shows only the newest text of a device. Its older
+   ones are in the list, and the sign stays while nobody has seen them. */
 function txDraw() {
-  const news = DV.devs.filter(d => d.text && !dvTaken.has(d.text.id)).sort((a, b) => a.text.ago - b.text.ago);
-  txBtn.classList.toggle("new", news.length > 0); txBtn.title = news.length ? "Texts, a new one has come" : "Texts"; txBtn.setAttribute("aria-label", txBtn.title);
+  const isNew = d => d.text && !dvTaken.has(d.text.id), news = DV.devs.filter(isNew).sort((a, b) => a.text.ago - b.text.ago);
+  const sign = DV.devs.some(d => isNew(d) || d.new_texts > (d.text ? 1 : 0));
+  txBtn.classList.toggle("new", sign); txBtn.title = sign ? "Texts, a new one has come" : "Texts"; txBtn.setAttribute("aria-label", txBtn.title);
   const d = TX.open ? null : news.find(x => !TX.hidden.has(x.text.id)), bar = d ? txBarHtml(d) : "";
   if (bar !== TX.bar) { TX.bar = bar; txBar.innerHTML = bar; txBar.hidden = !bar; }
   if (!TX.open) return;
+  txMeant();
   const who = txWho(DV.devs, TX.to);
   if (who !== TX.who) { TX.who = who; txTo.innerHTML = who; }
   txScrim.querySelector('[data-tx="send"]').disabled = !txChosen(DV.devs, TX.to);
   txLoad();
 }
-/* A list that stands behind another window hasn't been looked at. */
+/* A list that stands behind another window hasn't been looked at. An answer that is older than what stands there, than Clear or than Close is left
+   out. */
 async function txLoad() {
-  const seen = !document.hidden && document.hasFocus();
+  const seen = !document.hidden && document.hasFocus(), turn = ++TX.asked;
   try {
     const { texts } = seen ? await api("/_nx_ui/clipboard/seen", { method: "POST" }) : await api("/_nx_ui/clipboard/list");
-    txShow(texts);
+    if (turn > TX.shown) txShow(texts, turn);
   } catch (e) {}
 }
-function txShow(texts) {
-  const rows = txRows(texts || []); txScrim.querySelector('[data-tx="clear"]').disabled = !(texts || []).length;
+/* `turn`: without it everything that was asked until now is old. */
+function txShow(texts, turn = TX.asked) {
+  TX.shown = turn; TX.texts = (texts || []).map(t => ({ ...t, end: Date.now() + TX_LIFE - t.ago * 1000 })); txPut(txRows(TX.texts));
+}
+function txPut(rows) {
+  txScrim.querySelector('[data-tx="clear"]').disabled = !TX.texts.length;
   if (rows !== TX.rows) { TX.rows = rows; txList.innerHTML = rows; }
 }
+/* After its hour a text goes here too, also when the engine doesn't answer or this window is hidden and asks nothing. */
+function txOld() {
+  const now = Date.now(), left = TX.texts.filter(t => t.end > now);
+  if (left.length < TX.texts.length) { TX.texts = left; txPut(txRows(left)); }
+  const over = DV.devs.filter(d => d.text && (d.text.end ||= now + TX_LIFE - d.text.ago * 1000) <= now);
+  if (over.length) { over.forEach(d => { d.text = null; d.new_texts = 0; }); txDraw(); dvDraw(); }
+}
 function txOpen(pid = "", from = null) {
-  clearTimeout(TX.hide); TX.open = true; TX.to = pid; TX.from = from;
+  clearTimeout(TX.hide); TX.open = true; TX.from = from; txMeant();
+  // "Send text" on the page of another device begins a text of its own. The one that was begun waits for its device.
+  if (TX.begun && pid && TX.to && pid !== TX.to) { TX.kept.set(TX.to, { text: txText.value, name: TX.name }); txText.value = ""; TX.begun = false; }
+  if (pid) txFor(pid); else if (!TX.begun) txFor([...TX.kept.keys()].pop() || "");
+  if (!TX.rows) txPut(`<p class="dvp">One moment…</p>`);
   txScrim.hidden = false; requestAnimationFrame(() => txScrim.classList.add("on")); txDraw(); txText.focus();
 }
+/* Nothing of the list stays behind the closed page. The text that was begun does. */
 function txClose() {
-  TX.open = false; txScrim.classList.remove("on"); TX.hide = setTimeout(() => { txScrim.hidden = true; }, 220);
+  txMeant(); TX.open = false; TX.texts = []; TX.shown = TX.asked; txPut(""); txScrim.classList.remove("on"); TX.hide = setTimeout(() => { txScrim.hidden = true; }, 220);
   TX.from?.isConnected && TX.from.focus(); TX.from = null; trustLoad();
 }
 async function txPaste() {
   let text = ""; try { text = await navigator.clipboard.readText(); } catch (e) { txText.focus(); toast("warn", "Press Ctrl+V to paste"); return; }
   if (!text) { toast("warn", "There is no text to paste"); return; }
-  txText.setRangeText(text, txText.selectionStart, txText.selectionEnd, "end"); txText.focus();
+  txText.setRangeText(text, txText.selectionStart, txText.selectionEnd, "end"); txMeant(); txText.focus();
 }
 async function txSend() {
+  txMeant();
   const d = txChosen(DV.devs, TX.to), text = txText.value; if (!d) return; if (!text.trim()) { txText.focus(); return; }
   // The same text keeps its number until it has arrived, so a second try never shows it twice.
   if (!TX.item || TX.item.text !== text || TX.item.pid !== d.pairing_id) TX.item = { text, pid: d.pairing_id, id: [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, "0")).join("") };
@@ -2863,7 +2904,7 @@ async function txSend() {
     await api("/_nx_ui/clipboard/send", { method: "POST", json: { pairing_id: d.pairing_id, id: item.id, text } });
     if (TX.item === item) TX.item = null;
     // Only the text that has arrived goes. What was written meanwhile stays.
-    if (txText.value === text) txText.value = "";
+    if (txText.value === text) { txText.value = ""; txMeant(); }
     toast("ok", `Sent to ${dvName(d)}`);
   }
   catch (e) { fail(e, "Couldn't send the text"); }
@@ -2876,13 +2917,14 @@ async function txClick(e) {
   if (act === "copy") { await dvCopy({ pairing_id: pid }, id); return; }
   if (act === "show") { txOpen(); return; }
   if (act === "later") { TX.hidden.add(id); txDraw(); return; }
-  if (act === "to") { TX.to = pid; txDraw(); txText.focus(); return; }
+  if (act === "to") { txMeant(); txFor(pid); txDraw(); txText.focus(); return; }
   if (act === "close") { txClose(); return; }
   if (act === "paste") { txPaste(); return; }
   if (act === "send") { txSend(); return; }
   if (act === "clear") { try { txShow((await api("/_nx_ui/clipboard/clear", { method: "POST" })).texts); } catch (err) { fail(err, "Couldn't clear the texts"); } }
 }
 txBtn.addEventListener("click", () => txOpen("", txBtn));
+txText.addEventListener("input", txMeant);
 for (const box of [txBar, txScrim]) box.addEventListener("click", txClick);
 // No key in this window reaches the page behind it.
 txScrim.addEventListener("keydown", e => { e.stopPropagation(); if (e.key === "Escape") txClose(); if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && e.target === txText) { e.preventDefault(); txSend(); } });
@@ -2987,7 +3029,7 @@ homePins.addEventListener("contextmenu", e => {
 });
 function dvModel(d) { const os = d.last && d.last.os; return [d.title, os ? (d.system === "ios" ? "iOS " : "") + os : ""].filter(Boolean).join(" · "); }
 
-setInterval(() => { if (!document.hidden) { trustLoad(); dvAsk(); } }, 3000);
+setInterval(() => { txOld(); if (!document.hidden) { trustLoad(); dvAsk(); } }, 3000);
 onShow.devices = () => { trustLoad(); dvDraw(); dvAsk(); };
 onShow.home = () => { trustLoad(); dvAsk(); homeLook(); };
 addEventListener("focus", homeLook);

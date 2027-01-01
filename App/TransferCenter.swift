@@ -1281,8 +1281,8 @@ struct TransferBar: View {
 // question comes when the page is closed. The same goes for a menu, another question, and an app that isn't in front. Only a
 // question that was on the screen counts as Stop when it is closed. A question that goes away together with its viewer isn't
 // Stop: the main screen asks it again.
-// Build 87: it is a small page now (NameQuestion), because a question of iOS can't hold a switch. The one of Build 86, whether a
-// copy goes on from outside, is a question of iOS as before.
+// Build 87: it is a small page now (NameQuestion, opened by NamePage), because a question of iOS can't hold a switch. The one of Build 86,
+// whether a copy goes on from outside, is a question of iOS as before.
 struct ConflictQuestion: ViewModifier {
     static let title = "Name already exists", keepBoth = "Keep both"
     @ObservedObject var center: TransferCenter
@@ -1290,13 +1290,15 @@ struct ConflictQuestion: ViewModifier {
     /// The viewer of this bar is closing. Its bar asks nothing any more.
     @Binding var leaving: Bool
     @State private var place = QuestionPlace()
-    /// The question that iOS shows now or is asked to show.
+    /// The page with "Name already exists".
+    @State private var names = NamePage()
+    /// The question about outside that iOS shows now or is asked to show.
     @State private var open: UUID?
     /// That question really was on the screen.
     @State private var seen = false
     private var isItsTurn: Bool { inViewer == (center.viewers > 0) }
-    private func asking(away: Bool) -> Binding<Bool> {
-        Binding(get: { center.asking && open != nil && open == center.prompt?.id && (center.prompt?.away != nil) == away && isItsTurn },
+    private var askingAboutOutside: Binding<Bool> {
+        Binding(get: { center.asking && open != nil && open == center.prompt?.id && center.prompt?.away != nil && isItsTurn },
                 set: { shown in
                     guard !shown, let id = open, id == center.prompt?.id else { return }
                     open = nil
@@ -1307,42 +1309,37 @@ struct ConflictQuestion: ViewModifier {
                     if QuestionTurn.stops(seen: wasSeen, active: QuestionPlace.isAppActive) { center.asking = false }
                 })
     }
-    /// The page with the question keeps its words while it closes.
-    private var page: Binding<TransferCenter.Prompt?> {
-        let isAsked = asking(away: false)
-        return Binding(get: { isAsked.wrappedValue ? center.prompt : nil }, set: { if $0 == nil { isAsked.wrappedValue = false } })
-    }
     /// Asks as soon as nothing lies over the bar, and looks after the question until it is answered.
     @MainActor private func askUntilAnswered() async {
-        guard let id = center.prompt?.id else { return }
+        guard let prompt = center.prompt else { return }
+        let id = prompt.id, isName = prompt.away == nil
         var turn = QuestionTurn()
         while !Task.isCancelled, center.prompt?.id == id, center.asking {
             // A question that is open when the viewer begins to close goes away with it.
-            let step = leaving ? .wait : turn.next(open: open == id, over: place.over, isItsTurn: isItsTurn, active: QuestionPlace.isAppActive)
+            let step = leaving ? .wait : turn.next(open: isName ? names.isOpen(id) : open == id, over: place.over, isItsTurn: isItsTurn,
+                                                   active: QuestionPlace.isAppActive)
             switch step {
             case .wait: break
+            case .ask where isName: if let below = place.page { names.open(prompt, of: center, over: below) }
             case .ask: seen = false; open = id
             case .seen: if !seen { seen = true }
-            case .askAgain: open = nil
+            case .askAgain: open = nil; names.close(id)
             }
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
+        // Answered, or this bar has gone.
+        names.close(id)
     }
     func body(content: Content) -> some View {
         content
         .background { QuestionPlace.Marker(place: place).accessibilityHidden(true).allowsHitTesting(false) }
         .task(id: center.prompt?.id) { await askUntilAnswered() }
-        .sheet(item: page) { prompt in
-            NameQuestion(prompt: prompt) { choice, forAll in
-                // A second tap while the page closes doesn't answer the next question.
-                if center.prompt?.id == prompt.id { center.choose(choice, forAll: forAll) }
-            }
-            .accentOnEveryPage()
-        }
+        // The viewer closes as if no question lay over it, and the main screen asks then.
+        .onChange(of: leaving) { _, leaving in if leaving { names.close(nil, animated: false) } }
         .accentOnEveryPage()
         .confirmationDialog(
             center.promptTitle,
-            isPresented: asking(away: true),
+            isPresented: askingAboutOutside,
             titleVisibility: .visible, presenting: center.prompt
         ) { _ in
             Button(AwayWords.goOn) { center.goOnFromOutside(true) }
@@ -1354,13 +1351,68 @@ struct ConflictQuestion: ViewModifier {
     }
 }
 
+/// Opens and closes the page "Name already exists". UIKit does it, as for the sheets in the viewer, and not a `.sheet` of SwiftUI: when another page
+/// or an alert opened in the same moment, that one didn't come any more, however often it was asked for (seen on an iPhone, not why). With UIKit it
+/// can be seen whether the page is there, and a try that came to nothing leaves nothing behind.
+@MainActor final class NamePage: NSObject, UISheetPresentationControllerDelegate {
+    private var page: UIViewController?
+    /// The question that it is about, and when it was opened.
+    private var id: UUID?, since: TimeInterval = 0
+    private var height: CGFloat = 400
+    private var closedByHand: () -> Void = {}
+
+    /// The page with this question lies over the bar, or is just opening or closing there.
+    func isOpen(_ id: UUID) -> Bool { id == self.id && page?.presentingViewController != nil }
+
+    /// Nothing happens while something else is there. UIKit may need a moment, so the next try comes half a second later at the earliest.
+    func open(_ prompt: TransferCenter.Prompt, of center: TransferCenter, over below: UIViewController) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard below.presentedViewController == nil, page == nil || now - since >= 0.5 else { return }
+        let question = NameQuestion(prompt: prompt, answer: { [weak self, weak center] choice, forAll in
+            // A second tap while the page closes doesn't answer the next question.
+            guard let center, center.prompt?.id == prompt.id else { return }
+            center.choose(choice, forAll: forAll)
+            self?.close(prompt.id)
+        }, isHigh: { [weak self] in self?.fits($0) })
+        let page = UIHostingController(rootView: question.solidInTheDark().accentOnEveryPage())
+        page.modalPresentationStyle = .pageSheet
+        if let sheet = page.sheetPresentationController {
+            sheet.detents = [.custom { [weak self] _ in self?.height }]
+            sheet.prefersGrabberVisible = true
+            sheet.delegate = self
+        }
+        // Pulled down, or a tap beside it. Only the person can do that, so it is Stop. When the app closes the page, this isn't called.
+        closedByHand = { [weak center] in if let center, center.prompt?.id == prompt.id { center.asking = false } }
+        (self.page, id, since) = (page, prompt.id, now)
+        below.present(page, animated: true)
+    }
+    private func fits(_ height: CGFloat) {
+        guard height > 0, height != self.height else { return }
+        self.height = height
+        guard let sheet = page?.sheetPresentationController else { return }
+        sheet.animateChanges { sheet.invalidateDetents() }
+    }
+    /// Only this question: the next one may be open already. Nil: any. When the page under it is just closing, it goes with that one.
+    func close(_ id: UUID?, animated: Bool = true) {
+        guard let page, id == nil || id == self.id else { return }
+        if let below = page.presentingViewController, !page.isBeingDismissed, !below.isBeingDismissed { below.dismiss(animated: animated) }
+        (self.page, self.id) = (nil, nil)
+    }
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        guard presentationController.presentedViewController === page else { return }
+        (page, id) = (nil, nil)
+        closedByHand()
+    }
+}
+
 /// Build 87: the question "Name already exists": size and date of both, the choices, one switch for all that come after, and Stop.
 /// The switch is off each time it asks. To pull the page down, or a tap beside it, is Stop, as before.
 struct NameQuestion: View {
     let prompt: TransferCenter.Prompt
     let answer: (ConflictChoice, Bool) -> Void
+    /// The page is as high as its words.
+    var isHigh: (CGFloat) -> Void = { _ in }
     @State private var forAll = false
-    @State private var height: CGFloat = 400
 
     static func words(_ prompt: TransferCenter.Prompt) -> String {
         "“\(prompt.name)” already exists in \(prompt.place). \(prompt.note ?? "Replace overwrites it.") Keep both adds a number to the new copy."
@@ -1393,12 +1445,10 @@ struct NameQuestion: View {
             .padding(20)
             .padding(.top, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { isHigh($0) }
         }
         .scrollBounceBehavior(.basedOnSize)
         .background { QuestionPlace.Own().accessibilityHidden(true).allowsHitTesting(false) }
-        .presentationDetents([.height(height)])
-        .presentationDragIndicator(.visible)
     }
 
     @ViewBuilder private var choices: some View {
@@ -1425,9 +1475,12 @@ struct NameQuestion: View {
 /// What the bar does with "Name already exists". It looks every 0.1 seconds until the question is answered.
 struct QuestionTurn {
     enum Step { case wait, ask, seen, askAgain }
-    /// So often the same question is asked again when the bar doesn't recognise it. Then it stays open and counts as seen.
+    /// So often the same question is asked again when something lies there that the bar doesn't recognise. Then that stays open and counts as seen.
     /// Otherwise an iOS that shows it in an unknown form would see it close and open without end.
     static let limit = 3
+    /// So many looks nothing may be over the bar before it is asked again. Later more: if iOS shows it where the bar can't see it, there is time to
+    /// answer. But it is asked again without end, because a copy never waits without a question.
+    static let missingAtFirst = 10, missingLater = 50
     /// How often in a row nothing was over the bar although the question should be there.
     private var missing = 0
     /// How often the question was asked again since it was recognised.
@@ -1445,10 +1498,14 @@ struct QuestionTurn {
             return .seen
         // Build 87: a page that is just opening. In a moment it says whether it is the question.
         case .opening: return .wait
-        // iOS may need a moment to show it, but not a second.
-        case .nothing where missing < 10: return .wait
-        // It didn't come, or something else came first, so iOS didn't show the question.
-        case .nothing, .other:
+        // iOS may need a moment to show it, but not a second. It didn't come, so nobody has seen it.
+        case .nothing:
+            guard missing >= (again < Self.limit ? Self.missingAtFirst : Self.missingLater) else { return .wait }
+            again += 1
+            missing = 0
+            return .askAgain
+        // Something else came first, so iOS didn't show the question.
+        case .other:
             guard again < Self.limit else { return .seen }
             again += 1
             return .askAgain
@@ -1481,6 +1538,8 @@ struct QuestionTurn {
         guard let own = pages.lastIndex(where: { page in page.viewIfLoaded.map { view.isDescendant(of: $0) } ?? false }) else { return nil }
         return (pages, own)
     }
+    /// The page with the view. A question opens over this one.
+    var page: UIViewController? { place.map { $0.pages[$0.own] } }
     /// The page with the view is just closing, or it is gone.
     var isClosing: Bool {
         guard let (pages, own) = place else { return true }

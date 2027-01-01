@@ -2133,10 +2133,10 @@ fn rules_route(action: &str, pairing: &str, v: &serde_json::Value, cfg: &UsbBrid
     let shared = cfg.shared_root.read().unwrap().clone();
     match (action, level) {
         // Without a folder it is the shared one.
-        ("place-add", Some(level)) => cfg.phone_tunnels.change_rules(pairing, |r| r.add(v["folder"].as_str().map(std::path::Path::new), level, &shared)).map_err(|e| e.words()),
-        ("place-level", Some(level)) => cfg.phone_tunnels.change_rules(pairing, |r| { r.set_level(place, level); Ok(()) }).map_err(|e| e.words()),
-        ("place-remove", _) => cfg.phone_tunnels.change_rules(pairing, |r| { r.remove(place); Ok(()) }).map_err(|e| e.words()),
-        ("outside", _) if v["on"].is_boolean() => cfg.phone_tunnels.change_rules(pairing, |r| { r.outside = v["on"] == true; Ok(()) }).map_err(|e| e.words()),
+        ("place-add", Some(level)) => cfg.phone_tunnels.change_rules(pairing, &shared, |r| r.add(v["folder"].as_str().map(std::path::Path::new), level, &shared)).map_err(|e| e.words()),
+        ("place-level", Some(level)) => cfg.phone_tunnels.change_rules(pairing, &shared, |r| { r.set_level(place, level); Ok(()) }).map_err(|e| e.words()),
+        ("place-remove", _) => cfg.phone_tunnels.change_rules(pairing, &shared, |r| { r.remove(place); Ok(()) }).map_err(|e| e.words()),
+        ("outside", _) if v["on"].is_boolean() => cfg.phone_tunnels.change_rules(pairing, &shared, |r| { r.outside = v["on"] == true; Ok(()) }).map_err(|e| e.words()),
         _ => Err(ODD),
     }
 }
@@ -2163,6 +2163,7 @@ fn trust_list_json(ui: &UiSession, cfg: &UsbBridgeConfig, status: &Arc<RwLock<Us
                 "cable": cable,
                 "wifi": wifi,
                 "text": Some(d).filter(|d| d.may(crate::trust::Word::Clipboard)).and_then(|d| cfg.phone_tunnels.text_waiting(&d.phone_id)).map(|t| serde_json::json!({ "id": t.id, "begins": t.begins, "chars": t.chars, "ago": t.ago.as_secs() })),
+                "new_texts": if d.may(crate::trust::Word::Clipboard) { cfg.phone_tunnels.texts_unseen(&d.phone_id) } else { 0 },
                 // Build 76 review (B76-17): told apart from another device with the same name.
                 "short_id": crate::trust::short_id(&d.phone_id),
                 "state": d.state.word(),
@@ -7446,8 +7447,14 @@ mod tests {
         assert!(ask("GET", "/_nx_ui/trust", none.clone()).1["devices"][0]["text"].is_null());
         assert_eq!(ask("POST", "/_nx_ui/clipboard/copy", item.clone()).1["text"].as_str(), Some(text), "it can be copied again");
         assert!(cfg.phone_tunnels.text_from_phone(pair, &grant, "eeeeeeeeeeeeeeee", text));
+        // Build 87: two that nobody has seen. After Copy of the newest one the older one doesn't come into the bar, and the sign stays.
+        assert!(cfg.phone_tunnels.text_from_phone(pair, &grant, "ffffffffffffffff", "the newest"));
+        let device = || ask("GET", "/_nx_ui/trust", none.clone()).1["devices"][0].clone();
+        assert_eq!((device()["text"]["begins"].as_str(), device()["new_texts"].as_u64()), (Some("the newest"), Some(2)));
+        assert_eq!(ask("POST", "/_nx_ui/clipboard/taken", serde_json::json!({ "pairing_id": pair, "id": "ffffffffffffffff" })).0, 200);
+        assert_eq!((device()["text"].is_null(), device()["new_texts"].as_u64()), (true, Some(1)));
         assert_eq!(list("POST", "/_nx_ui/clipboard/seen").iter().filter(|t| t.2).count(), 0, "the window has shown them");
-        assert_eq!(list("GET", "/_nx_ui/clipboard/list").len(), 3);
+        assert_eq!(list("GET", "/_nx_ui/clipboard/list").len(), 4);
         assert_eq!(list("POST", "/_nx_ui/clipboard/clear"), []);
         assert_eq!(ask("POST", "/_nx_ui/clipboard/copy", item).0, 410);
         assert_eq!(ask("GET", "/_nx_ui/status", none.clone()).1["show_texts"].as_bool(), Some(false));

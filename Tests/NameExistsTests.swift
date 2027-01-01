@@ -126,22 +126,27 @@ final class NameExistsTests: XCTestCase {
         XCTAssertEqual(next(true, .nothing), .askAgain)
 
         // An iOS that shows the question in a form that the app doesn't know: asked again three times, then it stays open and
-        // counts as seen, whatever lies over the bar.
-        func isAskedAgain(_ over: QuestionPlace.Over, _ name: String) {
+        // counts as seen. Build 87: not when nothing lies over the bar. Then nobody has seen it, and it is asked again without end, later every
+        // 5 seconds.
+        func isAskedAgain(_ over: QuestionPlace.Over, _ name: String, after looks: Int = 10) {
             XCTAssertEqual(next(false, .nothing), .ask, name)
-            if over == .nothing { for _ in 1..<10 { XCTAssertEqual(next(true, over), .wait, name) } }
+            if over == .nothing { for _ in 1..<looks { XCTAssertEqual(next(true, over), .wait, name) } }
             XCTAssertEqual(next(true, over), .askAgain, name)
         }
         func staysOpen(_ over: QuestionPlace.Over, _ name: String) {
+            if over == .nothing { return (1...20).forEach { isAskedAgain(over, name + ", time \($0) later", after: 50) } }
             XCTAssertEqual(next(false, .nothing), .ask, name)
-            if over == .nothing { for _ in 1..<10 { XCTAssertEqual(next(true, over), .wait, name) } }
             for _ in 0..<50 { XCTAssertEqual(next(true, over), .seen, name) }
         }
         for over in [QuestionPlace.Over.other, .nothing] {
             turn = QuestionTurn()
             for time in 1...3 { isAskedAgain(over, "\(over), time \(time)") }
             staysOpen(over, "\(over)")
-            XCTAssertEqual(next(true, over == .other ? .nothing : .other), over == .other ? .wait : .seen)
+            // What lay there unrecognised has gone: that wasn't the question, or it is over. It is asked again.
+            if over == .other {
+                for _ in 1..<50 { XCTAssertEqual(next(true, .nothing), .wait) }
+                XCTAssertEqual(next(true, .nothing), .askAgain)
+            }
             // Recognised in between: the count starts anew.
             XCTAssertEqual(next(true, .question), .seen)
             for time in 1...3 { isAskedAgain(over, "\(over) after it was recognised, time \(time)") }
@@ -181,6 +186,37 @@ final class NameExistsTests: XCTestCase {
         let other = UIHostingController(rootView: Text("Name already exists"))
         other.loadViewIfNeeded()
         XCTAssertFalse(QuestionPlace.isTheQuestion(other))
+    }
+
+    /// Build 87: while something else is there the page doesn't open, and that doesn't stand in the way of the next try. When the app closes it,
+    /// nobody has pressed Stop.
+    @MainActor func testB87ThePageOpensAfterATryThatWasRefused() async throws {
+        let copy = try CopyInAWindow()
+        defer { copy.close() }
+        let root = try XCTUnwrap(copy.pages.first), names = NamePage(), center = TransferCenter()
+        for animated in [false, true] {
+            let other = UIViewController()
+            other.modalPresentationStyle = .overFullScreen
+            root.present(other, animated: animated)
+            let prompt = TransferCenter.Prompt(name: "a", place: "B", more: true), next = TransferCenter.Prompt(name: "b", place: "B", more: true)
+            for _ in 0..<5 { names.open(prompt, of: center, over: root) }
+            XCTAssertFalse(names.isOpen(prompt.id))
+            XCTAssertTrue(root.presentedViewController === other)
+            try await copy.wait("the other one is open") { !other.isBeingPresented }
+            root.dismiss(animated: animated)
+            try await copy.wait("the other one is closed") { copy.pages.count == 1 }
+            names.open(prompt, of: center, over: root)
+            let page = try await copy.waitForTheQuestion("after the other one")
+            XCTAssertTrue(names.isOpen(prompt.id) && !names.isOpen(next.id))
+            // Neither opened twice nor closed by another question.
+            names.open(next, of: center, over: root)
+            names.close(next.id)
+            try await Task.sleep(nanoseconds: 300_000_000)
+            XCTAssertTrue(copy.pages.last === page && !page.isBeingDismissed && names.isOpen(prompt.id))
+            names.close(prompt.id)
+            XCTAssertFalse(names.isOpen(prompt.id))
+            try await copy.wait("it is closed") { copy.pages.count == 1 }
+        }
     }
 
     /// Another question opens in the same moment, 0 to 200 ms after the transfer began to ask, and closes half a second later.

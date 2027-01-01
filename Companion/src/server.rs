@@ -322,6 +322,9 @@ impl ServerConfig {
     /// The shared folder of this PC, whatever the place of the request is.
     fn shared_root(&self) -> PathBuf { self.shared.as_ref().unwrap_or(&self.root).read().unwrap().clone() }
 
+    /// Build 85: what the page of this PC shows. The drive that is marked is the one of the shared folder, whatever place the request names.
+    fn this_pc(&self) -> crate::device::Read { crate::device::this_pc(&self.shared_root()) }
+
     /// The Fast Companion features this server offers, as advertised in OPTIONS and `/caps`.
     pub fn feature_list(&self) -> Vec<&'static str> {
         let mut features = vec![
@@ -1240,6 +1243,10 @@ fn only_adds(head: &HttpRequestHead, config: &ServerConfig) -> bool {
                 && !replaces(config, &to, head.header("overwrite").is_none_or(|v| !v.trim().eq_ignore_ascii_case("F")), head.header("x-nx-dest-revision"))
         }
         "PUT" => !replaces(config, &head.path, true, None),
+        // Only another WebDAV program asks for this one. The app's own copies inside this PC have a request of their own.
+        "COPY" => head.header("destination").is_none_or(|to| {
+            !replaces(config, &extract_destination_path(to), head.header("overwrite").is_none_or(|v| !v.trim().eq_ignore_ascii_case("F")), None)
+        }),
         _ => true,
     }
 }
@@ -1479,7 +1486,7 @@ fn dispatch_request(
             let res = if head.method == "MOVE" {
                 move_item_expecting(&config.current_root(), &head.path, &dest_path, overwrite, dest_revision)
             } else {
-                copy_item(&config.current_root(), &head.path, &dest_path, overwrite)
+                copy_item(&config.current_root(), &head.path, &dest_path, overwrite, &|replaces| config.why_not(if replaces { Level::All } else { Level::Add }))
             };
             match res {
                 Ok(existed) => {
@@ -1572,7 +1579,7 @@ fn handle_fast_api(
             Gate::Grant { pairing_id, .. } => config.away.for_phone(config.words(&config.gate).contains(&Word::Away), config.phone_tunnels.has_away_key(pairing_id)),
             _ => None,
         };
-        let body = crate::device::answer(&crate::device::this_pc(&config.current_root()), &config.hostname,
+        let body = crate::device::answer(&config.this_pc(), &config.hostname,
             crate::device::link(config.road, local), crate::self_update::build_name(), away);
         write_simple_response(writer, 200, "OK", "application/json; charset=utf-8", body.to_string().as_bytes(), keep_alive, &[("Cache-Control", "no-store")])?;
         return Ok((keep_alive, 0));
@@ -5221,7 +5228,7 @@ mod tests {
     const PAIR_A: &str = "pair-a-000000000000000000000001";
 
     /// Build 87: the folders of this device and what it may do in each.
-    fn set_rules(tunnels: &SharedPhoneTunnels, pairing: &str, rules: Rules) { tunnels.change_rules(pairing, |r| { *r = rules.clone(); Ok(()) }).unwrap(); }
+    fn set_rules(tunnels: &SharedPhoneTunnels, pairing: &str, rules: Rules) { tunnels.change_rules(pairing, Path::new("/"), |r| { *r = rules.clone(); Ok(()) }).unwrap(); }
 
     fn refusal(headers: &str) -> String { headers.lines().find_map(|l| l.strip_prefix("X-NX-Refusal: ")).unwrap_or("").to_string() }
 
@@ -5277,6 +5284,8 @@ mod tests {
             (Level::All, 204, ("move over a file", "MOVE", "/a.txt", vec![("Destination", "/b.txt"), ("Overwrite", "T")], vec![])),
             (Level::All, 201, ("pieces over a file", "POST", "/_nx/v1/upload/init", vec![], br#"{"path":"/a.txt","size":6,"overwrite":true}"#.to_vec())),
             (Level::All, 202, ("a copy over a file", "POST", "/_nx/v1/copy", vec![], copy("/b.txt", true).into_bytes())),
+            (Level::Add, 201, ("a WebDAV copy", "COPY", "/a.txt", vec![("Destination", "/c.txt")], vec![])),
+            (Level::All, 204, ("a WebDAV copy over a file", "COPY", "/a.txt", vec![("Destination", "/b.txt"), ("Overwrite", "T")], vec![])),
         ];
         for level in [Level::Look, Level::Add, Level::All] {
             set_rules(&tunnels, PAIR_A, Rules::shared(level));
@@ -5319,6 +5328,45 @@ mod tests {
         let _ = (fs::remove_dir_all(&dir), fs::remove_dir_all(&tls_dir));
     }
 
+    /// Build 87: a text of each direction goes after its time, and nobody asked the engine for anything meanwhile.
+    #[test]
+    fn b87_the_engine_lets_a_text_go_by_itself() {
+        let (dir, addr, shutdown, tunnels, _switch, _fp, tls_dir) = start_gated_server(false);
+        let grant = pair_and_approve(addr, &tunnels, "PHONE-A", &"a".repeat(43), PAIR_A);
+        tunnels.change_word("allow", PAIR_A, Word::Clipboard.word()).unwrap();
+        tunnels.texts_kept().set_life(Duration::from_millis(500));
+        let bearer = format!("Bearer {grant}");
+        for from_the_phone in [true, false] {
+            if from_the_phone {
+                assert_eq!(raw_request(addr, "POST", "/_nx/v1/clipboard", &[("Authorization", bearer.as_str()), ("X-NX-Item", "0123456789abcdef")], b"hello").0, 200);
+            } else {
+                tunnels.text_to_phone(PAIR_A, "fedcba9876543210", "hello");
+            }
+            assert_eq!(tunnels.texts_kept().held(), 1, "{from_the_phone}");
+            let until = Instant::now() + Duration::from_secs(10);
+            while tunnels.texts_kept().held() > 0 && Instant::now() < until { thread::sleep(Duration::from_millis(20)); }
+            assert_eq!(tunnels.texts_kept().held(), 0, "{from_the_phone}");
+        }
+        drop(shutdown);
+        let _ = (fs::remove_dir_all(&dir), fs::remove_dir_all(&tls_dir));
+    }
+
+    /// Build 87: the page of this PC marks the drive of the shared folder, also when the request names another place.
+    #[test]
+    fn b87_the_marked_drive_is_the_one_of_the_shared_folder() {
+        let folder = |p: &str| Arc::new(RwLock::new(PathBuf::from(p)));
+        let config = ServerConfig {
+            phone_transfers: Default::default(), root: folder(r"C:\Plans"), shared: Some(folder(r"D:\Shared")), hostname: "test-pc".to_string(),
+            auth: AuthMode::Token("LANPASS".to_string()), fast_extensions: true, max_streams: 4, lan_enabled: Arc::new(AtomicBool::new(true)), thumbnails: false,
+            self_update: None, tls: None, phone_tunnels: Default::default(), away: Default::default(), peer_id: String::new(), previews: None,
+            shared_password: Arc::new(AtomicBool::new(false)), gate: Gate::Open, cable: None, road: Road::default(), visit: None, reach: Default::default(),
+        };
+        assert_eq!(config.this_pc().shared_drive, Some('D'));
+        // A device without a place has no folder at all.
+        let config = ServerConfig { root: folder(""), ..config };
+        assert_eq!(config.this_pc().shared_drive, Some('D'));
+    }
+
     /// Build 87: two places with different levels, and every way out of one.
     #[test]
     fn b87_no_way_leads_out_of_a_place() {
@@ -5338,7 +5386,7 @@ mod tests {
             all.extend_from_slice(more);
             raw_request(addr, method, path, &all, body)
         };
-        tunnels.change_rules(PAIR_A, |r| r.add(Some(&plans), Level::Look, &dir)).unwrap();
+        tunnels.change_rules(PAIR_A, &dir, |r| r.add(Some(&plans), Level::Look, &dir)).unwrap();
         let caps: serde_json::Value = serde_json::from_slice(&go(None, "GET", "/_nx/v1/caps", &[], b"").2).unwrap();
         let id = caps["places"][1]["id"].as_str().unwrap().to_string();
         assert_eq!((&caps["places"][1]["name"], &caps["places"][1]["level"]), (&serde_json::json!("Plans"), &serde_json::json!("look")));
@@ -5403,7 +5451,7 @@ mod tests {
         assert!(!plans.exists());
         assert_eq!(go(None, "GET", "/shared.txt", &[], b"").0, 200);
         // It is taken away in the window.
-        tunnels.change_rules(PAIR_A, |r| { r.remove(&id); Ok(()) }).unwrap();
+        tunnels.change_rules(PAIR_A, &dir, |r| { r.remove(&id); Ok(()) }).unwrap();
         fs::rename(base.join("away"), &plans).unwrap();
         assert_eq!(refusal(&go(plan, "GET", "/plan.txt", &[], b"").1), "place-closed");
 
@@ -5430,12 +5478,12 @@ mod tests {
         fs::create_dir_all(long.join("inside")).unwrap();
         fs::write(long.join("Long name of a file.txt"), b"hello").unwrap();
         let grant = pair_and_approve(addr, &tunnels, "PHONE-A", &"a".repeat(43), PAIR_A);
-        tunnels.change_rules(PAIR_A, |r| r.add(Some(&long), Level::Add, &dir)).unwrap();
+        tunnels.change_rules(PAIR_A, &dir, |r| r.add(Some(&long), Level::Add, &dir)).unwrap();
         let other_case = PathBuf::from(long.to_string_lossy().to_uppercase());
         let brief = short(&long);
         // A drive can be set up without short names. Then this is the long one once more.
         for again in [&brief, &other_case, &brief.join("inside"), &other_case.join("INSIDE")] {
-            assert!(tunnels.change_rules(PAIR_A, |r| r.add(Some(again), Level::All, &dir)).is_err(), "{}", again.display());
+            assert!(tunnels.change_rules(PAIR_A, &dir, |r| r.add(Some(again), Level::All, &dir)).is_err(), "{}", again.display());
         }
         let bearer = format!("Bearer {grant}");
         let id = tunnels.trusted_devices().0[0].rules.places[1].id();
@@ -5449,7 +5497,7 @@ mod tests {
         for d in [&dir, &base, &tls_dir] { let _ = fs::remove_dir_all(d); }
     }
 
-    fn set_level(tunnels: &SharedPhoneTunnels, place: &str, level: Level) { tunnels.change_rules(PAIR_A, |r| { r.set_level(place, level); Ok(()) }).unwrap(); }
+    fn set_level(tunnels: &SharedPhoneTunnels, place: &str, level: Level) { tunnels.change_rules(PAIR_A, Path::new("/"), |r| { r.set_level(place, level); Ok(()) }).unwrap(); }
 
     /// Build 87: a level that goes down counts at once, also for what runs already: pieces of an upload, a copy inside the PC, a file on its way
     /// to the device. What was there stays.
@@ -5490,7 +5538,7 @@ mod tests {
         s.write_all(format!("GET /big.bin HTTP/1.1\r\nHost: x\r\nAuthorization: {bearer}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
         let (mut piece, mut got) = (vec![0u8; 256 * 1024], 0);
         while got < 1024 * 1024 { got += s.read(&mut piece).unwrap(); }
-        tunnels.change_rules(PAIR_A, |r| { r.remove(crate::rules::SHARED); Ok(()) }).unwrap();
+        tunnels.change_rules(PAIR_A, &dir, |r| { r.remove(crate::rules::SHARED); Ok(()) }).unwrap();
         loop { match s.read(&mut piece) { Ok(0) | Err(_) => break, Ok(n) => got += n } }
         assert!(got < size, "{got}");
         let closed = go("GET", "/a.txt", b"");
@@ -5499,6 +5547,40 @@ mod tests {
         let caps: serde_json::Value = serde_json::from_slice(&go("GET", "/_nx/v1/caps", b"").2).unwrap();
         assert_eq!((&caps["places"], &caps["level"]), (&serde_json::json!([]), &serde_json::json!("nothing")));
 
+        drop(shutdown);
+        let _ = (fs::remove_dir_all(&dir), fs::remove_dir_all(&tls_dir));
+    }
+
+    /// Build 87: the same for a WebDAV copy inside the PC. Windows copies in one go, so it is asked at the end: nothing is replaced any more.
+    #[test]
+    fn b87_a_webdav_copy_replaces_nothing_when_the_rule_gets_narrower() {
+        let (dir, addr, shutdown, tunnels, _switch, _fp, tls_dir) = start_gated_server(false);
+        let grant = pair_and_approve(addr, &tunnels, "PHONE-A", &"a".repeat(43), PAIR_A);
+        fs::write(dir.join("big.bin"), vec![5u8; 64 * 1024 * 1024]).unwrap();
+        // The disk can be faster than the change of the rule. So it is tried until the change came in the middle of a copy.
+        let stopped = (0..20).any(|_| {
+            set_rules(&tunnels, PAIR_A, Rules::shared(Level::All));
+            fs::write(dir.join("old.bin"), b"old").unwrap();
+            let (done, hear) = (Arc::new(AtomicBool::new(false)), grant.clone());
+            let ends = done.clone();
+            let copy = thread::spawn(move || {
+                let bearer = format!("Bearer {hear}");
+                let out = raw_request(addr, "COPY", "/big.bin", &[("Authorization", bearer.as_str()), ("Destination", "/old.bin"), ("Overwrite", "T")], b"");
+                ends.store(true, Ordering::SeqCst);
+                out
+            });
+            let began = || fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".NX-copy-"));
+            while !began() && !done.load(Ordering::SeqCst) { thread::yield_now(); }
+            set_rules(&tunnels, PAIR_A, Rules::shared(Level::Add));
+            let (code, _, words) = copy.join().unwrap();
+            assert!(!began(), "nothing of it stays");
+            if code == 403 {
+                assert_eq!(String::from_utf8_lossy(&words), crate::fs_ops::NARROWED);
+                assert_eq!(fs::read(dir.join("old.bin")).unwrap(), b"old");
+            }
+            code == 403
+        });
+        assert!(stopped, "a copy that had begun replaced the file each time");
         drop(shutdown);
         let _ = (fs::remove_dir_all(&dir), fs::remove_dir_all(&tls_dir));
     }

@@ -33,16 +33,18 @@ struct PCShare: Codable, Equatable, Sendable {
         level = try list.decodeIfPresent(PCLevel.self, forKey: .level) ?? .look
     }
 
-    /// The four places by the names that the PC uses for them. A folder that is open in a pane has another one.
+    /// The four places by the names that the PC uses for them. Whatever else a request names is none of them, and opens nothing.
     func opens(_ root: String) -> Bool {
         switch root {
         case "photos": return photos
         case "app_files": return appFiles
         case "on_my_iphone": return onMyIPhone
         case "icloud_drive": return iCloudDrive
-        default: return true
+        default: return false
         }
     }
+    /// One place with files at least. A folder in a pane lies in one of these.
+    var opensFiles: Bool { appFiles || onMyIPhone || iCloudDrive }
 
     var names: [String] {
         [photos ? "Photos" : nil, appFiles ? "App files" : nil, onMyIPhone ? "On My iPhone" : nil, iCloudDrive ? "iCloud Drive" : nil].compactMap { $0 }
@@ -82,6 +84,25 @@ final class TrustedPCShares: @unchecked Sendable {
     }
 }
 
+/// Where a file or folder of this iPhone really lies, whatever way led to it: NewExplorer's own folder also stands in On My iPhone, and a pane can
+/// show any folder. By the names that the PC uses for the places, so that `PCShare.opens` can be asked.
+enum PhonePlace {
+    static let app = real(Location.documents)
+
+    /// `given`: the place under which the folder was added. Everything that is neither in App files nor in iCloud Drive counts as On My iPhone.
+    static func of(_ url: URL, in given: Place? = nil) -> String { of(real(url), in: given) }
+    static func of(_ path: String, in given: Place?, app: String = app) -> String {
+        if path == app || path.hasPrefix(app + "/") { return "app_files" }
+        return given == .iCloudDrive || (path + "/").contains("/Library/Mobile Documents/") ? "icloud_drive" : "on_my_iphone"
+    }
+
+    /// The path without links. iOS writes the same one with and without "/private", also depending on whether the file is there yet.
+    static func real(_ url: URL) -> String {
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+        return path.hasPrefix("/private/") ? String(path.dropFirst(8)) : path
+    }
+}
+
 /// What a request to this iPhone's server needs. Each request is asked here first, so a new one can't be forgotten.
 enum PhoneGate {
     /// Nil: it opens no place (the details of this iPhone, a text, the state of a copy), or it ends an upload of its own.
@@ -111,10 +132,16 @@ enum PhoneGate {
         return nil
     }
 
-    /// Why this request can't be answered. Nil: it can.
-    static func whyNot(_ method: String, _ path: String, _ query: [String: String], root known: String? = nil, _ share: PCShare) -> String? {
+    /// A folder that is open in a pane. Its name says nothing about its place.
+    static func isPane(_ root: String) -> Bool { root.hasPrefix("pane_") }
+
+    /// Why this request can't be answered. Nil: it can. `lies`: the place where the file really lies (`PhonePlace`), as soon as that is known. Both
+    /// the place that the request names and this one have to be open. At the start a folder in a pane only needs one open place.
+    static func whyNot(_ method: String, _ path: String, _ query: [String: String], root known: String? = nil, lies: String? = nil,
+                       _ share: PCShare) -> String? {
         guard let needs = needs(method, path) else { return nil }
-        if let root = known ?? root(path, query), !share.opens(root) { return Words.closed }
+        if let root = known ?? root(path, query), !(isPane(root) ? share.opensFiles : share.opens(root)) { return Words.closed }
+        if let lies, !share.opens(lies) { return Words.closed }
         return whyNot(needs, share)
     }
 

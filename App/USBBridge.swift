@@ -1326,17 +1326,26 @@ private final class USBHTTPServer: @unchecked Sendable {
     /// Build 87: what the PC of this request may see and do here, as it is set now.
     private var share: PCShare { TrustedPCShares.shared.of(Self.caller) }
 
-    /// The folders that are open in the panes. Build 87: a trusted PC doesn't get one of a place that is closed for it.
+    /// The folders that are open in the panes. Build 87: a PC doesn't get one of a place that is closed for it.
     private func panes() -> [USBPaneFolderSnapshot] {
-        let provider = paneProvider, list = usbRunAsyncBlocking { await MainActor.run { provider() } }
-        guard Self.caller != nil else { return list }
-        let share = self.share
-        return list.filter { pane in
-            switch pane.grant.place {
-            case .onMyIPhone?: return share.onMyIPhone
-            case .iCloudDrive?: return share.iCloudDrive
-            case nil: return true
-            }
+        let provider = paneProvider
+        return usbRunAsyncBlocking { await MainActor.run { provider() } }.filter { isOpen($0.url, $0.grant.place) }
+    }
+
+    /// Whether the place in which it really lies is open for this PC now. `given`: the place under which its folder was added.
+    private func isOpen(_ url: URL, _ given: Place?) -> Bool { share.opens(PhonePlace.of(url, in: given)) }
+
+    /// What stands in On My iPhone or iCloud Drive, without the rows that lie in a place that is closed for this PC.
+    private func entries(of place: Place) throws -> [Entry] {
+        try usbRunThrowingAsyncBlocking { try await Places.shared.entries(for: place) }
+            .filter { row in !HiddenNames.isLeftOut(row.name) && (row.url.map { isOpen($0, place) } ?? true) }
+    }
+
+    /// The same inside a folder.
+    private func entries(in folder: URL, _ keep: FolderGrant?) throws -> [Entry] {
+        let base = PhonePlace.real(folder) + "/", share = self.share
+        return try Files.read(folder) { try Directory.localEntries($0) }.filter { row in
+            !HiddenNames.isLeftOut(row.name) && (!row.isFolder || share.opens(PhonePlace.of(base + row.name, in: keep?.place)))
         }
     }
 
@@ -1592,7 +1601,14 @@ private final class USBHTTPServer: @unchecked Sendable {
         case local(url: URL, keep: FolderGrant?, norm: String)
     }
 
+    /// Build 87: every request for a file or folder comes through here. Whatever way led to it, the place in which it really lies has to be open.
     private func resolveTarget(rootID: String, logicalPath: String) throws -> ResolvedTarget {
+        let target = try findTarget(rootID: rootID, logicalPath: logicalPath)
+        if case let .local(url, keep, _) = target, !isOpen(url, keep?.place) { throw ExplorerError(PhoneGate.Words.closed, why: .noAccess) }
+        return target
+    }
+
+    private func findTarget(rootID: String, logicalPath: String) throws -> ResolvedTarget {
         guard let root = resolveRoot(rootID) else {
             throw ExplorerError("Requested iPhone location is unavailable or disabled.")
         }
@@ -2021,6 +2037,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             // Build 74: after a lost answer the PC asks whether the file it sent arrived whole.
             if req.query["digest"] == "1", exists, !dir.boolValue {
                 answer["sha256"] = try USBUploadDigest.sha256Hex(of: url)
+                guard isOpen(url, keep?.place) else { throw ExplorerError(PhoneGate.Words.closed, why: .noAccess) }
             }
             sendJSON(fd: fd, status: 200, object: answer)
         } catch { sendText(fd: fd, status: 409, reason: "Conflict", body: NXProblem.served(error)) }
@@ -2035,8 +2052,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             let rows: [[String: Any]]
             switch target {
             case let .placeVirtualRoot(place):
-                let entries = try usbRunThrowingAsyncBlocking { try await Places.shared.entries(for: place) }
-                rows = entries.filter { !HiddenNames.isLeftOut($0.name) }.compactMap { e in
+                rows = try entries(of: place).compactMap { e in
                     var d: [String: Any] = [
                         "name": e.name,
                         "path": "/" + e.name,
@@ -2053,8 +2069,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             case let .local(url, keep, norm):
                 defer { withExtendedLifetime(keep) {} }
                 scope = try stamp(url, folder: true)
-                let items = try Files.read(url) { try Directory.localEntries($0) }
-                rows = items.filter { !HiddenNames.isLeftOut($0.name) }.map { e in
+                rows = try entries(in: url, keep).map { e in
                     let itemPath = norm == "/" ? "/" + e.name : norm + "/" + e.name
                     var d: [String: Any] = [
                         "name": e.name,
@@ -2082,14 +2097,14 @@ private final class USBHTTPServer: @unchecked Sendable {
             sendJSON(fd: fd, status: 200, object: ["results": []])
             return
         }
+        let began = share
         do {
             let target = try resolveTarget(rootID: rootID, logicalPath: path)
             var results: [[String: Any]] = []
             var queue: [(url: URL, rel: String, keep: FolderGrant?)] = []
             switch target {
             case let .placeVirtualRoot(place):
-                let entries = try usbRunThrowingAsyncBlocking { try await Places.shared.entries(for: place) }
-                for e in entries where !HiddenNames.isLeftOut(e.name) {
+                for e in try entries(of: place) {
                     if e.name.localizedCaseInsensitiveContains(query) {
                         var d: [String: Any] = [
                             "name": e.name,
@@ -2117,8 +2132,10 @@ private final class USBHTTPServer: @unchecked Sendable {
             while !queue.isEmpty && visited < 1500 && results.count < 500 {
                 let current = queue.removeFirst()
                 visited += 1
-                guard let items = try? Files.read(current.url, { try Directory.localEntries($0) }) else { continue }
-                for item in items where !HiddenNames.isLeftOut(item.name) {
+                // Build 87: what this PC may see has changed meanwhile, so what was found doesn't go out either.
+                guard share == began else { throw ExplorerError(PhoneGate.Words.closed, why: .noAccess) }
+                guard let items = try? entries(in: current.url, current.keep) else { continue }
+                for item in items {
                     let childPath = current.rel == "/" ? "/" + item.name : current.rel + "/" + item.name
                     if item.name.localizedCaseInsensitiveContains(query) {
                         var d: [String: Any] = [
@@ -2178,7 +2195,8 @@ private final class USBHTTPServer: @unchecked Sendable {
             var extra: [String: String] = [:]
             if req.header("x-nx-want-version") == "1", let version = try? stamp(url) { extra["X-NX-Version"] = version }
             withExtendedLifetime(keep) {
-                streamLocalFile(fd: fd, url: url, req: req, headOnly: headOnly, asAttachment: asAttachment, extraHeaders: extra)
+                streamLocalFile(fd: fd, url: url, req: req, headOnly: headOnly, asAttachment: asAttachment, lies: PhonePlace.of(url, in: keep?.place),
+                                extraHeaders: extra)
             }
         } catch {
             sendText(fd: fd, status: 404, reason: "Not Found", body: NXProblem.served(error))
@@ -2273,7 +2291,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 sendText(fd: fd, status: 500, reason: "Internal Server Error", body: "Could not create staged upload file.")
                 return
             }
-            let stillAllowed = Self.credentialCheck(req)
+            let stillAllowed = Self.credentialCheck(req, lies: PhonePlace.of(destURL, in: keep?.place))
             let writeOk = streamRequestBodyToFD(clientFD: fd, req: req, outFD: outFD, onWrite: { count in
                 if let upload, upload.advance(count) { onTransferStatus(upload.snapshot()) }
                 return upload?.isCancelled != true && stillAllowed()
@@ -2424,6 +2442,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             }
             var kept = req.query
             kept["path"] = norm
+            kept["lies"] = PhonePlace.of(destURL, in: keep?.place)
             let session = USBResumableUploads.Session(id: id, stage: stageURL, destination: destURL, path: norm, size: size,
                                                       overwrite: overwrite, approved: approved, query: kept, holds: holds)
             let (opened, dropped) = resumable.open(session)
@@ -2478,7 +2497,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         if req.header("expect")?.lowercased().contains("100-continue") == true {
             _ = LoopbackSocket.writeAll(fd: fd, data: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8))
         }
-        let stillAllowed = Self.credentialCheck(req, root: session.query["root"] ?? "app_files")
+        let stillAllowed = Self.credentialCheck(req, session)
         let ok = streamRequestBodyToFD(clientFD: fd, req: req, outFD: outFD, onWrite: { count in
             written += Int64(count)
             if let progress, progress.advance(count) { onTransferStatus(progress.snapshot()) }
@@ -2560,7 +2579,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         }
         let cancelled = session.holds.contains { ($0 as? USBIncomingUpload)?.isCancelled == true }
         // Build 76 (NX076-09): a commit sent with a key withdrawn since it started publishes nothing.
-        guard !resumable.shouldStop(session), !cancelled, Self.credentialCheck(req, root: session.query["root"] ?? "app_files")() else {
+        guard !resumable.shouldStop(session), !cancelled, Self.credentialCheck(req, session)() else {
             sendText(fd: fd, status: 409, reason: "Conflict", body: "Upload cancelled.")
             return
         }
@@ -2765,8 +2784,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 case let .placeVirtualRoot(place):
                     xml += Self.davResponseXML(href: links + "/dav/\(rootID)/", displayName: place.title, isDir: true, size: 0, date: Date())
                     if depth != "0" {
-                        let entries = try usbRunThrowingAsyncBlocking { try await Places.shared.entries(for: place) }
-                        for e in entries where !HiddenNames.isLeftOut(e.name) {
+                        for e in try entries(of: place) {
                             let h = links + "/dav/\(rootID)/" + Self.percentEncodePath(e.name) + (e.isFolder ? "/" : "")
                             xml += Self.davResponseXML(href: h, displayName: e.name, isDir: e.isFolder, size: e.bytes ?? 0, date: e.date ?? Date())
                         }
@@ -2788,8 +2806,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                         date: vals?.contentModificationDate ?? Date()
                     )
                     if depth != "0" && isDir.boolValue {
-                        let children = try Files.read(url) { try Directory.localEntries($0) }
-                        for c in children where !HiddenNames.isLeftOut(c.name) {
+                        for c in try entries(in: url, keep) {
                             let childLogical = norm == "/" ? "/" + c.name : norm + "/" + c.name
                             let h = links + "/dav/\(rootID)" + Self.percentEncodePath(childLogical) + (c.isFolder ? "/" : "")
                             xml += Self.davResponseXML(href: h, displayName: c.name, isDir: c.isFolder, size: c.bytes ?? 0, date: c.date ?? Date())
@@ -2809,7 +2826,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                     return
                 }
                 defer { withExtendedLifetime(keep) {} }
-                streamLocalFile(fd: fd, url: url, req: req, headOnly: req.method == "HEAD", asAttachment: false)
+                streamLocalFile(fd: fd, url: url, req: req, headOnly: req.method == "HEAD", asAttachment: false, lies: PhonePlace.of(url, in: keep?.place))
             } catch {
                 sendText(fd: fd, status: 404, reason: "Not Found", body: NXProblem.served(error))
             }
@@ -3002,7 +3019,8 @@ private final class USBHTTPServer: @unchecked Sendable {
         return true
     }
 
-    private func streamLocalFile(fd: Int32, url: URL, req: ParsedHTTPRequest, headOnly: Bool, asAttachment: Bool,
+    /// `lies`: the place of a file (`PhonePlace`). Nil for a photo, whose copy lies in a folder of the app for a moment.
+    private func streamLocalFile(fd: Int32, url: URL, req: ParsedHTTPRequest, headOnly: Bool, asAttachment: Bool, lies: String? = nil,
                                  extraHeaders: [String: String] = [:]) {
         var isDir: ObjCBool = false
         guard Files.fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
@@ -3067,7 +3085,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         var remaining = sendLen
         // Build 76 review (B76-11): a file or photo sent with a PC's pairing key stops when this iPhone revokes
         // or disconnects that PC, even partway (files/download, photos/download and every other route here).
-        var access = NXAccessWatch(Self.credentialCheck(req))
+        var access = NXAccessWatch(Self.credentialCheck(req, lies: lies))
         let began = ProcessInfo.processInfo.systemUptime
         if !NXDiagnostics.operation.isEmpty { NXDiagnostics.shared.event("send_start", total: sendLen, code: status) }
         defer {
@@ -3117,15 +3135,23 @@ private final class USBHTTPServer: @unchecked Sendable {
     /// password). A `pin` in the link is ignored, so the PIN never ends up in browser history or logs.
     /// Build 76 (NX076-09): whether the request's credential still holds, checked while it writes. A pairing
     /// key (32 characters or more) stops holding when its trust is revoked or disconnected on this iPhone, so
-    /// a write in progress stops and its file isn't published; a PIN is checked when the request starts, as before.
-    /// Build 87: and whether this PC may still do it here. `root`: the place, where the request itself doesn't name it.
-    static func credentialCheck(_ req: ParsedHTTPRequest, root: String? = nil) -> () -> Bool {
-        guard let supplied = suppliedPin(xNXPin: req.header("x-nx-pin"), authorization: req.header("authorization")),
-              supplied.count >= 32 else { return { true } }
+    /// a write in progress stops and its file isn't published; the PIN itself is checked when the request starts, as before.
+    /// Build 87: and whether this PC may still do it here. `root`: the place, where the request itself doesn't name it. `lies`: where the file
+    /// really lies. So what runs stops when either of them is closed, also in a pane, also with the PIN.
+    static func credentialCheck(_ req: ParsedHTTPRequest, root: String? = nil, lies: String? = nil) -> () -> Bool {
+        let supplied = suppliedPin(xNXPin: req.header("x-nx-pin"), authorization: req.header("authorization")) ?? ""
         return {
-            guard let pc = TrustedPCKeys.shared.owner(of: supplied) else { return false }
-            return PhoneGate.whyNot(req.method, req.path, req.query, root: root, TrustedPCShares.shared.of(pc.isEmpty ? nil : pc)) == nil
+            var pc: String?
+            if supplied.count >= 32 {
+                guard let owner = TrustedPCKeys.shared.owner(of: supplied) else { return false }
+                pc = owner.isEmpty ? nil : owner
+            }
+            return PhoneGate.whyNot(req.method, req.path, req.query, root: root, lies: lies, TrustedPCShares.shared.of(pc)) == nil
         }
+    }
+    /// A piece of an upload, or its end: the upload knows both.
+    private static func credentialCheck(_ req: ParsedHTTPRequest, _ session: USBResumableUploads.Session) -> () -> Bool {
+        credentialCheck(req, root: session.query["root"] ?? "app_files", lies: session.query["lies"])
     }
 
     static func suppliedPin(xNXPin: String?, authorization: String?) -> String? {
@@ -4312,7 +4338,7 @@ struct USBCompanionRouteSource: CompanionRouteSource {
 
 /// Build 76 review (B76-11): checks, once per MiB sent, whether the credential a download started with still
 /// holds. A PIN always holds (it is checked when the request starts); a PC's pairing key stops holding when
-/// this iPhone revokes or disconnects that PC, and the download ends there.
+/// this iPhone revokes or disconnects that PC, and the download ends there. Build 87: also when its place is closed.
 struct NXAccessWatch {
     static let every = 1 << 20
     private let allowed: () -> Bool

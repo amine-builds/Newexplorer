@@ -220,6 +220,14 @@ impl Device {
         Word::ALL.into_iter().filter(|w| self.may(*w)).collect()
     }
 
+    /// Build 87: "Change files from outside too" belongs to this one way from outside. It is off again as soon as that way ends, and a new one
+    /// begins without it.
+    fn only_copies_from_outside(&mut self) {
+        let Some(mut rules) = self.rules.take() else { return };
+        rules.outside = false;
+        self.rules = Some(rules).filter(|r| *r != Rules::default());
+    }
+
     /// The end of a pairing takes everything with it: the words, and all that this version doesn't know.
     fn drop_allowances(&mut self) {
         self.allow.clear();
@@ -838,11 +846,12 @@ impl TrustStore {
 
     /// Build 87: the places of an approved device, as the window sets them. A change that only takes away holds at once, whether or not it
     /// can be saved, as `revoke` does. One that gives something counts only once it is saved.
-    pub fn set_rules(&mut self, pairing_id: &str, rules: Rules) -> Result<(), TrustError> {
+    /// `shared`: the shared folder now, because two places can lie in each other.
+    pub fn set_rules(&mut self, pairing_id: &str, rules: Rules, shared: &Path) -> Result<(), TrustError> {
         let i = self.find(pairing_id).ok_or(TrustError::Unknown)?;
         if self.devices[i].state != PairState::Approved { return Err(TrustError::Invalid); }
         let new = (rules != Rules::default()).then_some(rules);
-        if new.clone().unwrap_or_default().no_wider_than(&self.devices[i].rules.clone().unwrap_or_default()) {
+        if new.clone().unwrap_or_default().no_wider_than(&self.devices[i].rules.clone().unwrap_or_default(), shared) {
             self.devices[i].rules = new;
             return self.save().map_err(held_not_saved);
         }
@@ -865,6 +874,7 @@ impl TrustStore {
             return Ok(());
         }
         self.commit(|s| {
+            if word == Word::Away { s.devices[i].only_copies_from_outside(); }
             s.devices[i].allow.push(json!(word.word()));
             Ok(())
         })
@@ -874,7 +884,10 @@ impl TrustStore {
     pub fn deny(&mut self, pairing_id: &str, word: Word) -> Result<(), TrustError> {
         let i = self.find(pairing_id).ok_or(TrustError::Unknown)?;
         self.devices[i].allow.retain(|w| w.as_str() != Some(word.word()));
-        if word == Word::Away { self.devices[i].away = AwayKeys::default(); }
+        if word == Word::Away {
+            self.devices[i].away = AwayKeys::default();
+            self.devices[i].only_copies_from_outside();
+        }
         self.save().map_err(held_not_saved)
     }
 
@@ -887,7 +900,11 @@ impl TrustStore {
         self.commit(|s| {
             let d = &mut s.devices[i];
             d.away.next = Some(NextKey { number: number.to_string(), certificate, at: date });
-            if !d.may(Word::Away) { d.allow.push(json!(Word::Away.word())); }
+            // Not for a key that takes the place of an older one: then nothing was turned off.
+            if !d.may(Word::Away) {
+                d.only_copies_from_outside();
+                d.allow.push(json!(Word::Away.word()));
+            }
             Ok(())
         })
     }
@@ -1694,8 +1711,8 @@ mod tests {
         let (ga, gb) = (s.share_grant(PID_A, &key('a')).unwrap(), s.share_grant(PID_B, &key('b')).unwrap());
         // 87: they keep what they had. A gets less, B keeps all and gets a folder more.
         assert_eq!(s.rules_of(PID_A, &ga), Some(Rules::default()));
-        s.set_rules(PID_A, Rules { places: vec![place(None, Level::Look), place(Some(whole), Level::Add)], outside: true }).unwrap();
-        s.set_rules(PID_B, Rules { places: vec![place(None, Level::All), place(Some(whole), Level::All)], outside: false }).unwrap();
+        s.set_rules(PID_A, Rules { places: vec![place(None, Level::Look), place(Some(whole), Level::Add)], outside: true }, &dir).unwrap();
+        s.set_rules(PID_B, Rules { places: vec![place(None, Level::All), place(Some(whole), Level::All)], outside: false }, &dir).unwrap();
         let file = saved(&dir);
         // For 86 A is disconnected: that one would open the shared folder with everything. B has no less there than here.
         assert_eq!((&row(&file, PID_A)["paused"], &row(&file, PID_B)["paused"]), (&json!(true), &json!(false)));
@@ -1738,24 +1755,24 @@ mod tests {
         let fail = Arc::new(AtomicBool::new(false));
         let mut s = store(&dir, &fail);
         s.offer(PID_A, "A", "iPhone", &key('a')).unwrap();
-        assert_eq!(s.set_rules(PID_A, Rules::shared(Level::Look)), Err(TrustError::Invalid), "only an approved pairing");
+        assert_eq!(s.set_rules(PID_A, Rules::shared(Level::Look), &dir), Err(TrustError::Invalid), "only an approved pairing");
         s.approve_with(PID_A, Level::Look).unwrap();
         let grant = s.share_grant(PID_A, &key('a')).unwrap();
         let now = |s: &TrustStore| s.rules_of(PID_A, &grant).unwrap();
         assert_eq!(now(&s), Rules::shared(Level::Look));
         fail.store(true, Ordering::SeqCst);
-        assert_eq!(s.set_rules(PID_A, Rules::shared(Level::All)), Err(TrustError::NotSaved));
+        assert_eq!(s.set_rules(PID_A, Rules::shared(Level::All), &dir), Err(TrustError::NotSaved));
         assert_eq!(now(&s), Rules::shared(Level::Look));
         fail.store(false, Ordering::SeqCst);
-        s.set_rules(PID_A, Rules { outside: true, ..Rules::shared(Level::All) }).unwrap();
+        s.set_rules(PID_A, Rules { outside: true, ..Rules::shared(Level::All) }, &dir).unwrap();
         fail.store(true, Ordering::SeqCst);
         for less in [Rules::shared(Level::All), Rules::shared(Level::Add), Rules { places: vec![], outside: false }] {
-            assert!(matches!(s.set_rules(PID_A, less.clone()), Err(TrustError::HeldNotSaved)), "{less:?}");
+            assert!(matches!(s.set_rules(PID_A, less.clone(), &dir), Err(TrustError::HeldNotSaved)), "{less:?}");
             assert_eq!(now(&s), less);
         }
         fail.store(false, Ordering::SeqCst);
         // Paired once more: what the older pairing had doesn't come along.
-        s.set_rules(PID_A, Rules::default()).unwrap();
+        s.set_rules(PID_A, Rules::default(), &dir).unwrap();
         s.offer(PID_B, "A", "iPhone", &key('b')).unwrap();
         s.approve_with(PID_B, Level::Add).unwrap();
         let grant = s.share_grant(PID_B, &key('b')).unwrap();
@@ -1884,6 +1901,68 @@ mod tests {
         for s in [&s, &store(&dir, &fail)] { assert!(s.away_owner(&h1, 3000).is_none() && s.away_owner(&h2, 3000).is_none()); }
         assert_eq!(s.away_allow(PID_A, "n5", one, 3000), Err(TrustError::Invalid));
         assert!(!std::fs::read_to_string(dir.join(FILE_NAME)).unwrap().contains("away_keys"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build 87: "Change files from outside too" ends with the way from outside. Set up again, that way begins without it.
+    #[test]
+    fn b87_a_new_way_from_outside_begins_without_changes() {
+        let dir = temp_dir("awayagain");
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut s = paired(&dir, &fail);
+        let rules = |s: &TrustStore| s.list().into_iter().find(|d| d.pairing_id == PID_A).unwrap().rules;
+        let set_up = |s: &mut TrustStore, n: &str| { s.away_allow(PID_A, n, n.as_bytes().to_vec(), 1000).unwrap(); assert!(s.away_done(PID_A, n).unwrap()); };
+        let on = |places| Rules { outside: true, ..Rules::shared(places) };
+        for (round, level) in [Level::All, Level::Add].into_iter().enumerate() {
+            set_up(&mut s, &format!("one {round}"));
+            s.set_rules(PID_A, on(level), &dir).unwrap();
+            // Another key in the place of this one: Away was never off, so the switch stays.
+            set_up(&mut s, &format!("two {round}"));
+            assert_eq!(rules(&s), on(level));
+            // Turned off. It holds at once, also when it can't be saved, and the places stay as they are.
+            fail.store(round == 1, Ordering::SeqCst);
+            assert_eq!(s.deny(PID_A, Word::Away).is_err(), round == 1);
+            fail.store(false, Ordering::SeqCst);
+            assert_eq!(rules(&s), Rules::shared(level));
+            set_up(&mut s, &format!("three {round}"));
+            assert_eq!(rules(&s), Rules::shared(level));
+            assert_eq!(store(&dir, &fail).list().into_iter().find(|d| d.pairing_id == PID_A).unwrap().rules, Rules::shared(level));
+            s.deny(PID_A, Word::Away).unwrap();
+        }
+        // The first Build 87 has saved "on" for a device whose Away was turned off. With Away again it is off.
+        s.set_rules(PID_A, on(Level::All), &dir).unwrap();
+        let mut s = store(&dir, &fail);
+        assert!(rules(&s).outside);
+        set_up(&mut s, "four");
+        assert_eq!(rules(&s), Rules::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build 87: a place with less goes, and the one that lies in it would have more then. That gives something, so it counts only once it is saved.
+    #[test]
+    fn b87_taking_a_place_away_gives_nothing_that_is_not_saved() {
+        let dir = std::fs::canonicalize(temp_dir("overlap")).unwrap();
+        let (shared, inside) = (dir.join("Work"), dir.join("Work/Plans"));
+        std::fs::create_dir_all(&inside).unwrap();
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut s = paired(&dir, &fail);
+        let folder = |p: &Path, level| crate::rules::Place { folder: Some(p.to_str().unwrap().into()), level };
+        let both = Rules { places: vec![crate::rules::Place { folder: None, level: Level::Look }, folder(&inside, Level::All)], outside: false };
+        let alone = Rules { places: vec![folder(&inside, Level::All)], outside: false };
+        let id = alone.places[0].id();
+        s.set_rules(PID_A, both.clone(), &shared).unwrap();
+        let rules = |s: &TrustStore| s.list().into_iter().find(|d| d.pairing_id == PID_A).unwrap().rules;
+        assert_eq!(rules(&s).at_home(&id, &shared), Level::Look);
+        fail.store(true, Ordering::SeqCst);
+        assert_eq!(s.set_rules(PID_A, alone.clone(), &shared), Err(TrustError::NotSaved));
+        assert_eq!((rules(&s), rules(&s).at_home(&id, &shared)), (both.clone(), Level::Look));
+        // Where nothing lies in each other it only takes away, and holds at once.
+        assert_eq!(s.set_rules(PID_A, alone.clone(), &dir.join("Elsewhere")), Err(TrustError::HeldNotSaved));
+        assert_eq!(rules(&s), alone);
+        fail.store(false, Ordering::SeqCst);
+        s.set_rules(PID_A, both, &shared).unwrap();
+        s.set_rules(PID_A, alone, &shared).unwrap();
+        assert_eq!(rules(&s).at_home(&id, &shared), Level::All);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

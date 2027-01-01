@@ -134,7 +134,7 @@ pub struct PhoneTunnels {
     /// Build 76 review (B76-03): the iPhone whose PIN the Companion window was unlocked with over the cable.
     usb_unlocked: Mutex<Option<String>>,
     /// Build 85: text from an iPhone that waits for Copy in the window. In memory only.
-    clipboard: Mutex<crate::clipboard::Clipboard>,
+    clipboard: crate::clipboard::Kept,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -280,13 +280,13 @@ impl PhoneTunnels {
     /// Build 87: the places of the device whose share grant this is. None: the grant opens nothing any more.
     pub fn rules_of(&self, pairing_id: &str, grant: &str) -> Option<crate::rules::Rules> { self.trust().rules_of(pairing_id, grant) }
 
-    /// Build 87: one change of a device's places, only from the Companion window.
-    pub fn change_rules(&self, pairing_id: &str, change: impl FnOnce(&mut crate::rules::Rules) -> Result<(), crate::rules::NoPlace>) -> Result<(), RulesError> {
+    /// Build 87: one change of a device's places, only from the Companion window. `shared`: the shared folder now.
+    pub fn change_rules(&self, pairing_id: &str, shared: &std::path::Path, change: impl FnOnce(&mut crate::rules::Rules) -> Result<(), crate::rules::NoPlace>) -> Result<(), RulesError> {
         let out = (|| {
             let mut t = self.trust();
             let mut rules = t.list().into_iter().find(|d| d.pairing_id == pairing_id).ok_or(RulesError::Trust(TrustError::Unknown))?.rules;
             change(&mut rules).map_err(RulesError::Place)?;
-            t.set_rules(pairing_id, rules).map_err(RulesError::Trust)
+            t.set_rules(pairing_id, rules, shared).map_err(RulesError::Trust)
         })();
         crate::nxlog::log(&format!("Trusted devices: the folders {}", if out.is_ok() { "changed" } else { "couldn't be changed" }));
         out
@@ -322,7 +322,7 @@ impl PhoneTunnels {
     }
 
     fn clipboard(&self) -> std::sync::MutexGuard<'_, crate::clipboard::Clipboard> {
-        self.clipboard.lock().unwrap_or_else(|p| p.into_inner())
+        self.clipboard.lock()
     }
 
     /// Build 85: text from this pairing's iPhone. The word was checked before the text was read. It is asked for again here, because the
@@ -335,6 +335,7 @@ impl PhoneTunnels {
         let may = self.word_live(pairing_id, grant, Word::Clipboard);
         let new = may && clipboard.put(&phone, id, text, Instant::now());
         drop(clipboard);
+        self.clipboard.watch();
         if new { crate::notice::text_from(&self.trust().list().iter().find(|d| d.pairing_id == pairing_id).map(|d| d.name.clone()).unwrap_or_default()); }
         may
     }
@@ -343,13 +344,20 @@ impl PhoneTunnels {
     pub fn text_waiting(&self, phone_id: &str) -> Option<crate::clipboard::Waiting> {
         self.clipboard().waiting(phone_id, Instant::now())
     }
+    pub fn texts_unseen(&self, phone_id: &str) -> usize { self.clipboard().unseen(phone_id, Instant::now()) }
 
     /// Build 87: this PC's text has arrived on the iPhone. Not when the word or the trust has ended meanwhile.
     pub fn text_to_phone(&self, pairing_id: &str, id: &str, text: &str) {
         let Some(phone) = self.phone_of_pairing(pairing_id) else { return };
         let mut clipboard = self.clipboard();
         if self.trust().list().iter().any(|d| d.pairing_id == pairing_id && d.may(Word::Clipboard)) { clipboard.sent(&phone, id, text, Instant::now()); }
+        drop(clipboard);
+        self.clipboard.watch();
     }
+
+    /// For tests: the list itself.
+    #[cfg(test)]
+    pub fn texts_kept(&self) -> &crate::clipboard::Kept { &self.clipboard }
 
     /// The last ones of both directions, the newest first.
     pub fn texts(&self) -> Vec<crate::clipboard::Waiting> { self.clipboard().list(Instant::now()) }

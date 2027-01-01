@@ -77,8 +77,10 @@ final class TextsFromPCs: ObservableObject {
     static let most = 10
 
     @Published private(set) var list: [Item] = []
-    /// The newest one of each PC that nobody has seen yet.
-    var items: [String: Item] { Dictionary(list.filter(\.isNew).map { ($0.pc, $0) }, uniquingKeysWith: { first, _ in first }) }
+    /// The newest one that each PC has sent, until somebody has copied or seen it. Then no older one takes its place: it is in the list.
+    var items: [String: Item] {
+        Dictionary(list.filter { !$0.isMine }.map { ($0.pc, $0) }, uniquingKeysWith: { first, _ in first }).filter(\.value.isNew)
+    }
     var hasNews: Bool { list.contains(where: \.isNew) }
     /// The numbers of the last ones, so that a second try of the PC doesn't bring a text back that was cleared already.
     private var known: [String] = []

@@ -121,6 +121,8 @@ final class Build80CorrectionTests: XCTestCase {
         XCTAssertEqual(paneSends, 1)
         XCTAssertEqual(freshSends, 1)
         XCTAssertEqual(sender.notice, NXReportSender.words(new: .said(.sent), on: nil))
+        // The person closes the message. One that nobody has read comes again with the next one (Build86LastRoundTests).
+        sender.notice = nil
         // An HTTP answer such as 409 leads to no other try.
         asked = []
         sender.configure { fresh, _ in

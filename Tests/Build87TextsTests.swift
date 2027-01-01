@@ -37,6 +37,29 @@ final class Build87TextsTests: XCTestCase {
         XCTAssertTrue(texts.list.isEmpty)
     }
 
+    func testB87AnOlderTextDoesntComeIntoTheBarAfterCopy() {
+        let texts = TextsFromPCs()
+        for n in 1...3 { texts.receive(number(n), text: "A \(n)", from: "A", now: start.addingTimeInterval(Double(n))) }
+        texts.receive(number(4), text: "B 4", from: "B", now: start.addingTimeInterval(4))
+        // An older one that was copied in the list takes nothing from the newest one.
+        texts.taken(number(2))
+        XCTAssertEqual(texts.items.mapValues(\.text), ["A": "A 3", "B": "B 4"])
+        texts.taken(number(3))
+        XCTAssertEqual(texts.items.mapValues(\.text), ["B": "B 4"], "each PC for itself")
+        // What this iPhone sends changes nothing about it.
+        texts.sent(number(5), text: "mine", to: "B", now: start.addingTimeInterval(5))
+        XCTAssertEqual(texts.items.mapValues(\.text), ["B": "B 4"])
+        texts.taken(number(4))
+        XCTAssertTrue(texts.items.isEmpty)
+        XCTAssertEqual(texts.list.map(\.text), ["mine", "B 4", "A 3", "A 2", "A 1"], "all of them can still be copied there")
+        XCTAssertTrue(texts.hasNews, "the sign stays: nobody has seen A 1")
+        // The next one comes as always.
+        texts.receive(number(6), text: "A 6", from: "A", now: start.addingTimeInterval(6))
+        XCTAssertEqual(texts.items.mapValues(\.text), ["A": "A 6"])
+        texts.seen()
+        XCTAssertTrue(texts.items.isEmpty && !texts.hasNews)
+    }
+
     func testB87ClearAndTheEndOfTheTrustTakeThemAtOnce() {
         let texts = TextsFromPCs()
         texts.receive(number(1), text: "from A", from: "A", now: start)

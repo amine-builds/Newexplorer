@@ -14,7 +14,7 @@ Development build. Paired device testing is pending. Both the iPhone app and the
 - The app shows the folders of a PC by name, in the location menu and on the page of the PC. With one folder everything looks as before. What isn't allowed in a folder is grey or missing.
 - A new device begins with Look and copy. You choose it in the question on the PC.
 - A rule that gets narrower counts at once. A copy that runs stops, and the original stays.
-- **What this PC may see** on the page of a PC belongs to this PC now: Photos, App files, On My iPhone and iCloud Drive, with the same three levels. What was set before is taken over.
+- **What this PC may see** on the page of a PC belongs to this PC now: Photos, App files, On My iPhone and iCloud Drive, with the same three levels. What was set before is taken over. A place that is off is closed on every way, also for a folder that is open in a pane.
 - **Texts** have a symbol of their own: in the app at the top, in the Companion beside the sign of the connection. It shows the last ten of each direction for one hour, each with **Copy**, and a field with **Paste** and **Send**. **Clear** deletes them at once.
 - When a text comes, the Companion shows a bar on every page. When its window is closed, Windows says from which device it is, without its words.
 - **Keep screen awake** stands in the three dashes now.

@@ -145,9 +145,12 @@ impl Rules {
         self.places.iter().all(|p| p.level == Level::All) && self.places.iter().any(|p| p.folder.is_none())
     }
 
-    /// These let nothing through that `other` doesn't.
-    pub fn no_wider_than(&self, other: &Rules) -> bool {
-        (!self.outside || other.outside) && self.places.iter().all(|p| other.places.iter().any(|o| o.folder == p.folder && o.level >= p.level))
+    /// These let nothing through that `other` doesn't. Not in a folder either that only a place lying in it, or around it, kept lower: when that
+    /// one goes, more counts there.
+    pub fn no_wider_than(&self, other: &Rules, shared: &Path) -> bool {
+        (!self.outside || other.outside) && self.places.iter().all(|p| {
+            other.places.iter().any(|o| o.folder == p.folder && o.level >= p.level) && self.at_home(&p.id(), shared) <= other.at_home(&p.id(), shared)
+        })
     }
 
     /// Of a file that was saved. What can't be read opens nothing.
@@ -388,6 +391,7 @@ mod tests {
                   json!({ "places": [{ "folder": "Work", "level": "all" }], "outside": "yes" })] {
             assert_eq!(Rules::read(&v), Rules { places: vec![], outside: false }, "{v}");
         }
-        assert!(rules.no_wider_than(&rules) && !rules.no_wider_than(&Rules::default()) && Rules::shared(Level::Look).no_wider_than(&Rules::default()));
+        let shared = Path::new("/Shared");
+        assert!(rules.no_wider_than(&rules, shared) && !rules.no_wider_than(&Rules::default(), shared) && Rules::shared(Level::Look).no_wider_than(&Rules::default(), shared));
     }
 }
