@@ -220,7 +220,7 @@ final class MyDevices: ObservableObject {
     /// Build 87: the saved servers that a pane has open, by `SavedServer.id`.
     var serversInPanes: () -> Set<String> = { [] }
     /// The panes on the screen that have a folder of this PC open, and the PC's own number of that folder's place.
-    var foldersOf: (String) -> [(pane: String, place: String?)] = { _ in [] }
+    var foldersOf: (String) -> [(pane: String, folder: PCFolder)] = { _ in [] }
 
     /// Build 87: which saved server is on which PC of the list.
     func servers(_ rows: [PCRow]) -> ServersOnPCs.Sorted {
@@ -242,7 +242,7 @@ final class MyDevices: ObservableObject {
 
     /// "Open in pane A" and "Open in pane B" of a PC.
     func openFiles(of row: PCRow, place: String? = nil, in pane: String) {
-        if row.inUse == .away { Task { await AwayOpening.shared.open(row, pane: pane, place: place) } }
+        if row.inUse == .away { Task { await AwayOpening.shared.open(row, pane: pane, folder: place.map { PCFolder(place: $0) }) } }
         else if let server = row.server, let place { open(.place(server, place), in: pane) }
         else { open(row.server.map { .pc($0) } ?? .cable, in: pane) }
     }
@@ -309,6 +309,7 @@ extension Location {
     func folder(for session: WebDAVSession) -> String {
         guard case let .webdav(old, path) = self, CompanionPeer.same(old.capabilities.peerID, pinned: session.capabilities.peerID),
               (old.capabilities.placeID ?? PCPlace.shared) == (session.capabilities.placeID ?? PCPlace.shared),
+              old.capabilities.rootID == nil || old.capabilities.rootID == session.capabilities.rootID,
               WebDAVSession.samePath(old.basePath, session.basePath) else { return "/" }
         return path
     }
@@ -363,11 +364,19 @@ extension USBBridgeService {
     func hasOnCable(_ pc: String?) -> Bool { usbOutboundReady && BestWay.isCable(to: connectedPeer?.fingerprint, of: pc) }
 
     /// A session over the cable, when the cable goes to the PC with this certificate. Nil otherwise.
-    func cableSession(to pc: String?, place: String? = nil) async -> WebDAVSession? {
-        guard hasOnCable(pc), let pc,
-              let session = await Self.connectWithin(8, { try await self.makeUSBWebDAVSession(place: place) }) else { return nil }
-        guard CompanionPeer.same(session.capabilities.peerID, pinned: pc) else { session.disconnect(); return nil }
-        return session
+    func cableSession(to pc: String?) async -> WebDAVSession? { try? await cableFolder(of: pc, place: nil) }
+
+    /// The same for one of its folders. Build 87: that the PC doesn't open this one is told, because then no other way helps.
+    func cableFolder(of pc: String?, place: String?) async throws -> WebDAVSession? {
+        guard hasOnCable(pc), let pc else { return nil }
+        do {
+            let session = try await Self.connected(within: 8) { try await self.makeUSBWebDAVSession(place: place) }
+            guard CompanionPeer.same(session.capabilities.peerID, pinned: pc) else { session.disconnect(); return nil }
+            return session
+        } catch {
+            if PCWords.isAboutAFolder(error) { throw error }
+            return nil
+        }
     }
 
     /// For the details on a PC's page, over the way that is in use.
@@ -493,49 +502,76 @@ final class AwayOpening: ObservableObject {
     @Published private(set) var opening: String?
     @Published private(set) var problem: AwayProblem?
     /// By the pane that they are for. `keeps`: the folder that is open there stays.
-    private var sessions: [String: (session: WebDAVSession, keeps: Bool)] = [:]
-    /// The pane of a try that went wrong, by certificate. "Try again" opens it there.
-    private var panes: [String: String] = [:]
+    private var sessions: [String: (session: WebDAVSession, folder: PCFolder?, keeps: Bool)] = [:]
+    /// A try that went wrong: "Try again" opens the same folder in the same pane. `beside`: what this pane had open then.
+    struct Try {
+        var pane: String, folder: PCFolder?
+        var beside: PCFolder? = nil
+        /// The PC doesn't open this folder any more. So "Try again" on its page opens the PC.
+        var isClosed = false
+    }
+    private var last: [String: Try] = [:]
     /// From the tap on, also while Face ID is asked. `opening` begins after the yes, for the words on the page.
     private var isBusy = false
     private let lock: AwayLock
 
     init(lock: AwayLock = .shared) { self.lock = lock }
 
-    /// Without a `pane`: the one of the last try, or else each one that has a folder of this PC open, and that folder stays open (Build 87), or
-    /// else pane A. Build 86: with the words when it didn't work, for a pane that offers it itself.
+    /// What is opened, and where. Without a `pane`: the one of the last try, or else each one that has a folder of this PC open, and that folder
+    /// stays open (Build 87), or else pane A. No folder: the PC's first one.
+    static func plan(pane: String?, folder: PCFolder?, open: [(pane: String, folder: PCFolder)], last: Try?) -> [(pane: String, folder: PCFolder?)] {
+        if let pane { return [(pane, folder)] }
+        let first = last?.pane ?? open.first?.pane ?? "A"
+        var wanted = open.first { $0.pane == first }?.folder
+        // Since the last try somebody can have opened another folder there. Then that one counts.
+        if let last, last.beside == wanted { wanted = last.isClosed ? nil : last.folder ?? wanted }
+        return [(first, wanted)] + open.filter { $0.pane != first }.map { ($0.pane, $0.folder) }
+    }
+
+    /// Build 86: with the words when it didn't work, for a pane that offers it itself.
     @discardableResult
-    func open(_ row: PCRow, pane: String? = nil, place: String? = nil) async -> BestWay.AwayEnd {
+    func open(_ row: PCRow, pane: String? = nil, folder: PCFolder? = nil) async -> BestWay.AwayEnd {
         guard !isBusy, let server = row.server, let pc = row.fingerprint else { return .stopped }
         isBusy = true
         defer { isBusy = false }
-        let folders = pane == nil ? MyDevices.shared.foldersOf(pc) : []
-        let pane = pane ?? panes[pc] ?? folders.first?.pane ?? "A"
-        let folder = folders.first { $0.pane == pane }
-        panes[pc] = pane
+        let folders = MyDevices.shared.foldersOf(pc), plan = Self.plan(pane: pane, folder: folder, open: folders, last: last[pc])
+        func beside(_ pane: String) -> PCFolder? { folders.first { $0.pane == pane }?.folder }
+        last[pc] = Try(pane: plan[0].pane, folder: plan[0].folder, beside: beside(plan[0].pane))
         problem = nil
         let began = ProcessInfo.processInfo.systemUptime
         do {
             try await lock.open(byHand: true)
             opening = pc
             defer { opening = nil }
-            let session = try await AwayWay.open(server, place: place ?? folder?.place)
-            NXStep.ended(.connect, at: .pc(.away), began: began)
-            panes[pc] = nil
-            TrustedPCs.shared.answersAgain(pc)
-            // What the PC says now is newer than what it said at home.
-            if let details = try? await session.deviceDetails() {
-                PCPages.shared.took(details, of: pc)
-                TrustedPCs.shared.heard(details.away, of: pc)
+            var isOpen = false, closed: Error?
+            for one in plan {
+                do {
+                    let session = try await AwayWay.open(server, place: one.folder?.asked)
+                    try session.mustBe(one.folder, of: pc)
+                    if !isOpen {
+                        isOpen = true
+                        NXStep.ended(.connect, at: .pc(.away), began: began)
+                        last[pc] = nil
+                        TrustedPCs.shared.answersAgain(pc)
+                        // What the PC says now is newer than what it said at home.
+                        if let details = try? await session.deviceDetails() {
+                            PCPages.shared.took(details, of: pc)
+                            TrustedPCs.shared.heard(details.away, of: pc)
+                        }
+                    }
+                    sessions[one.pane] = (session, one.folder, pane == nil && one.folder != nil && one.folder == beside(one.pane))
+                    MyDevices.shared.open(.away(server), in: one.pane)
+                } catch {
+                    // Build 87: the PC is there and doesn't open this folder any more. No other one takes its place, and the next pane has its turn.
+                    if PCWords.isAboutAFolder(error) { closed = closed ?? error } else if !isOpen { throw error } else { break }
+                }
             }
-            sessions[pane] = (session, folder != nil)
-            MyDevices.shared.open(.away(server), in: pane)
-            for other in folders where other.pane != pane {
-                guard let more = try? await AwayWay.open(server, place: other.place) else { break }
-                sessions[other.pane] = (more, true)
-                MyDevices.shared.open(.away(server), in: other.pane)
-            }
-            return .open
+            guard let closed else { return .open }
+            let words = NXProblem.text(closed, doing: .connect, at: .pc(.away))
+            problem = AwayProblem(pc: pc, words: words)
+            if isOpen { return .open }
+            last[pc]?.isClosed = true
+            return .no(words)
         } catch {
             let words = NXProblem.text(error, doing: .connect, at: .pc(.away))
             if let no = error as? AwayWay.Refused {
@@ -548,7 +584,7 @@ final class AwayOpening: ObservableObject {
     }
 
     /// The pane takes its connection.
-    func take(_ pane: String) -> (session: WebDAVSession, keeps: Bool)? { sessions.removeValue(forKey: pane) }
+    func take(_ pane: String) -> (session: WebDAVSession, folder: PCFolder?, keeps: Bool)? { sessions.removeValue(forKey: pane) }
     func seen() { problem = nil }
 }
 
@@ -561,18 +597,21 @@ extension PCRow {
 struct NotHereLine: View {
     @ObservedObject var pane: Pane
     let pc: String
+    /// The one that was open here.
+    let folder: PCFolder
     let label: String
     @ObservedObject private var bridge = USBBridgeService.shared
 
     var body: some View {
         if let info = pane.infoNow(onWiFi: WiFiStatus.shared.isOnWiFi) { Text(info).font(.footnote) }
-        OpenOutsideButton(pc: pc, pane: label) { pane.info = $0 }
+        OpenOutsideButton(pc: pc, folder: folder, pane: label) { pane.info = $0 }
     }
 }
 
 /// Build 86: in a pane whose last folder was one of a PC that isn't here. Nothing, when Away isn't set up for it.
 struct OpenOutsideButton: View {
     let pc: String
+    let folder: PCFolder
     /// The name of the pane, "A" for example.
     let pane: String
     let didntWork: (String) -> Void
@@ -590,7 +629,7 @@ struct OpenOutsideButton: View {
             .font(.footnote).foregroundStyle(.secondary)
         } else if let row = devices.rows().first(where: { $0.fingerprint == pc }), let words = row.outside().button {
             Button(words, systemImage: "globe") {
-                Task { if case let .no(words) = await outside.open(row, pane: pane) { didntWork(words) } }
+                Task { if case let .no(words) = await outside.open(row, pane: pane, folder: folder) { didntWork(words) } }
             }
             .disabled(outside.opening != nil)
             .accessibilityIdentifier("pane-away-open-" + pane)

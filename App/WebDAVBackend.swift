@@ -527,9 +527,6 @@ final class SavedWebDAVServers: ObservableObject {
     private let defaults: UserDefaults
     private let keys: any TrustKeyStoring
     @Published private(set) var all: [SavedWebDAVServer] = []
-    /// Build 83, part 2: old entry IDs replaced by a moved entry (same certificate and path) in this run,
-    /// so a second pane restoring the old ID follows the move instead of failing.
-    private var replacedIDs: [String: String] = [:]
 
     init(defaults: UserDefaults = .standard, keys: any TrustKeyStoring = KeychainStore.webDAV) {
         self.defaults = defaults
@@ -597,41 +594,29 @@ final class SavedWebDAVServers: ObservableObject {
             if USBSettings.shared.wifiLinkServerID == old.id { USBSettings.shared.wifiLinkServerID = server.id }
             ServersOnPCs.shared.moved(from: SavedServer.id(old), to: SavedServer.id(server))
             forget(old)
-            for (k, v) in replacedIDs where v == old.id { replacedIDs[k] = server.id }
-            replacedIDs[old.id] = server.id
         }
         return true
-    }
-
-    /// Looks up a saved server by ID, following a same-certificate move performed by another pane.
-    func entry(forID id: String) -> SavedWebDAVServer? {
-        if let direct = all.first(where: { $0.id == id }) { return direct }
-        guard let movedID = replacedIDs[id] else { return nil }
-        return all.first(where: { $0.id == movedID })
     }
 
     func forget(_ server: SavedWebDAVServer) {
         keys.remove(account: server.id)
         all.removeAll { $0.id == server.id }
-        replacedIDs = replacedIDs.filter { $0.value != server.id }
         NXRouteSpeeds.shared.forget(peerID: server.pinnedCertSHA256)
         persist()
         ServersOnPCs.shared.forgot(SavedServer.id(server))
     }
 
     func match(_ session: WebDAVSession) -> SavedWebDAVServer? {
-        // Build 86: from outside a PC has another address. It is the same saved PC all the same.
-        if session.link == .away {
-            return all.first {
-                $0.isCompanion && CompanionPeer.same(session.capabilities.peerID, pinned: $0.pinnedCertSHA256)
-                    && WebDAVSession.samePath(URL(string: $0.urlString)?.path ?? "/", session.basePath)
-            }
-        }
-        return all.first {
+        let byAddress = all.first {
             $0.urlString.caseInsensitiveCompare(session.baseURLString) == .orderedSame
                 && $0.authKind == session.auth.kind
                 && $0.username.caseInsensitiveCompare(session.auth.username) == .orderedSame
         }
+        guard session.capabilities.isCompanion, let pc = CompanionPeer.normalized(session.capabilities.peerID) else { return byAddress }
+        // Build 87: on the cable and from outside a PC has another address, and its address at home can belong to another PC by now.
+        func isIt(_ server: SavedWebDAVServer) -> Bool { PCRow.fingerprint(of: server) == pc }
+        if let byAddress, isIt(byAddress) || PCRow.fingerprint(of: byAddress) == nil { return byAddress }
+        return all.first { $0.isCompanion && isIt($0) && WebDAVSession.samePath(URL(string: $0.urlString)?.path ?? "/", session.basePath) }
     }
 
     private func persist() {
@@ -1129,6 +1114,14 @@ final class WebDAVSession: @unchecked Sendable {
     func child(_ base: String, _ name: String) -> String {
         let norm = Self.normalizePath(base)
         return norm == "/" ? "/" + name : norm + "/" + name
+    }
+
+    /// Build 87: the folder that was saved, on the PC that was meant (by certificate), or none.
+    func mustBe(_ folder: PCFolder?, of pc: String? = nil) throws {
+        func stop(_ words: String, _ why: NXWhy) -> ExplorerError { disconnect(); return ExplorerError(words, why: why) }
+        // The connection itself has checked a pinned certificate already.
+        if let pc, !CompanionPeer.same(capabilities.peerID ?? pinnedCertSHA256, pinned: pc) { throw stop(PCWords.notSaved, .otherKey) }
+        if let words = folder?.whyNot(capabilities.rootID) { throw stop(words, .notFound) }
     }
 
     func sameServer(as other: WebDAVSession) -> Bool {
@@ -2124,11 +2117,15 @@ final class WebDAVSession: @unchecked Sendable {
         }
 
         // Build 87: another folder than the one that was asked for, also one of an older Companion, never takes its place.
-        if let place, caps.isCompanion, caps.placeID != place {
-            urlSession.invalidateAndCancel()
-            tell(caps.places, of: caps.peerID)
-            let isGone = caps.places?.contains { $0.id == place } == true
-            throw ExplorerError(isGone ? PCWords.gone : PCWords.closed, status: isGone ? 404 : 403, why: isGone ? .notFound : .refused)
+        if let place, caps.isCompanion {
+            if let why = PCPlace.whyNot(place, opened: caps.placeID, places: caps.places) {
+                urlSession.invalidateAndCancel()
+                tell(caps.places, of: caps.peerID)
+                let isGone = why == PCWords.gone
+                throw ExplorerError(why, status: isGone ? 404 : 403, why: isGone ? .notFound : .refused)
+            }
+            // Every later request names it too, also when the PC is a newer one by then.
+            caps.placeID = place
         }
         tell(caps.places, of: caps.peerID)
 

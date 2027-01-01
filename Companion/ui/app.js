@@ -832,9 +832,10 @@ async function pollTransfers() {
 }
 
 /* conflicts: the engine waits until you choose */
-const askEl = $("#ask"); let asking = null;
+const askEl = $("#ask"); let asking = null, askSent = false, askHide = 0;
 function askConflict(t) {
-  if (asking || !t.conflict) return; asking = t.id; const c = t.conflict, where = /^[\\/]*$/.test(c.dest_dir) ? "this place" : baseName(c.dest_dir);
+  // The one before may still be on its way out. Its end must not take this one along.
+  if (asking || !t.conflict) return; clearTimeout(askHide); asking = t.id; const c = t.conflict, where = /^[\\/]*$/.test(c.dest_dir) ? "this place" : baseName(c.dest_dir);
   $("#askT").textContent = "Name already exists";
   $("#askP").innerHTML = `“${esc(c.name)}” already exists in <b>${esc(where)}</b>. ${esc(c.no_replace || "Replace overwrites it.")} Keep both adds a number to the new copy.`;
   $("#askRows").innerHTML = [["New", c.is_dir, c.src_size, c.src_mtime], ["There", c.dst_is_dir, c.dst_size, c.dst_mtime]]
@@ -845,13 +846,14 @@ function askConflict(t) {
   askEl.hidden = false; requestAnimationFrame(() => askEl.classList.add("on")); $("[data-c=keep]", askEl).focus();
 }
 $$("[data-c]", askEl).forEach(b => b.addEventListener("click", async () => {
-  const id = asking; if (!id) return;
-  askEl.classList.remove("on"); setTimeout(() => { askEl.hidden = true; }, 220);
+  const id = asking; if (!id || askSent) return; askSent = true;
+  askEl.classList.remove("on"); askHide = setTimeout(() => { askEl.hidden = true; }, 220);
   try {
     if (b.dataset.c === "stop") await api(`/_nx_ui/jobs/control?id=${q(id)}&action=cancel`, { method: "POST" });
     else await api(`/_nx_ui/jobs/answer?id=${q(id)}`, { method: "POST", json: { choice: b.dataset.c, all: $("#askAll").checked } });
   } catch (e) { fail(e); }
-  asking = null; pollSoon();
+  // What was asked for before this answer still has the old question in it.
+  appliedPoll = pollSequence; asking = null; askSent = false; pollSoon();
 }));
 
 /* operation bar on This PC: the latest job, one at a time */
@@ -2798,8 +2800,8 @@ async function dvCopy(d, id) {
    every page, and a bar on every page says that a new one has come. */
 const txBtn = $("#txBtn"), txBar = $("#txBar"), txScrim = $("#txScrim"), txList = $("#txList"), txTo = $("#txTo"), txText = $("#txText");
 /* `to`, `name`: the device that the text in the field is for. `auto`: it was the only one, nobody tapped it. `begun`: something stands in the field.
-   `kept`: texts that were begun for other devices. `asked` and `shown` count the questions for the list, so that an older answer is known. */
-const TX = { open: false, to: "", name: "", auto: false, begun: false, kept: new Map(), hidden: new Set(), bar: "", rows: "", who: "", item: null, from: null, hide: 0, asked: 0, shown: 0, texts: [] };
+   `draft`: the text in the field, as one thing, with the number that it is sent under. `kept`: texts that were begun for other devices. `asked` and `shown` count the questions for the list, so that an older answer is known. */
+const TX = { open: false, to: "", name: "", auto: false, begun: false, draft: null, kept: [], hidden: new Set(), bar: "", rows: "", who: "", from: null, hide: 0, asked: 0, shown: 0, texts: [] };
 const TX_LIFE = 3600_000;
 txBtn.innerHTML = dvIcon("text");
 const txMay = d => d.state === "approved" && dvHere(d) && (d.allow || []).includes("clipboard");
@@ -2811,13 +2813,13 @@ function txMeant() {
   const written = !!txText.value.trim();
   if (!written && TX.auto) { TX.to = ""; TX.auto = false; }
   if (written && !TX.begun && !TX.to) { const d = txChosen(DV.devs, ""); if (d) { TX.to = d.pairing_id; TX.name = dvName(d); TX.auto = true; } }
-  TX.begun = written;
+  TX.begun = written; TX.draft = written ? TX.draft || { item: null } : null;
 }
-/* Somebody has chosen this device. In an empty field the text comes back that was begun for it. */
+/* Somebody has chosen this device. In an empty field the text comes back that was begun for it, the newest one first. */
 function txFor(pid) {
-  const d = DV.devs.find(x => x.pairing_id === pid), kept = TX.kept.get(pid);
+  const d = DV.devs.find(x => x.pairing_id === pid), kept = TX.kept.findLast(k => k.to === pid);
   TX.to = pid; TX.auto = false; TX.name = d ? dvName(d) : kept?.name || "";
-  if (kept && !TX.begun) { txText.value = kept.text; TX.begun = true; TX.kept.delete(pid); }
+  if (kept && !TX.begun) { txText.value = kept.text; TX.begun = true; TX.draft = kept.draft; TX.kept = TX.kept.filter(k => k !== kept); }
 }
 const txAgo = sec => sec < 60 ? "just now" : `${Math.floor(sec / 60)} min ago`;
 const txBegins = t => esc(t.begins) + (t.chars > t.begins.length ? "…" : "");
@@ -2879,8 +2881,8 @@ function txOld() {
 function txOpen(pid = "", from = null) {
   clearTimeout(TX.hide); TX.open = true; TX.from = from; txMeant();
   // "Send text" on the page of another device begins a text of its own. The one that was begun waits for its device.
-  if (TX.begun && pid && TX.to && pid !== TX.to) { TX.kept.set(TX.to, { text: txText.value, name: TX.name }); txText.value = ""; TX.begun = false; }
-  if (pid) txFor(pid); else if (!TX.begun) txFor([...TX.kept.keys()].pop() || "");
+  if (TX.begun && pid && TX.to && pid !== TX.to) { TX.kept.push({ to: TX.to, text: txText.value, name: TX.name, draft: TX.draft }); txText.value = ""; TX.begun = false; TX.draft = null; }
+  if (pid) txFor(pid); else if (!TX.begun) txFor(TX.kept.at(-1)?.to || "");
   if (!TX.rows) txPut(`<p class="dvp">One moment…</p>`);
   txScrim.hidden = false; requestAnimationFrame(() => txScrim.classList.add("on")); txDraw(); txText.focus();
 }
@@ -2890,21 +2892,27 @@ function txClose() {
   TX.from?.isConnected && TX.from.focus(); TX.from = null; trustLoad();
 }
 async function txPaste() {
+  // Windows can ask first whether this window may read. The text is for what stands there now, and not for what stands there then.
+  txMeant(); const { draft, to } = TX, only = to ? null : txChosen(DV.devs, "");
   let text = ""; try { text = await navigator.clipboard.readText(); } catch (e) { txText.focus(); toast("warn", "Press Ctrl+V to paste"); return; }
   if (!text) { toast("warn", "There is no text to paste"); return; }
-  txText.setRangeText(text, txText.selectionStart, txText.selectionEnd, "end"); txMeant(); txText.focus();
+  if (TX.draft !== draft || TX.to !== to) { toast("warn", "Something else stands there now. Press Paste again."); return; }
+  if (only && !TX.to) { TX.to = only.pairing_id; TX.name = dvName(only); TX.auto = true; }
+  txText.setRangeText(text, txText.selectionStart, txText.selectionEnd, "end"); txDraw(); txText.focus();
 }
 async function txSend() {
   txMeant();
   const d = txChosen(DV.devs, TX.to), text = txText.value; if (!d) return; if (!text.trim()) { txText.focus(); return; }
   // The same text keeps its number until it has arrived, so a second try never shows it twice.
-  if (!TX.item || TX.item.text !== text || TX.item.pid !== d.pairing_id) TX.item = { text, pid: d.pairing_id, id: [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, "0")).join("") };
-  const b = txScrim.querySelector('[data-tx="send"]'), item = TX.item; b.disabled = true;
+  const draft = TX.draft;
+  if (!draft.item || draft.item.text !== text || draft.item.pid !== d.pairing_id) draft.item = { text, pid: d.pairing_id, id: [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, "0")).join("") };
+  const b = txScrim.querySelector('[data-tx="send"]'), item = draft.item; b.disabled = true;
   try {
     await api("/_nx_ui/clipboard/send", { method: "POST", json: { pairing_id: d.pairing_id, id: item.id, text } });
-    if (TX.item === item) TX.item = null;
-    // Only the text that has arrived goes. What was written meanwhile stays.
-    if (txText.value === text) { txText.value = ""; txMeant(); }
+    if (draft.item === item) draft.item = null;
+    // Only the text that has arrived goes, also when it was put aside meanwhile. What was written since, or is for another device now, stays.
+    if (TX.draft !== draft) TX.kept = TX.kept.filter(k => k.draft !== draft || k.text !== text);
+    else if (txText.value === text && TX.to === d.pairing_id) { txText.value = ""; txMeant(); }
     toast("ok", `Sent to ${dvName(d)}`);
   }
   catch (e) { fail(e, "Couldn't send the text"); }
@@ -2995,11 +3003,12 @@ function homePinsDraw() {
   if (f) $$(".hmpin", box).find(c => c.dataset.path === f)?.focus();
 }
 function pinsLook() {
+  // With nothing to ask it ends at once, so its end is written down after it, and not inside.
   return HP.now ||= (async () => {
     const paths = pinsOf();
     try { if (paths.length) { const { there } = await api("/_nx_ui/pc/there", { method: "POST", json: { paths } }); paths.forEach((p, i) => HP.there.set(p, there[i] !== false)); } } catch (e) {}
-    HP.now = null; homePinsDraw();
-  })();
+    homePinsDraw();
+  })().finally(() => { HP.now = null; });
 }
 function homeLook() { if (cur === "home" && !document.hidden) { rootsLoad(); pinsLook(); } }
 async function homeOpen(path, pin) {

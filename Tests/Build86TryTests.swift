@@ -140,7 +140,7 @@ final class Build86TryTests: XCTestCase {
             SavedWebDAVServers.shared.forget(one)
             for end in [".spot", ".active", ".place"] { UserDefaults.standard.removeObject(forKey: "savedFolder." + label + end) }
         }
-        let spot = PaneSpot(kind: .webdav, id: one.id, path: ["Photos"])
+        let spot = PaneSpot(kind: .webdav, place: "0123456789abcdef", id: one.id, path: ["Photos"], pc: pc, root: "its own mark")
         UserDefaults.standard.set(try JSONEncoder().encode(spot), forKey: key)
         let pane = Pane(label: label)
         pane.isOffWiFi = { true }
@@ -149,6 +149,7 @@ final class Build86TryTests: XCTestCase {
         XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - began, 3)
         XCTAssertEqual(pane.info, AwayWords.notHere("Fixture PC", opens: false), "Away isn't set up for it")
         XCTAssertEqual(pane.notHere, pc)
+        XCTAssertEqual(pane.notHereFolder?.folder, PCFolder(place: "0123456789abcdef", root: "its own mark", path: "/Photos"), "the way from outside opens this one")
         XCTAssertEqual(UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(PaneSpot.self, from: $0) }, spot)
         await pane.open(.appFiles)
         XCTAssertNil(pane.notHere, "the button goes with the next folder")

@@ -5125,7 +5125,25 @@ fn spawn_send_to_iphone(
             }
             let count = plan.len();
             let mut sent_files = 0;
+            // What this job has put there.
             let mut reserved = std::collections::HashSet::new();
+            // Build 87: "Replace" for all counts for the files that were there when it was said, each with the iPhone's mark of its state.
+            let mut seen: HashMap<String, String> = HashMap::new();
+            let look = |rest: &[(PathBuf, String, u64)]| {
+                let mut seen = HashMap::new();
+                let folders: std::collections::BTreeSet<&String> = rest.iter().map(|(_, dest, _)| dest).collect();
+                for dest in folders {
+                    if job.cancelled() { break; }
+                    let target = format!("/_nx_usb/files/list?root={}&path={}", encode_query_component(&root), encode_query_component(dest));
+                    // Without an answer these are asked one by one.
+                    let Ok((200, body)) = router.call("GET", &target) else { continue };
+                    let list: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                    for row in list["entries"].as_array().into_iter().flatten() {
+                        if let (Some(name), Some(version)) = (row["name"].as_str(), row["version"].as_str()) { seen.insert(iphone_join(dest, name), version.to_string()); }
+                    }
+                }
+                seen
+            };
             // Build 75 (NX075-04): an iPhone that takes uploads in pieces gets each file read once, with
             // no read before the first byte; an older one gets the Build 74 upload.
             let opener = || router.wire();
@@ -5143,6 +5161,10 @@ fn spawn_send_to_iphone(
                 let changed = crate::pc_files::epoch(fs::metadata(path).and_then(|m| m.modified()));
                 let mut candidate = name.clone();
                 let mut suffix = 1;
+                // Build 87: the iPhone has refused this file, because another one has the name by now. Then it is asked again, and the file
+                // is sent once more. `refused`: what was approved then, and the iPhone's words.
+                let mut refused: Option<(String, String)> = None;
+                'again: loop {
                 let target = loop {
                     job.checkpoint().map_err(|_| SEND_CANCELLED.to_string())?;
                     let path = iphone_join(dest, &candidate);
@@ -5154,16 +5176,26 @@ fn spawn_send_to_iphone(
                     }
                     let stat: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
                     let version = stat["version"].as_str().ok_or("Missing iPhone file version.")?;
-                    if version.is_empty() { reserved.insert(path.to_lowercase()); break Some((format!("{params}&overwrite=0"), params)); }
+                    // Nothing has changed there, so it isn't about the name.
+                    if let Some((_, words)) = refused.take().filter(|(approved, _)| approved == version) {
+                        return Err(if words.is_empty() { format!("The iPhone refused “{name}” (HTTP 412).") } else { words });
+                    }
+                    if version.is_empty() { break Some((format!("{params}&overwrite=0"), params, path, String::new())); }
                     let choice = if suffix > 1 || reserved.contains(&path.to_lowercase()) { crate::jobs::Choice::KeepBoth } else {
-                        job.ask(phone_clash(&name, dest, *size, changed, &stat)).map_err(|_| SEND_CANCELLED.to_string())?
+                        let known = seen.get(&path).is_some_and(|then| then == version);
+                        let (choice, for_all) = job.ask(phone_clash(&name, dest, *size, changed, &stat), known).map_err(|_| SEND_CANCELLED.to_string())?;
+                        if for_all && choice == crate::jobs::Choice::Replace {
+                            seen = look(&plan[i..]);
+                            // This one as the question has shown it.
+                            seen.insert(path.clone(), version.to_string());
+                        }
+                        choice
                     };
                     match choice {
                         crate::jobs::Choice::Skip => { job.add_bytes(*size); break None; }
                         crate::jobs::Choice::Replace => {
                             if stat["folder"].as_bool() != Some(false) { return Err("A file cannot replace a folder.".into()); }
-                            reserved.insert(path.to_lowercase());
-                            break Some((format!("{params}&overwrite=1&version={}",encode_query_component(version)), params.clone()));
+                            break Some((format!("{params}&overwrite=1&version={}",encode_query_component(version)), params.clone(), path, version.to_string()));
                         }
                         crate::jobs::Choice::KeepBoth => {
                             suffix += 1;
@@ -5174,7 +5206,7 @@ fn spawn_send_to_iphone(
                         }
                     }
                 };
-                let Some((params, check_params)) = target else { continue };
+                let Some((params, check_params, sent_to, approved)) = target else { break 'again };
                 if in_pieces {
                     let cancelled = || job.cancelled() || cfg.phone_tunnels.key_withdrawn(&pin);
                     let item_bytes = AtomicU64::new(0);
@@ -5208,6 +5240,13 @@ fn spawn_send_to_iphone(
                     crate::nxlog::event("phone_reply",&job.id,serde_json::json!({"item":i+1,"status":code,"outcome":word}));
                     match outcome {
                         PieceSend::Kept(_) => clock.lock().unwrap_or_else(|p| p.into_inner()).kept(*size),
+                        PieceSend::Refused(412, msg) => {
+                            let counted = item_bytes.swap(0, Ordering::Relaxed);
+                            job.take_back(counted);
+                            clock.lock().unwrap_or_else(|p| p.into_inner()).retried(counted);
+                            refused = Some((approved, msg));
+                            continue 'again;
+                        }
                         PieceSend::Refused(code, msg) => {
                                     return Err(if msg.is_empty() { format!("The iPhone refused “{name}” (HTTP {code}).") } else { msg });
                         }
@@ -5222,9 +5261,10 @@ fn spawn_send_to_iphone(
                             return Err(format!("NewExplorer couldn't confirm whether “{name}” was saved on the iPhone. It is still on this PC. Check the iPhone folder before sending it again."));
                         }
                     }
+                    reserved.insert(sent_to.to_lowercase());
                     sent_files += 1;
                     confirmed.set(sent_files);
-                    continue;
+                    break 'again;
                 }
                 // Build 74 (NX074-05): fingerprint the file first; the iPhone keeps it only with these bytes.
                 let cancelled = || job.cancelled() || cfg.phone_tunnels.key_withdrawn(&pin);
@@ -5286,11 +5326,19 @@ fn spawn_send_to_iphone(
                 crate::nxlog::event("phone_reply",&job.id,serde_json::json!({"item":i+1,"status":code}));
                 if !(200..300).contains(&code) {
                     let msg = String::from_utf8_lossy(&body).trim().to_string();
+                    if code == 412 {
+                        job.take_back(sent);
+                        refused = Some((approved, msg));
+                        continue 'again;
+                    }
                     return Err(if msg.is_empty() { format!("The iPhone refused “{name}” (HTTP {code}).") } else { msg });
                 }
                 clock.lock().unwrap_or_else(|p| p.into_inner()).kept(*size);
+                reserved.insert(sent_to.to_lowercase());
                 sent_files += 1;
                 confirmed.set(sent_files);
+                break 'again;
+                }
             }
             Ok(sent_files)
         })();
@@ -5534,6 +5582,9 @@ mod answer_watch_tests {
         assert_eq!(none.short(), None);
     }
 }
+
+#[cfg(test)]
+mod send_table;
 
 #[cfg(test)]
 mod tests {
@@ -7139,7 +7190,7 @@ mod tests {
     }
 
     // Drive the same dispatch and proxy functions with real loopback sockets.
-    fn ir_fixture() -> (Arc<UsbBridgeConfig>, Arc<RwLock<UsbStatusSnapshot>>, Arc<UiSession>, TcpListener, TcpListener) {
+    pub(super) fn ir_fixture() -> (Arc<UsbBridgeConfig>, Arc<RwLock<UsbStatusSnapshot>>, Arc<UiSession>, TcpListener, TcpListener) {
         let local = TcpListener::bind("127.0.0.1:0").unwrap();
         let phone = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = phone.local_addr().unwrap().port();

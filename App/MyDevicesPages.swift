@@ -62,7 +62,7 @@ struct MyDevicesHost: ViewModifier {
     let panesAway: () -> Set<String>
     let foldersOutside: () -> Set<String>
     let serversInPanes: () -> Set<String>
-    let foldersOf: (String) -> [(pane: String, place: String?)]
+    let foldersOf: (String) -> [(pane: String, folder: PCFolder)]
     /// A copy runs, so the app goes on behind.
     let copies: () -> Bool
     /// Brings the pane to the front that is going to open something.
@@ -287,7 +287,7 @@ struct MyDevicesPanel: View {
         .accessibilityIdentifier("device-row")
         // The short menu.
         .contextMenu {
-            OpenInPane { devices.openFiles(of: row, in: $0) }
+            OpenFilesOf(row: row)
             if row.open {
                 if row.here {
                     if row.atHome { Button("Send text", systemImage: "doc.on.clipboard") { devices.page = .init(id: row.id, sendsText: true) } }
@@ -381,6 +381,18 @@ struct OpenInPane: View {
     }
 }
 
+/// Build 87: before the panes the folders, when the PC opens more than one for this iPhone.
+struct OpenFilesOf: View {
+    let row: PCRow
+    var body: some View {
+        let places = PCPlace.toChoose(row.record?.places)
+        if places.isEmpty { OpenInPane { MyDevices.shared.openFiles(of: row, in: $0) } }
+        ForEach(places) { place in
+            Menu(place.name, systemImage: "folder") { OpenInPane { MyDevices.shared.openFiles(of: row, place: place.id, in: $0) } }
+        }
+    }
+}
+
 /// Build 87: asked once about a saved server that may be one of the PCs in the list. Under its row, and in the pane that has it open.
 struct IsThisPC: View {
     let server: SavedServer
@@ -415,6 +427,26 @@ struct PaneAsksForItsPC: View {
                 IsThisPC(server: server, pc: pc, name: row.titleWithTag)
             }
         }
+    }
+}
+
+/// Build 87: which PC an old favorite means, when more than one can have been at its address. Asked once.
+struct AsksWhichPC: ViewModifier {
+    @ObservedObject var pane: Pane
+
+    func body(content: Content) -> some View {
+        content.alert("Which PC is “\(pane.whichPC?.favorite.title ?? "")” on?", isPresented: Binding(get: { pane.whichPC != nil }, set: { if !$0 { pane.whichPC = nil } }),
+                      presenting: pane.whichPC) { question in
+            let rows = MyDevices.shared.rows()
+            ForEach(question.pcs) { server in
+                // Two PCs with the same name are told apart as in My devices.
+                Button(rows.first { $0.fingerprint == PCRow.fingerprint(of: server) }?.titleWithTag ?? server.title) {
+                    NXDiagnostics.asOne { Task { await pane.opens(question, on: server) } }
+                }
+                .accessibilityIdentifier("which-pc")
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in Text(PCWords.askWhich) }
     }
 }
 
@@ -593,14 +625,7 @@ struct DevicePage: View {
     @ViewBuilder private func buttons(_ row: PCRow) -> some View {
         if row.here || row.server == nil {
             HStack(spacing: 10) {
-                Menu {
-                    let places = PCPlace.toChoose(row.record?.places)
-                    if places.isEmpty { OpenInPane { devices.openFiles(of: row, in: $0) } }
-                    // Build 87: the PC opens more than one folder for this iPhone.
-                    ForEach(places) { place in
-                        Menu(place.name, systemImage: "folder") { OpenInPane { devices.openFiles(of: row, place: place.id, in: $0) } }
-                    }
-                } label: { BigButton(title: "Open files", symbol: "folder", filled: true) }
+                Menu { OpenFilesOf(row: row) } label: { BigButton(title: "Open files", symbol: "folder", filled: true) }
                     .menuOrder(.fixed)
                     .accessibilityIdentifier("device-open-files")
                 if row.open, let server = row.server {

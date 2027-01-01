@@ -71,6 +71,12 @@ enum PCWords {
     static let adds = "In this folder of the PC, this iPhone may look, copy and add. What is there already stays as it is."
     static let closed = "This PC doesn’t open this folder for this iPhone any more."
     static let gone = "This folder isn’t on the PC now. Its drive may not be connected, or it was moved or deleted."
+    static let another = "On the PC this is another folder now than the one that was saved, or its drive isn’t connected. Choose a folder again from the location menu."
+    static let notSaved = "The PC of this folder isn’t saved on this iPhone any more. Add it again, or choose another folder."
+    static let onlyAddress = "The folder that was open here was saved with an address only, and that can be another PC now. Choose it again from the location menu."
+    static let askWhich = "It was saved with an address only, and that can be another PC now. The app remembers your answer."
+    /// The PC has answered and doesn't open this folder, so no other way to it helps.
+    static func isAboutAFolder(_ error: Error) -> Bool { (error as? ExplorerError)?.errorDescription.map([closed, gone, another, notSaved].contains) ?? false }
     static let changeIt = "You change it on the PC, in My devices."
 }
 

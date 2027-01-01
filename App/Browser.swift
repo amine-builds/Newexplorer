@@ -154,9 +154,17 @@ final class Pane: ObservableObject {
     @Published private(set) var savedFolderName: String?
     @Published var bookmarkWarning: String?
     @Published var info: String?
-    /// Build 86: the last folder was one of this PC (by certificate), and it isn't here because this iPhone isn't on Wi-Fi.
-    @Published private(set) var notHere: String?
-    private var missing: String?
+    /// Build 86: the last folder was one of a PC that isn't here because this iPhone isn't on Wi-Fi. Build 87: which folder, for the way from
+    /// outside.
+    @Published private(set) var notHereFolder: PaneSpot?
+    /// That PC, by certificate.
+    var notHere: String? { notHereFolder?.pc }
+    private var missing: PaneSpot?
+    /// Build 87: an old favorite that can be on more than one PC. `then`: what comes after it has opened.
+    struct WhichPC {
+        let favorite: FavoriteLocation, pcs: [SavedWebDAVServer], then: (() -> Void)?
+    }
+    @Published var whichPC: WhichPC?
     /// Build 87: what the pane said about that, and what it says when this iPhone is on Wi-Fi again.
     private var aboutWiFi: (off: String, on: String)?
     func infoNow(onWiFi: Bool) -> String? {
@@ -453,7 +461,7 @@ final class Pane: ObservableObject {
             await open(.place(.onMyIPhone), recordHistory: false)
         }
         else { await refresh() }
-        if let note { info = note; notHere = missing }
+        if let note { info = note; notHereFolder = missing }
     }
     private var spotKey: String { savedFolderKey + ".spot" }
     // Saves where the pane is, so it reopens in the same folder after a relaunch.
@@ -469,7 +477,8 @@ final class Pane: ObservableObject {
         if case .archive = location { return nil }
         return spot(for: location, requireRestoreKey: false)
     }
-    func openFavorite(_ favorite: FavoriteLocation) async {
+    /// `then`: only when it has opened. Otherwise the pane says why not.
+    func openFavorite(_ favorite: FavoriteLocation, then: (() -> Void)? = nil) async {
         do {
             if let data = favorite.bookmark {
                 let (grant, _) = try FolderGrant.restore(data)
@@ -480,13 +489,37 @@ final class Pane: ObservableObject {
                 // Open directly without overwriting the pane's saved "Reopen" bookmark.
                 await open(.folder(grant, url))
             } else {
+                if favorite.spot.kind == .webdav, case let .unclear(pcs) = favorite.spot.owner(in: SavedWebDAVServers.shared.all) {
+                    whichPC = WhichPC(favorite: favorite, pcs: pcs, then: then)
+                    return
+                }
                 var note: String?
-                if !(await restore(favorite.spot, note: &note, recordHistory: true)) {
+                guard await restore(favorite.spot, note: &note, recordHistory: true) else {
                     info = NXProblem.hint(note ?? "This favorite is unavailable.", doing: .restore)
-                    notHere = missing
+                    notHereFolder = missing
+                    return
+                }
+                // An old one learns the PC's mark of its folder, so that it notices when "Shared" is another one.
+                if favorite.spot.pc != nil, favorite.spot.root == nil, let now = favoriteSpot, now.pc == favorite.spot.pc,
+                   now.folder.asked == favorite.spot.folder.asked, now.path == favorite.spot.path {
+                    var spot = favorite.spot
+                    spot.root = now.root
+                    means(favorite, spot)
                 }
             }
+            then?()
         } catch { info = NXProblem.text(error, doing: .restore) }
+    }
+    /// The answer to "Which PC …?". It is asked once.
+    func opens(_ question: WhichPC, on server: SavedWebDAVServer) async {
+        var favorite = question.favorite
+        favorite.spot = favorite.spot.on(server)
+        means(favorite, favorite.spot)
+        await openFavorite(favorite, then: question.then)
+    }
+    private func means(_ favorite: FavoriteLocation, _ spot: PaneSpot) {
+        FavoriteLocations.shared.means(favorite.id, spot)
+        RecentFiles.shared.means(favorite.id, spot)
     }
     private func spot(for location: Location, requireRestoreKey: Bool = true) -> PaneSpot? {
         switch location {
@@ -517,7 +550,10 @@ final class Pane: ObservableObject {
             return PaneSpot(kind: .sftp, id: saved.id, path: SFTPSession.normalizePath(path).split(separator: "/").map(String.init))
         case let .webdav(session, path):
             guard let saved = SavedWebDAVServers.shared.match(session) else { return nil }
-            return PaneSpot(kind: .webdav, place: session.capabilities.placeID.flatMap { $0 == PCPlace.shared ? nil : $0 }, id: saved.id, path: WebDAVSession.normalizePath(path).split(separator: "/").map(String.init))
+            let names = WebDAVSession.normalizePath(path).split(separator: "/").map(String.init), caps = session.capabilities
+            guard caps.isCompanion else { return PaneSpot(kind: .webdav, id: saved.id, path: names) }
+            return PaneSpot(kind: .webdav, place: caps.placeID, id: saved.id, path: names,
+                            pc: CompanionPeer.normalized(caps.peerID) ?? PCRow.fingerprint(of: saved), root: caps.rootID)
         case .selectedFiles, .archive:
             return nil
         }
@@ -569,9 +605,13 @@ final class Pane: ObservableObject {
             note = "Couldn’t reconnect to \(saved.title). Choose it again from the location menu."
             return false
         case .webdav:
-            guard let id = spot.id, let saved = SavedWebDAVServers.shared.entry(forID: id) else { return false }
-            let ticket = generation
             missing = nil
+            // Build 87: the PC counts, and never its address alone.
+            guard case let .server(saved) = spot.owner(in: SavedWebDAVServers.shared.all) else {
+                if case .unclear = spot.owner(in: SavedWebDAVServers.shared.all) { note = PCWords.onlyAddress } else if spot.pc != nil { note = PCWords.notSaved }
+                return false
+            }
+            let ticket = generation
             let pairing = saved.isCompanion ? TrustedPCs.shared.record(for: saved) : nil
             if let pairing, pairing.state != .trusted || pairing.disconnected || pairing.pcPaused {
                 note = Self.restoreRefusal(pairing)
@@ -581,8 +621,8 @@ final class Pane: ObservableObject {
             if saved.isCompanion, !USBBridgeService.shared.hasOnCable(PCRow.fingerprint(of: saved)), await isOffWiFi() {
                 guard generation == ticket else { return true }
                 NXDiagnostics.shared.event("restore_off_wifi")
-                missing = PCRow.fingerprint(of: saved)
-                let words = AwayWords.notHere(saved.title, opens: PCRow.outside(of: missing).button != nil)
+                missing = spot.on(saved)
+                let words = AwayWords.notHere(saved.title, opens: PCRow.outside(of: missing?.pc).button != nil)
                 note = words
                 aboutWiFi = (words, AwayWords.wasNotHere(saved.title))
                 return false
@@ -607,11 +647,11 @@ final class Pane: ObservableObject {
                 }
             }
             do {
-                if try await connectWebDAV(saved, place: spot.place, path: spot.path, recordHistory: recordHistory, restoring: true) { return true }
+                if try await connectWebDAV(saved, spot: spot, recordHistory: recordHistory, restoring: true) { return true }
             } catch {
                 if generation != ticket { return true }
                 let words = NXProblem.text(error, doing: .restore, at: saved.isCompanion ? .pc(.wifi) : NXPlace(.webdav))
-                if words == WebDAVSession.shareCheckMessage || words == WebDAVSession.sharePairMessage {
+                if words == WebDAVSession.shareCheckMessage || words == WebDAVSession.sharePairMessage || PCWords.isAboutAFolder(error) {
                     note = words
                     return false
                 }
@@ -641,9 +681,11 @@ final class Pane: ObservableObject {
         guard let code = (error as? URLError)?.code else { return false }
         return [.networkConnectionLost, .notConnectedToInternet, .timedOut, .cannotConnectToHost, .cannotFindHost].contains(code)
     }
-    // Connects to a remembered WebDAV / Companion server. False when its credentials are missing.
+    // Connects to a remembered WebDAV / Companion server. False when its credentials are missing. Build 87: `place` is a folder of the PC that was
+    // chosen now, and `spot` one that was saved, which opens itself or nothing.
     @discardableResult
-    func connectWebDAV(_ saved: SavedWebDAVServer, place: String? = nil, path: [String] = [], recordHistory: Bool = true, restoring: Bool = false) async throws -> Bool {
+    func connectWebDAV(_ saved: SavedWebDAVServer, place: String? = nil, spot: PaneSpot? = nil, recordHistory: Bool = true, restoring: Bool = false) async throws -> Bool {
+        let place = saved.isCompanion ? spot?.folder.asked ?? place : nil
         guard let auth = SavedWebDAVServers.shared.auth(for: saved) else { return false }
         let record = restoring && saved.isCompanion ? TrustedPCs.shared.record(for: saved) : nil
         let grant = record.flatMap { TrustedPCGrants.shared.grant(for: $0.fingerprint) }
@@ -662,7 +704,7 @@ final class Pane: ObservableObject {
         // cable is the only way.
         let bridge = USBBridgeService.shared
         let overCable = saved.isCompanion && (!restoring || !WiFiStatus.shared.isOnWiFi) && !(bridge.wifiOutboundReady && bridge.linkedServerID == saved.id)
-            ? await bridge.cableSession(to: PCRow.fingerprint(of: saved), place: place) : nil
+            ? try await bridge.cableFolder(of: PCRow.fingerprint(of: saved), place: place) : nil
         do {
             // Build 85: a PC is looked for on this Wi-Fi at the same time, because it may have a new address. An old address can now
             // belong to another PC: then the original pin says no, and that answer is shown unchanged unless the original PC is found.
@@ -674,7 +716,7 @@ final class Pane: ObservableObject {
                 displayName: saved.title
             ) }
         } catch {
-            if error is WebDAVCertificateChallenge || (restoring && !Self.retryListing(error)) { throw error }
+            if error is WebDAVCertificateChallenge || PCWords.isAboutAFolder(error) || (restoring && !Self.retryListing(error)) { throw error }
             // Build 58: plain reason when the iPhone is off Wi-Fi.
             throw WiFiStatus.explain(error)
         }
@@ -683,7 +725,8 @@ final class Pane: ObservableObject {
             return false
         }
         busy = false
-        let target = path.isEmpty ? "/" : "/" + path.joined(separator: "/")
+        if saved.isCompanion, let spot { try session.mustBe(spot.folder, of: spot.pc) }
+        let target = spot?.folder.path ?? "/"
         let previous = location
         func stillAuthorized() -> Bool {
             Self.retainRestore(authorized: authorized()) {
@@ -896,7 +939,7 @@ final class Pane: ObservableObject {
         }
         bookmarkWarning = nil
         info = nil
-        notHere = nil
+        notHereFolder = nil
         query = ""
         location = next
         saveSpot()
@@ -1026,6 +1069,7 @@ struct NewexplorerApp: App {
         #endif
         NXStep.launched()
         NXMetricCollector.shared.start()
+        OldSpots.bind(in: .standard, servers: SavedWebDAVServers.shared.all, trusted: Set(TrustedPCs.shared.records.keys))
         // Build 81: "Delete" and the other red words on iOS's questions can be read.
         QuestionRed.start()
         // Build 75 (NX075-05): transfers with a PC may move between the cable and Wi-Fi.
@@ -1346,12 +1390,12 @@ struct ExplorerView: View {
     }
     /// The panes on the screen that have a folder of this PC open, by the letter or number that they listen to. A way from outside goes to them,
     /// and their folder stays open.
-    private func foldersOf(_ pc: String) -> [(pane: String, place: String?)] {
-        visiblePanes().compactMap { pane -> (pane: String, place: String?)? in
-            guard case let .webdav(session, _) = pane.location, session.capabilities.isCompanion,
+    private func foldersOf(_ pc: String) -> [(pane: String, folder: PCFolder)] {
+        visiblePanes().compactMap { pane -> (pane: String, folder: PCFolder)? in
+            guard case let .webdav(session, path) = pane.location, session.capabilities.isCompanion,
                   CompanionPeer.same(session.capabilities.peerID, pinned: pc) else { return nil }
             let name = tabs.entries.first { $0.pane === pane }.map { String($0.index + 1) } ?? pane.label
-            return (name, session.capabilities.placeID.flatMap { $0 == PCPlace.shared ? nil : $0 })
+            return (name, PCFolder(place: session.capabilities.placeID, root: session.capabilities.rootID, path: path))
         }
     }
 
@@ -2839,8 +2883,8 @@ struct PaneView: View {
         case .away:
             // Build 86: the page of the PC has made the connection already.
             NXDiagnostics.asOne { Task {
-                guard let (session, keeps) = AwayOpening.shared.take(label) else { return }
-                await pane.open(.webdav(session, keeps ? pane.location.folder(for: session) : "/"))
+                guard let (session, folder, keeps) = AwayOpening.shared.take(label) else { return }
+                await pane.open(.webdav(session, keeps ? pane.location.folder(for: session) : folder?.path ?? "/"))
             } }
         case let .share(item): connectSaved(item)
         case let .sftp(item): connectSavedSFTP(item)
@@ -3209,7 +3253,7 @@ struct PaneView: View {
                         // What isn't a file lies on the glass too, like the files.
                         Group {
                             if let warning = pane.bookmarkWarning { Text(warning).font(.footnote) }
-                            if let pc = pane.notHere { NotHereLine(pane: pane, pc: pc, label: label) }
+                            if let folder = pane.notHereFolder, let pc = folder.pc { NotHereLine(pane: pane, pc: pc, folder: folder.folder, label: label) }
                             else if let info = pane.info { Text(info).font(.footnote) }
                             if SavedServer.of(pane.location) != nil { PaneAsksForItsPC(pane: pane) }
                             if let place = currentPlace, pane.found == nil { placeHeader(place) }
@@ -3377,6 +3421,7 @@ struct PaneView: View {
             shareTemporaries.removeAll()
         }) { ActivityView(items: $0.urls).presentationDetents([.medium, .large]) }
         .accentOnEveryPage()
+        .modifier(AsksWhichPC(pane: pane))
         .alert("Compress selected items", isPresented: $zipNaming) {
             TextField("ZIP name", text: $zipName)
             Button("Cancel", role: .cancel) { }
@@ -3617,9 +3662,10 @@ struct PaneView: View {
     // Opens a recently viewed file: its folder in this pane, then the file in the viewer.
     private func openRecent(_ item: RecentFile) {
         Task {
-            await pane.openFavorite(item.folder)
-            if let row = pane.shown.first(where: { $0.name == item.name && !$0.isFolder }) { activate(row) }
-            else { pane.info = "“\(item.name)” is no longer in \(item.folder.title)." }
+            await pane.openFavorite(item.folder) {
+                if let row = pane.shown.first(where: { $0.name == item.name && !$0.isFolder }) { activate(row) }
+                else { pane.info = "“\(item.name)” is no longer in \(item.folder.title)." }
+            }
         }
     }
     // The long-press menu of a row or grid cell.

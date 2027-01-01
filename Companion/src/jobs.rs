@@ -76,7 +76,8 @@ struct Info {
     error: String,
     result: String,
     conflict: Option<Conflict>,
-    answer: Option<Choice>,
+    /// With "Do this for all" or not.
+    answer: Option<(Choice, bool)>,
     answer_all: Option<Choice>,
     cancel: bool,
     pause: bool,
@@ -242,12 +243,17 @@ impl Job {
         self.info.lock().unwrap().kind == "upload"
     }
 
-    /// Asks the window what to do about a clash and waits for the answer.
-    pub fn ask(&self, conflict: Conflict) -> Result<Choice, Stop> {
+    /// The answer that was given "for all".
+    pub fn for_all(&self) -> Option<Choice> { self.info.lock().unwrap().answer_all }
+
+    /// Asks the window what to do about a clash and waits for the answer. The second one: it was given for all just now.
+    ///
+    /// Build 87: "Replace" for all was said about what was there then. `known`: this file was, and it is as it was. For any other one it is
+    /// asked again, and for something that can't be replaced too.
+    pub fn ask(&self, conflict: Conflict, known: bool) -> Result<(Choice, bool), Stop> {
         let mut i = self.info.lock().unwrap();
-        // "Do this for all" with Replace doesn't answer for something that can't be replaced: that one is asked.
-        if let Some(all) = i.answer_all.filter(|all| *all != Choice::Replace || conflict.no_replace.is_empty()) {
-            return Ok(all);
+        if let Some(all) = i.answer_all.filter(|all| *all != Choice::Replace || known && conflict.no_replace.is_empty()) {
+            return Ok((all, false));
         }
         i.answer = None;
         i.conflict = Some(conflict);
@@ -258,12 +264,12 @@ impl Job {
                 i.conflict = None;
                 return Err(Stop::Cancelled);
             }
-            if let Some(choice) = i.answer.take() {
+            if let Some(answer) = i.answer.take() {
                 i.conflict = None;
                 i.state = if i.pause { "pausing" } else { "running" };
                 i.rate_at = Instant::now();
                 i.rate_bytes = i.bytes;
-                return Ok(choice);
+                return Ok(answer);
             }
             i = self.cv.wait_timeout(i, Duration::from_millis(500)).unwrap().0;
         }
@@ -493,7 +499,7 @@ impl Jobs {
         if choice == Choice::Replace && !asked.no_replace.is_empty() {
             return false;
         }
-        i.answer = Some(choice);
+        i.answer = Some((choice, all));
         // The question closes at once, so the window never shows it twice.
         i.conflict = None;
         i.state = if i.pause { "pausing" } else { "running" };
@@ -519,8 +525,8 @@ mod tests {
             let job = job.clone();
             std::thread::spawn(move || {
                 let c = Conflict { name: "a".into(), dest_dir: "/".into(), is_dir: false, dst_is_dir: false, src_size: 1, dst_size: 2, src_mtime: 0.0, dst_mtime: 0.0, no_replace: "" };
-                let first = job.ask(c.clone()).unwrap();
-                let second = job.ask(c).unwrap(); // "for all" answers the next clash by itself
+                let first = job.ask(c.clone(), false).unwrap();
+                let second = job.ask(c, false).unwrap(); // "for all" answers the next clash by itself
                 (first, second)
             })
         };
@@ -529,13 +535,35 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(jobs.answer(&id, Choice::KeepBoth, true));
-        assert_eq!(worker.join().unwrap(), (Choice::KeepBoth, Choice::KeepBoth));
+        assert_eq!(worker.join().unwrap(), ((Choice::KeepBoth, true), (Choice::KeepBoth, false)));
         assert!(jobs.control(&id, "cancel"));
         assert!(job.checkpoint().is_err());
         job.finish_err("x");
         assert!(jobs.json().contains("\"state\":\"cancelled\""));
         assert!(jobs.control(&id, "dismiss"));
         assert!(!jobs.json().contains(&id));
+    }
+
+    /// Build 87: "Replace" for all counts for what was there. Anything else is asked again.
+    #[test]
+    fn b87_replace_for_all_is_asked_again_for_what_was_not_there() {
+        let jobs: SharedJobs = Arc::new(Jobs::default());
+        let job = jobs.start("copy", "Copying");
+        let clash = |no_replace| Conflict { name: "a".into(), dest_dir: "/".into(), is_dir: false, dst_is_dir: false, src_size: 1, dst_size: 2, src_mtime: 0.0, dst_mtime: 0.0, no_replace };
+        let asked = |no_replace: &'static str, known: bool, choice: Choice, all: bool| {
+            let worker = { let job = job.clone(); std::thread::spawn(move || job.ask(clash(no_replace), known).unwrap()) };
+            for _ in 0..100 {
+                if worker.is_finished() || jobs.json().contains("\"conflict\":{") { break; }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            (jobs.answer(&job.id, choice, all), worker.join().unwrap())
+        };
+        assert_eq!(asked("", true, Choice::Replace, true), (true, (Choice::Replace, true)));
+        assert_eq!(job.for_all(), Some(Choice::Replace));
+        assert_eq!(asked("", true, Choice::Skip, false), (false, (Choice::Replace, false)), "it was there, so nothing is asked");
+        assert_eq!(asked("", false, Choice::Skip, false), (true, (Choice::Skip, false)));
+        assert_eq!(asked("a folder", true, Choice::KeepBoth, true), (true, (Choice::KeepBoth, true)));
+        assert_eq!(asked("", false, Choice::Replace, false), (false, (Choice::KeepBoth, false)), "the other answers count for everything");
     }
 
     fn state(jobs: &Jobs) -> String {

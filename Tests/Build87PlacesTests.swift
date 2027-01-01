@@ -11,11 +11,16 @@ final class PCWithFolders: @unchecked Sendable {
     private var all: [Folder]
     private var heads: [String] = []
     private var refusal: String?
+    /// Its certificate. Another one: another PC is at this address now.
+    private var pc = PCWithFolders.peer
+    /// Its own mark of each folder, whatever their order is.
+    private var marks: [String: Int] = [:]
     /// False: a Companion of before Build 87, which knows no folders.
     private let knowsFolders: Bool
 
     init(_ folders: [Folder] = [Folder(id: PCPlace.shared, name: "Shared", level: "all"), Folder(id: "0123456789abcdef", name: "Plans", level: "look")], knowsFolders: Bool = true) throws {
         all = folders
+        for folder in folders { marks[folder.id] = marks.count }
         self.knowsFolders = knowsFolders
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
@@ -40,6 +45,11 @@ final class PCWithFolders: @unchecked Sendable {
 
     /// Somebody changes something in the PC's window.
     func change(_ id: String, _ work: (inout Folder) -> Void) { lock.withLock { for n in all.indices where all[n].id == id { work(&all[n]) } } }
+    /// Somebody removes a folder, adds one, or changes their order.
+    func set(_ folders: [Folder]) { lock.withLock { all = folders; for folder in folders where marks[folder.id] == nil { marks[folder.id] = marks.count } } }
+    /// The same name stands for another folder of the PC's disk now.
+    func swap(_ id: String) { lock.withLock { marks[id] = 7 } }
+    func become(_ other: String) { lock.withLock { pc = other } }
     /// The next change of a file is refused with this word.
     func refuse(_ word: String?) { lock.withLock { refusal = word } }
     /// The method, the path and the folder of each request since the last time.
@@ -52,15 +62,15 @@ final class PCWithFolders: @unchecked Sendable {
     }
 
     private func answer(_ head: String) -> Data {
-        let (folders, refused) = lock.withLock { heads.append(head); return (all, refusal) }
+        let (folders, refused, marks, pc) = lock.withLock { heads.append(head); return (all, refusal, self.marks, self.pc) }
         let lines = head.components(separatedBy: "\r\n"), words = lines[0].components(separatedBy: " ")
         let name = lines.first { $0.lowercased().hasPrefix("x-nx-place:") }.map { $0.dropFirst(11).trimmingCharacters(in: .whitespaces) }
         let named = name.map { n in folders.first { $0.id == n } } ?? folders.first
         let here = named.flatMap { $0.isThere ? $0 : nil }
         func say(_ status: String, _ headers: [String] = [], _ text: String = "") -> Data {
-            let root = knowsFolders ? folders.firstIndex { $0.id == here?.id } ?? 9 : 0
+            let root = knowsFolders ? here.flatMap { marks[$0.id] } ?? 9 : 0
             let own = ["X-NewExplorer-Companion: 1", "X-NewExplorer-Version: 2.0.87", "X-NewExplorer-Capabilities: fast-list,resumable-switch", "X-NX-Root: RUN-\(root)",
-                       "X-NX-Peer-Id: " + Self.peer, "X-NX-Root-Id: " + String(repeating: "C\(root)", count: 32)]
+                       "X-NX-Peer-Id: " + pc, "X-NX-Root-Id: " + String(repeating: "C\(root)", count: 32)]
             return Data((["HTTP/1.1 " + status, "Content-Length: \(text.utf8.count)", "Connection: close"] + own + headers).joined(separator: "\r\n").appending("\r\n\r\n" + text).utf8)
         }
         let rules = #""level":"\#(here?.level ?? "nothing")","home":"\#(here?.home ?? here?.level ?? "nothing")""#
@@ -187,6 +197,15 @@ final class Build87PlacesTests: MadeUpCableTestCase {
         XCTAssertEqual(gone, PCWords.gone)
         let old = await words(olderURL, plans)
         XCTAssertEqual(old, PCWords.closed, "an older Companion has only the shared folder")
+        // That one can be asked for by its name, and it stays named when the Companion is a newer one.
+        let named = try await WebDAVSession.connect(url: olderURL, link: .usb, auth: .none, place: PCPlace.shared)
+        defer { named.disconnect() }
+        _ = older.asked()
+        _ = try await named.entries("/")
+        XCTAssertEqual(Set(older.asked().map(\.place)), [PCPlace.shared])
+        pc.set([])
+        let none = await words(url, PCPlace.shared)
+        XCTAssertEqual(none, PCWords.closed, "a newer one says that it doesn't open it")
         let session = try await WebDAVSession.connect(url: olderURL, link: .usb, auth: .none, displayName: "MSI")
         defer { session.disconnect() }
         XCTAssertEqual(session.displayName, "MSI")

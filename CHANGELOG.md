@@ -21,6 +21,8 @@ Development build. Paired device testing is pending. Both the iPhone app and the
 - **Home** in the Companion shows Away in one line, one row for each device that is here with **Open files** and **Send text**, the drives with their free space, your pinned folders, and copies while they run. Right-click a folder in This PC and choose **Pin to Home**.
 - The switches for Wi-Fi, the start with Windows and other WebDAV apps stand in the Settings under **Connections**. **Photos** and **iPhone Files** show at the left only while a phone is there.
 - **Name already exists** shows size and date of both files, in the app and in the Companion. **Keep both**, **Skip** and **Replace** have one switch, **Do this for all**, which is off each time. **Stop** ends the copy.
+- **Replace** with **Do this for all** counts only for the files that were there when you answered. For a new or changed one the Companion asks again, and two files with the same name in one copy always stay beside each other.
+- A favorite and the last folder of a pane open the folder of the PC that you chose, also when the PC has a new address, when another PC has its old one, or when the folders are in another order. If the folder isn't open any more, the app says so. An older favorite can ask once which PC it is on.
 - **Copy**, **Cut**, **Send** and **Paste here** at the bottom of a pane show only when they can do something. What waits to be pasted stays visible, also while a copy runs.
 - **Compare & Sync** says **A** and **B** with the name of the folder.
 - In the app's Settings, logs, the report and **Clear temporary transfer files** stand together under **Help**.

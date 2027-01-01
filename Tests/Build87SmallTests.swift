@@ -54,7 +54,7 @@ final class Build87SmallTests: XCTestCase {
             SavedWebDAVServers.shared.forget(one)
             for end in [".spot", ".active", ".place"] { UserDefaults.standard.removeObject(forKey: "savedFolder." + label + end) }
         }
-        UserDefaults.standard.set(try JSONEncoder().encode(PaneSpot(kind: .webdav, id: one.id, path: ["Photos"])), forKey: key)
+        UserDefaults.standard.set(try JSONEncoder().encode(PaneSpot(kind: .webdav, place: PCPlace.shared, id: one.id, path: ["Photos"], pc: String(repeating: "8", count: 64))), forKey: key)
         let pane = Pane(label: label)
         pane.isOffWiFi = { true }
         await pane.start()

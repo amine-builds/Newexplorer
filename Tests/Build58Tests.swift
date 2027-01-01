@@ -327,8 +327,9 @@ final class Build58Tests: MadeUpCableTestCase {
         XCTAssertEqual(store.all.count, 1)
         XCTAssertEqual(store.all.first?.urlString, newURL)
 
-        // A pane restoring after the move also resolves the old ID and skips discovery.
-        XCTAssertEqual(store.entry(forID: old.id)?.urlString, newURL)
+        // A pane restoring after the move finds the PC by its certificate and skips discovery. Build 87: also after the next start of the app.
+        let spot = PaneSpot(kind: .webdav, place: PCPlace.shared, id: old.id, pc: fp)
+        for one in [store, SavedWebDAVServers(defaults: defaults, keys: keys)] { XCTAssertEqual(spot.owner(in: one.all), one.all.first.map(PaneSpot.Owner.server)) }
         var discoveredAgain = false
         let s3 = await PCRefinder.reconnect(old, auth: auth, store: store, trust: trust,
                                             search: { discoveredAgain = true; return announced(nil) }, connect: connectMoved)
@@ -339,7 +340,7 @@ final class Build58Tests: MadeUpCableTestCase {
         // Forgetting the moved entry clears both lookup paths.
         if let moved = store.all.first { store.forget(moved) }
         XCTAssertNil(PCRefinder.currentEntry(for: old, in: store))
-        XCTAssertNil(store.entry(forID: old.id))
+        XCTAssertEqual(spot.owner(in: store.all), .gone)
     }
 
     /// Build 83, part 2 (3.4): QR pairing replaces older Companion entries without a certificate on the same host,

@@ -40,7 +40,7 @@ final class ExtraTabs: ObservableObject {
 struct FavoriteLocation: Codable, Identifiable {
     var id = UUID()
     let title: String
-    let spot: PaneSpot
+    var spot: PaneSpot
     let bookmark: Data?
     var pathKey: String? = nil
 }
@@ -79,6 +79,12 @@ final class FavoriteLocations: ObservableObject {
         save()
     }
     func remove(_ item: FavoriteLocation) { items.removeAll { $0.id == item.id }; save() }
+    /// Build 87: now it is known which folder of which PC this one means.
+    func means(_ id: UUID, _ spot: PaneSpot) {
+        guard let n = items.firstIndex(where: { $0.id == id }), items[n].spot != spot else { return }
+        items[n].spot = spot
+        save()
+    }
     private func save() {
         defaults.set(try? JSONEncoder().encode(items), forKey: "favoriteLocations")
         // Siri and Shortcuts offer the favorites by name.
@@ -90,7 +96,7 @@ final class FavoriteLocations: ObservableObject {
 struct RecentFile: Codable, Identifiable {
     var id = UUID()
     let name: String
-    let folder: FavoriteLocation
+    var folder: FavoriteLocation
     var opened = Date()
 }
 
@@ -119,6 +125,12 @@ final class RecentFiles: ObservableObject {
     }
     func clear() {
         items = []
+        save()
+    }
+    /// The same as with the favorites.
+    func means(_ id: UUID, _ spot: PaneSpot) {
+        guard let n = items.firstIndex(where: { $0.folder.id == id }), items[n].folder.spot != spot else { return }
+        items[n].folder.spot = spot
         save()
     }
     private func save() { defaults.set(try? JSONEncoder().encode(items), forKey: "recentFiles") }

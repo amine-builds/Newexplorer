@@ -722,8 +722,14 @@ enum PCRefinder {
                                             displayName: entry.title, place: place)
         }
         guard WiFiStatus.shared.isOnWiFi, TrustedPCs.fingerprint(of: entry) != nil else { return try await old() }
-        return try await first(old, { await find(entry, auth: auth, seconds: oldAddressSeconds, place: place) }, drop: { $0.disconnect() })
+        let no = PCsNo()
+        do {
+            return try await first(old, { await find(entry, auth: auth, seconds: oldAddressSeconds, place: place, no: no) }, drop: { $0.disconnect() })
+        } catch { throw no.error ?? error }
     }
+
+    /// Build 87: the PC was found and doesn't open this folder.
+    @MainActor final class PCsNo { var error: Error? }
 
     /// As long as the old address is waited for (`WebDAVSession.firstRequest`).
     static let oldAddressSeconds: Double = 15
@@ -748,7 +754,8 @@ enum PCRefinder {
                     break look
                 case let .failed(error):
                     failure = error
-                    guard searching else { break look }
+                    // Build 87: the PC itself has answered, so nobody has to look for it.
+                    guard searching, !PCWords.isAboutAFolder(error) else { break look }
                     let left = max(0, stay - (ProcessInfo.processInfo.systemUptime - began))
                     group.addTask { try? await Task.sleep(nanoseconds: UInt64(left * 1_000_000_000)); return .late }
                 case .nothing:
@@ -773,7 +780,7 @@ enum PCRefinder {
 
     /// Looks for the PC on this Wi-Fi and connects at its new address. The saved PC is moved to the new address (trust is kept by
     /// certificate, so it stays). Nil when it isn't found, or when it is still at its saved address.
-    static func find(_ server: SavedWebDAVServer, auth: WebDAVAuth, seconds: Double = searchSeconds, place: String? = nil) async -> WebDAVSession? {
+    static func find(_ server: SavedWebDAVServer, auth: WebDAVAuth, seconds: Double = searchSeconds, place: String? = nil, no: PCsNo? = nil) async -> WebDAVSession? {
         guard WiFiStatus.shared.isOnWiFi, let fingerprint = TrustedPCs.fingerprint(of: server) else { return nil }
         return await reconnect(
             server,
@@ -783,10 +790,13 @@ enum PCRefinder {
             refreshLink: { USBBridgeService.shared.refreshWiFiLink() },
             search: { addresses(of: fingerprint, seconds: seconds) },
             connect: { url, auth, pin, title in
-                guard let session = try? await WebDAVSession.connect(url: url, link: .wifi, auth: auth, pinnedCertSHA256: pin, displayName: title, place: place) else {
+                do {
+                    let session = try await WebDAVSession.connect(url: url, link: .wifi, auth: auth, pinnedCertSHA256: pin, displayName: title, place: place)
+                    return (session, session.baseURLString)
+                } catch {
+                    if PCWords.isAboutAFolder(error) { no?.error = error }
                     return nil
                 }
-                return (session, session.baseURLString)
             }
         )
     }

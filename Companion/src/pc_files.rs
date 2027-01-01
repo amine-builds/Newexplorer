@@ -3,6 +3,7 @@
 //! extract). The window only asks; every change happens here, in the engine, and a job's sound plays
 //! once the engine reports that it finished.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -787,9 +788,30 @@ fn plan(sources: &[PathBuf]) -> Plan {
 struct Copier<'a> {
     job: &'a Job,
     moving: bool,
+    sources: &'a [PathBuf],
+    dest: &'a Path,
+    /// Build 87: what this job has put there, and what it was given that lies there already. Of a folder everything in it. "Replace" for all
+    /// never replaces one of these with another one of the same job.
+    ours: HashSet<PathBuf>,
+    /// Build 87: the files that were there when "Replace" was said for all, as they were.
+    seen: HashMap<PathBuf, fs::Metadata>,
     done_files: usize,
     skipped: usize,
     buf: Vec<u8>,
+}
+
+/// A path as Windows compares it. Two names that Windows takes for two can become one here: then it is asked or kept beside once more than needed.
+fn key(path: &Path) -> PathBuf {
+    if cfg!(windows) { PathBuf::from(path.to_string_lossy().to_uppercase().to_lowercase()) } else { path.to_path_buf() }
+}
+
+/// What becomes of a file when its name is taken.
+enum Clash {
+    Skip,
+    /// Beside it, with a number.
+    Beside,
+    /// In its place. It is the one that was asked about.
+    Replace(fs::Metadata),
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -885,6 +907,64 @@ type WhileComparing = Box<dyn FnMut(&Path, u64)>;
 thread_local! { static WHILE_COMPARING: std::cell::RefCell<Option<WhileComparing>> = const { std::cell::RefCell::new(None) }; }
 
 impl<'a> Copier<'a> {
+    fn new(job: &'a Job, moving: bool, sources: &'a [PathBuf], dest: &'a Path) -> Copier<'a> {
+        let real = fs::canonicalize(dest).ok();
+        let there = |s: &PathBuf| Some(key(&dest.join(fs::canonicalize(s).ok()?.strip_prefix(real.as_ref()?).ok()?)));
+        Copier { job, moving, sources, dest, ours: sources.iter().filter_map(there).collect(), seen: HashMap::new(), done_files: 0, skipped: 0, buf: vec![0u8; 1 << 20] }
+    }
+
+    fn is_ours(&self, path: &Path) -> bool {
+        key(path).ancestors().any(|p| self.ours.contains(p))
+    }
+
+    /// Writes down the files that the rest of this job would meet now.
+    fn look(&mut self) {
+        fn walk(job: &Job, src: &Path, target: &Path, seen: &mut HashMap<PathBuf, fs::Metadata>) {
+            if job.cancelled() { return; }
+            let (Ok(mine), Ok(there)) = (fs::symlink_metadata(src), fs::symlink_metadata(target)) else { return };
+            if there.is_file() {
+                seen.insert(key(target), there);
+            } else if mine.is_dir() && there.is_dir() {
+                for child in fs::read_dir(src).into_iter().flatten().flatten() { walk(job, &child.path(), &target.join(child.file_name()), seen); }
+            }
+        }
+        self.seen.clear();
+        for src in self.sources {
+            if let Some(name) = src.file_name() { walk(self.job, src, &self.dest.join(name), &mut self.seen); }
+        }
+    }
+
+    /// `existing` has the name of `target`. Asks what to do, when it isn't said yet.
+    fn clash(&mut self, target: &Path, meta: &fs::Metadata, existing: fs::Metadata) -> Result<Clash, String> {
+        let (is_dir, ours) = (meta.is_dir(), self.is_ours(target));
+        if ours && self.job.for_all() == Some(Choice::Replace) { return Ok(Clash::Beside); }
+        let c = Conflict {
+            name: target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            dest_dir: shown(target.parent().unwrap_or(self.dest)),
+            is_dir,
+            dst_is_dir: existing.is_dir(),
+            src_size: meta.len(),
+            dst_size: existing.len(),
+            src_mtime: epoch(meta.modified()),
+            dst_mtime: epoch(existing.modified()),
+            no_replace: Conflict::no_replace(is_dir, existing.is_dir(), existing.is_file()),
+        };
+        let known = self.seen.get(&key(target)).is_some_and(|old| unchanged(old, &existing));
+        let (choice, for_all) = self.job.ask(c, known).map_err(|_| "Cancelled".to_string())?;
+        if for_all && choice == Choice::Replace {
+            self.look();
+            // This one as the question has shown it.
+            self.seen.insert(key(target), existing.clone());
+            if ours { return Ok(Clash::Beside); }
+        }
+        match choice {
+            Choice::Skip => Ok(Clash::Skip),
+            Choice::KeepBoth => Ok(Clash::Beside),
+            Choice::Replace if !is_dir && existing.is_file() => Ok(Clash::Replace(existing)),
+            Choice::Replace => Err("A file and folder cannot replace one another.".into()),
+        }
+    }
+
     fn err(e: io::Error, what: &Path) -> String {
         crate::nxlog::event("copy_io_error","",json!({"kind":format!("{:?}",e.kind()),"os":e.raw_os_error()}));
         let name = what.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -918,28 +998,16 @@ impl<'a> Copier<'a> {
                 // Folders merge, like File Explorer; clashes inside are asked one by one.
                 return self.dir_into(src, &target);
             } else {
-                let c = Conflict {
-                    name: name.clone(),
-                    dest_dir: shown(dest_dir),
-                    is_dir,
-                    dst_is_dir: existing.is_dir(),
-                    src_size: meta.len(),
-                    dst_size: existing.len(),
-                    src_mtime: epoch(meta.modified()),
-                    dst_mtime: epoch(existing.modified()),
-                    no_replace: Conflict::no_replace(is_dir, existing.is_dir(), existing.is_file()),
-                };
-                match self.job.ask(c).map_err(|_| "Cancelled".to_string())? {
-                    Choice::Skip => {
+                match self.clash(&target, &meta, existing)? {
+                    Clash::Skip => {
                         self.skipped += 1;
                         if !is_dir {
                             self.job.add_bytes(meta.len());
                         }
                         return Ok(());
                     }
-                    Choice::KeepBoth => target = unique_in(dest_dir, &name, is_dir),
-                    Choice::Replace if !is_dir && existing.is_file() => approved = Some(existing),
-                    Choice::Replace => return Err("A file and folder cannot replace one another.".into()),
+                    Clash::Beside => target = unique_in(dest_dir, &name, is_dir),
+                    Clash::Replace(old) => approved = Some(old),
                 }
             }
         }
@@ -949,11 +1017,17 @@ impl<'a> Copier<'a> {
                 let t = if is_dir { measure(&target) } else { Totals { size: meta.len(), files: 1, folders: 0, complete: true } };
                 self.done_files += t.files as usize;
                 self.job.add_bytes(t.size);
+                self.ours.insert(key(&target));
                 return Ok(());
             }
         }
         if is_dir {
-            fs::create_dir_all(&target).map_err(|e| Self::err(e, &target))?;
+            match fs::create_dir(&target) {
+                Ok(()) => { self.ours.insert(key(&target)); }
+                // Another program has made it just now, so they merge.
+                Err(_) if target.is_dir() => {}
+                Err(e) => return Err(Self::err(e, &target)),
+            }
             self.dir_into(src, &target)
         } else {
             self.file(src, &target, &meta, approved.as_ref())
@@ -980,7 +1054,7 @@ impl<'a> Copier<'a> {
         let stage = dir.join(format!(".NX-{}.part", crate::crypto::generate_hex_id().map_err(|e| Self::err(e, target))?));
         let index = self.done_files + self.skipped + 1;
         self.job.set_item(&src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), index);
-        let res = (|| -> Result<(), String> {
+        let res = (|| -> Result<Option<PathBuf>, String> {
             let mut input = File::open(src).map_err(|e| Self::err(e, src))?;
             let mut out = File::create_new(&stage).map_err(|e| Self::err(e, target))?;
             let mut written = 0u64;
@@ -1015,32 +1089,55 @@ impl<'a> Copier<'a> {
                 let _ = out.set_modified(m);
             }
             let done = crate::file_id::Finished::close(&stage, out).map_err(|e| Self::err(e, target))?;
-            self.job.checkpoint().map_err(|_| "Cancelled".to_string())?;
-            // The same after the last byte: a changed copy is never kept, and a move never deletes the
-            // original for it.
-            if !done.intact() && !begins_like(src, &stage, written) {
-                return Err(COPY_TOUCHED.into());
-            }
-            if let Some(old) = approved {
-                let current = fs::symlink_metadata(target).map_err(|e| Self::err(e,target))?;
-                if !unchanged(old, &current) { return Err("Destination changed after confirmation.".into()); }
-                // A same-directory file rename replaces atomically or leaves the old file intact.
-                fs::rename(&stage, target).map_err(|e| Self::err(e,target))?;
-            } else {
-                publish_new(&stage, target).map_err(|e| Self::err(e,target))?;
+            // Build 87: the name can be taken by something else while the copy is made, and while the question about it waits. So it is
+            // looked at again each time, and the copy waits beside it.
+            let (mut target, mut approved, mut tries) = (target.to_path_buf(), approved.cloned(), 0);
+            loop {
+                self.job.checkpoint().map_err(|_| "Cancelled".to_string())?;
+                // The same after the last byte: a changed copy is never kept, and a move never deletes the
+                // original for it.
+                if !done.intact() && !begins_like(src, &stage, written) {
+                    return Err(COPY_TOUCHED.into());
+                }
+                let there = match fs::symlink_metadata(&target) {
+                    Ok(there) => there,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => match publish_new(&stage, &target) {
+                        Ok(()) => break,
+                        Err(e) if tries < 100 && fs::symlink_metadata(&target).is_ok() => { let _ = e; tries += 1; continue; }
+                        Err(e) => return Err(Self::err(e, &target)),
+                    },
+                    Err(e) => return Err(Self::err(e, &target)),
+                };
+                if approved.as_ref().is_some_and(|old| unchanged(old, &there)) {
+                    // A same-directory file rename replaces atomically or leaves the old file intact.
+                    fs::rename(&stage, &target).map_err(|e| Self::err(e, &target))?;
+                    break;
+                }
+                // The number of a copy beside it needs no question: it takes the next one.
+                let clash = if target.file_name() != src.file_name() { Clash::Beside } else { self.clash(&target, meta, there)? };
+                approved = None;
+                match clash {
+                    Clash::Skip => return Ok(None),
+                    Clash::Beside => target = unique_in(dir, &src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), false),
+                    Clash::Replace(old) => approved = Some(old),
+                }
             }
             #[cfg(windows)]
             if meta.permissions().readonly() {
-                let mut p = fs::metadata(target).map(|m| m.permissions()).map_err(|e| Self::err(e, target))?;
+                let mut p = fs::metadata(&target).map(|m| m.permissions()).map_err(|e| Self::err(e, &target))?;
                 p.set_readonly(true);
-                let _ = fs::set_permissions(target, p);
+                let _ = fs::set_permissions(&target, p);
             }
-            Ok(())
+            Ok(Some(target))
         })();
-        if res.is_err() {
+        if !matches!(res, Ok(Some(_))) {
             let _ = fs::remove_file(&stage);
         }
-        res?;
+        let Some(target) = res? else {
+            self.skipped += 1;
+            return Ok(());
+        };
+        self.ours.insert(key(&target));
         if self.moving {
             if !unchanged(meta, &fs::symlink_metadata(src).map_err(|e| Self::err(e,src))?) {
                 return Err("Source changed. The copy was saved and the source was kept.".into());
@@ -1075,7 +1172,7 @@ fn start_transfer(jobs: &SharedJobs, op: &str, sources: Vec<PathBuf>, dest: Path
     thread::spawn(move || {
         let p = plan(&sources);
         job.set_totals(p.files, p.bytes);
-        let mut c = Copier { job: &job, moving, done_files: 0, skipped: 0, buf: vec![0u8; 1 << 20] };
+        let mut c = Copier::new(&job, moving, &sources, &dest);
         let mut result = Ok(());
         for s in &sources {
             if job.checkpoint().is_err() {
@@ -1797,6 +1894,9 @@ pub fn tests_wait(jobs: &SharedJobs, id: &str) -> Value {
 }
 
 #[cfg(test)]
+mod name_table;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
@@ -1862,7 +1962,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    fn head(method: &str, path: &str, q: &[(&str, &str)]) -> HttpRequestHead {
+    pub(super) fn head(method: &str, path: &str, q: &[(&str, &str)]) -> HttpRequestHead {
         HttpRequestHead {
             method: method.into(),
             path: path.into(),
@@ -1872,13 +1972,13 @@ mod tests {
         }
     }
 
-    fn tmpdir(tag: &str) -> PathBuf {
+    pub(super) fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("nx-pc-{tag}-{}", crate::crypto::generate_hex_id().unwrap()));
         fs::create_dir_all(&d).unwrap();
         d
     }
 
-    fn wait(jobs: &SharedJobs, id: &str) -> Value {
+    pub(super) fn wait(jobs: &SharedJobs, id: &str) -> Value {
         for _ in 0..500 {
             let v: Value = serde_json::from_str(&jobs.json()).unwrap();
             let j = v["jobs"].as_array().unwrap().iter().find(|j| j["id"] == id).cloned().unwrap();
@@ -2025,7 +2125,7 @@ mod tests {
         let run = |name: &str, moving: bool| {
             let job = jobs.start("copy", "Copying");
             let calls = crate::awake::calls_during(|| {
-                Copier { job: &job, moving, done_files: 0, skipped: 0, buf: vec![0u8; 1 << 20] }.item(&from.join(name), &to).unwrap();
+                Copier::new(&job, moving, &[], &to).item(&from.join(name), &to).unwrap();
             });
             job.finish_ok("{}".into());
             calls
@@ -2141,7 +2241,7 @@ mod tests {
     /// Build 87: each file is looked at again at its turn, also with "Do this for all". One that another program changes while its
     /// copy is on the way stays as the other program left it.
     #[test]
-    fn b87_replace_for_all_keeps_a_file_that_changes_in_between() {
+    fn b87_replace_for_all_asks_again_for_a_file_that_changes_in_between() {
         let (jobs, d) = (new_jobs(), tmpdir("between"));
         let (src, dst) = (d.join("src"), d.join("dst"));
         for dir in [&src, &dst] { fs::create_dir(dir).unwrap(); }
@@ -2160,7 +2260,8 @@ mod tests {
         let worker = {
             let (job, src, dst) = (job.clone(), src.clone(), dst.clone());
             thread::spawn(move || {
-                let mut copier = Copier { job: &job, moving: false, done_files: 0, skipped: 0, buf: vec![0u8; 1 << 16] };
+                let sources = [src.join("a.txt"), src.join("b.txt")];
+                let mut copier = Copier::new(&job, false, &sources, &dst);
                 first_done.send(copier.item(&src.join("a.txt"), &dst)).unwrap();
                 second.recv().unwrap();
                 copier.item(&src.join("b.txt"), &dst)
@@ -2175,7 +2276,11 @@ mod tests {
         until("paused");
         fs::write(dst.join("b.txt"), "changed by another program").unwrap();
         assert_eq!(control("resume"), 200);
-        assert_eq!(worker.join().unwrap().unwrap_err(), "Destination changed after confirmation.");
+        until("conflict");
+        assert!(jobs.json().contains("\"name\":\"b.txt\""), "{}", jobs.json());
+        assert_eq!(fs::read_to_string(dst.join("b.txt")).unwrap(), "changed by another program");
+        assert!(jobs.answer(&job.id, Choice::Skip, false));
+        worker.join().unwrap().unwrap();
         assert_eq!(fs::read_to_string(dst.join("b.txt")).unwrap(), "changed by another program");
         assert_eq!(fs::read_dir(&dst).unwrap().count(), 2, "nothing is left behind");
         fs::remove_dir_all(&d).unwrap();
@@ -2200,7 +2305,7 @@ mod tests {
                 let (job, src, target) = (job.clone(), src.clone(), dst.join("big.bin"));
                 thread::spawn(move || {
                     let meta = fs::symlink_metadata(&src).unwrap();
-                    Copier { job: &job, moving: true, done_files: 0, skipped: 0, buf: vec![0u8; 1 << 20] }.file(&src, &target, &meta, None)
+                    Copier::new(&job, true, &[], target.parent().unwrap()).file(&src, &target, &meta, None)
                 })
             };
             for _ in 0..500 {

@@ -78,5 +78,7 @@ const click=(act,where)=>made.main.on.click({target:{closest:q=>q==='[data-act]'
  const menu=part('function paneMenu(','function rename('); assert.match(menu,/if \(one && one\.dir && real\) h \+= pinned\(one\.path\) \? MB\("unpin"/); assert.match(menu,/pinSet\(one\.path, a === "pin"\)/); assert.ok(!/recent/i.test(home));
  // 13. Home looks when it comes up, and only then.
  asked.length=0; context.cur='photos'; run('homeLook()'); context.cur='home'; context.document.hidden=true; run('homeLook()'); assert.equal(asked.length,0); context.document.hidden=false; run('homeLook()'); await null; assert.deepEqual(asked.map(a=>a[0]),['/_nx_ui/pc/roots','/_nx_ui/pc/there']); assert.match(source,/onShow\.home = \(\) => \{[^}]*homeLook\(\); \};/);
- console.log('Home in the window: 13 of 13.');
+ // 14. Home came up with nothing pinned. What is pinned later is looked at all the same.
+ await run('pinsLook()'); context.UIS.pins=[]; await run('pinsLook()'); context.UIS.pins=['D:\\Later']; there=()=>false; asked.length=0; await run('pinsLook()'); assert.equal(asked.length,1); assert.ok(/hmpin off/.test(list()),list());
+ console.log('Home in the window: 14 of 14.');
 })().catch(e=>{ console.error(e); process.exit(1); });

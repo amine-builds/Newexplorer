@@ -4097,13 +4097,17 @@ final class USBBridgeService: ObservableObject {
 
     /// B76-10: the session `make` opens, or nil when it fails or takes longer than `seconds`.
     static func connectWithin(_ seconds: UInt64, _ make: @escaping @MainActor () async throws -> WebDAVSession) async -> WebDAVSession? {
+        try? await connected(within: seconds, make)
+    }
+    /// The same, with the error.
+    static func connected(within seconds: UInt64, _ make: @escaping @MainActor () async throws -> WebDAVSession) async throws -> WebDAVSession {
         let work = Task { try await make() }
         let timer = Task {
             try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
             work.cancel()
         }
         defer { timer.cancel() }
-        return try? await work.value
+        return try await work.value
     }
 
     private func runTrustSync() async {

@@ -12,6 +12,9 @@ struct PaneSpot: Codable, Equatable {
     var id: String? = nil
     var name: String? = nil
     var path: [String] = []
+    /// Build 87, for a folder of a PC: its certificate, and its own mark of the folder (PCSpots.swift). `place`: its name for the folder.
+    var pc: String? = nil
+    var root: String? = nil
 
     // The folder names from base down to url, or nil when url isn't inside base.
     static func path(from base: URL, to url: URL) -> [String]? {

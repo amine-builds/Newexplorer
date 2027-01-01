@@ -167,7 +167,7 @@ const page=(d,asked='ok')=>call('dvParts',d,asked).map(p=>p[1]).join('\n');
   const a=phone({pairing_id:'a',name:'Phone a',allow:['clipboard']}), b=phone({pairing_id:'b',name:'Phone b',allow:['clipboard']}), list='/_nx_ui/clipboard/seen'; answers[list]={texts:[]};
   const here=(...devs)=>{ context.DV.devs=devs; call('txDraw'); }, type=t=>{ box.value=t; box.on.input?.(); }, tap=pid=>scrim.on.click({target:{closest:()=>({dataset:{tx:'to',pid}})}}), sent=()=>asked.filter(x=>x[0]===send).map(x=>[x[1].pairing_id,x[1].text]);
   const tries=async()=>{ await scrim.on.click({target:{closest:()=>({dataset:{tx:'send'}})}}); scrim.on.keydown({stopPropagation(){},preventDefault(){},key:'Enter',ctrlKey:true,target:box}); await 0; await 0; await 0; };
-  const reset=()=>{ call('txClose'); type(''); asked.length=said.length=0; run('TX.kept?.clear()'); };
+  const reset=()=>{ call('txClose'); type(''); asked.length=said.length=0; run('TX.kept=[]'); };
   // Nobody chose it: it was the only one. Then it goes, and another one comes.
   reset(); here(a); call('txOpen'); assert.equal(text(who.innerHTML),'To Phone a'); type('for a'); here(); assert.ok(button.disabled&&text(who.innerHTML).includes('For Phone a, which can’t get it now'),who.innerHTML);
   here(b); assert.ok(button.disabled&&text(who.innerHTML).includes('For Phone a, which can’t get it now')&&who.innerHTML.includes('data-pid="b" aria-pressed="false"'),who.innerHTML); await tries(); assert.deepEqual([sent(),box.value],[[],'for a']);
@@ -187,6 +187,23 @@ const page=(d,asked='ok')=>call('dvParts',d,asked).map(p=>p[1]).join('\n');
   call('txOpen'); assert.deepEqual([box.value,run('TX.to')],['still for a','a']); await call('txSend'); assert.deepEqual(sent(),[['b','for b'],['a','still for a']]);
   // Paste counts as writing.
   reset(); here(a); call('txOpen'); box.selectionStart=box.selectionEnd=0; answers.windows='pasted'; await call('txPaste'); here(b); assert.ok(button.disabled&&run('TX.to')==='a');
+  // Build 87: Windows asks first whether this window may read, and by then something else stands there. The text keeps the device of the tap, or stays out.
+  let give; const waits=()=>{ answers.windows=new Promise(r=>give=r); return call('txPaste'); };
+  reset(); here(a); call('txOpen'); let paste=waits(); here(b); give('pasted late'); await paste; assert.deepEqual([box.value,run('TX.to'),button.disabled],['pasted late','a',true]);
+  reset(); here(a,b); call('txOpen','a'); paste=waits(); call('txClose'); call('txOpen','b'); give('for a'); await paste; assert.deepEqual([box.value,run('TX.to')],['','b']); assert.ok(said.at(-1).includes('Press Paste again'));
+  reset(); here(a,b); call('txOpen','a'); type('begun for a '); paste=waits(); await tap('b'); give('and more'); await paste; assert.deepEqual([box.value,run('TX.to')],['begun for a ','b']); answers.windows='pasted';
+  // Build 87: each text is one of its own. What has arrived goes, wherever it lies by then, and the same words for another device stay.
+  const quick=context.api; let arrive; const holds=()=>{ const until=new Promise(r=>arrive=r); context.api=async(path,init)=>{ const r=await quick(path,init); if(path===send) await until; return r; }; };
+  reset(); here(a,b); call('txOpen','a'); type('the same'); holds(); let first=call('txSend'); call('txClose'); call('txOpen','b'); type('the same'); arrive(); await first; context.api=quick;
+  assert.deepEqual([box.value,run('TX.to'),run('TX.kept.length')],['the same','b',0]); await call('txSend'); call('txClose'); call('txOpen'); assert.deepEqual([box.value,sent()],['',[['a','the same'],['b','the same']]]);
+  reset(); here(a,b); call('txOpen','a'); type('sent'); holds(); first=call('txSend'); type('sent, and more'); call('txClose'); call('txOpen','b'); arrive(); await first; context.api=quick; call('txOpen','a'); assert.equal(box.value,'sent, and more');
+  reset(); here(a,b); call('txOpen','a'); type('now for b'); holds(); first=call('txSend'); await tap('b'); arrive(); await first; context.api=quick; assert.deepEqual([box.value,run('TX.to')],['now for b','b']);
+  // Two texts for a are put aside. Both come back, the newest one first.
+  reset(); here(a,b); call('txOpen','a'); type('one'); call('txOpen','b'); type('two'); await tap('a'); call('txOpen','b'); assert.equal(box.value,'');
+  for(const words of ['two','one']) { call('txOpen'); assert.deepEqual([box.value,run('TX.to')],[words,'a']); await call('txSend'); } call('txOpen'); assert.equal(box.value,''); assert.deepEqual(sent(),[['a','two'],['a','one']]);
+  // A text that has perhaps arrived keeps its number while it is put aside.
+  reset(); here(a,b); call('txOpen','a'); type('perhaps'); answers[send]=new Error('gone'); await call('txSend'); delete answers[send]; call('txOpen','b'); type('another'); await call('txSend'); call('txOpen','a'); await call('txSend');
+  const numbers=asked.filter(x=>x[0]===send).map(x=>x[1].id); assert.ok(numbers.length===3&&numbers[0]===numbers[2]&&numbers[0]!==numbers[1],numbers.join());
   // 8g. An old list doesn't come back: an answer that was on its way at Clear or at Close, one that is overtaken, and a first answer that fails.
   reset(); here(a); let open=[]; const old={texts:[{id:'o',pairing_id:'a',name:'Phone a',mine:false,begins:'an old one',chars:10,ago:5}]}, fresh={texts:[{...old.texts[0],id:'f',begins:'a new one'}]};
   context.api=path=>new Promise((ok,no)=>open.push([path,ok,no])); const answer=async(n,what)=>{ open[n][what instanceof Error?2:1](what); for(let i=0;i<6;i++) await 0; }, now=()=>text(rows.innerHTML);

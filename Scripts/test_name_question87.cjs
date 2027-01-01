@@ -13,12 +13,13 @@ const box=html.slice(html.indexOf('id="ask"'),html.indexOf('id="viewer"')), made
 const el=id=>made[id] ||= {id,hidden:true,checked:true,textContent:'',innerHTML:'',dataset:{},on:{},classList:{add(){},remove(){}},addEventListener(k,f){ this.on[k]=f; },focus(){ made.focus=id; }};
 const choices=[...box.matchAll(/data-c="(\w+)"/g)].map(x=>x[1]);
 const context=vm.createContext({console,Date,String,
- $:q=>q==='#ask'?el('#ask'):el(q), $$:q=>choices.map(c=>Object.assign(el(`[data-c=${c}]`),{dataset:{c}})), requestAnimationFrame:f=>f(), setTimeout:f=>f(), q:encodeURIComponent,
+ $:q=>q==='#ask'?el('#ask'):el(q), $$:q=>choices.map(c=>Object.assign(el(`[data-c=${c}]`),{dataset:{c}})), requestAnimationFrame:f=>f(), setTimeout:f=>f(), clearTimeout(){}, q:encodeURIComponent,
  api:async(path,init)=>{ asked.push(init.json?[path,init.json]:[path]); if(fails) throw new Error('no'); return {}; }, fail:()=>said.push('red'), pollSoon:()=>said.push('look again'),
 });
 const run=code=>vm.runInContext(code,context);
 run('function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", \'"\': "&quot;" }[c])); }');
 run(part('function fmtSize(n)','\n')); run(part('const fmtWhen = ','\n')); run(part('const baseName = ','\n'));
+run('let pollSequence=7, appliedPoll=3');
 run(part('const askEl = $("#ask")','/* operation bar on This PC'));
 const text=h=>h.replace(/<[^>]+>/g,'|').replace(/\|+/g,'|');
 const same=(a,b)=>assert.equal(JSON.stringify(a),JSON.stringify(b));
@@ -46,5 +47,13 @@ const click=async c=>{ asked.length=said.length=0; await made[`[data-c=${c}]`].o
  await click('stop'); same(asked,[['/_nx_ui/jobs/control?id=j%201&action=cancel']]);
  // An answer that didn't arrive: the window says so, and the next look asks again.
  ask(); fails=true; await click('keep'); assert.deepEqual(said,['red','look again']); fails=false; ask(); assert.equal(made['#ask'].hidden,false);
- console.log('test_name_question87: the question, its switch and Stop are right');
+ // What was asked for before the answer still has the old question in it, so it isn't shown again.
+ await click('keep'); assert.equal(run('appliedPoll'),7);
+ // Two questions quickly after each other, with real time: the second one stays until it is answered, and one tap answers one question.
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)); let arrive; context.setTimeout=setTimeout; context.clearTimeout=clearTimeout;
+ const engine=context.api; context.api=async(path,init)=>{ await engine(path,init); await new Promise(r=>arrive=r); };
+ ask({name:'one.txt'}); asked.length=0; const first=made['[data-c=keep]'].on.click(), twice=made['[data-c=keep]'].on.click(); await 0; assert.equal(asked.length,1,'one tap answers one question'); arrive(); await first; await twice;
+ await wait(150); ask({name:'two.txt'}); assert.ok(made['#askP'].innerHTML.includes('two.txt')); await wait(200); assert.equal(made['#ask'].hidden,false,'the end of the first question took the second one along');
+ const second=made['[data-c=skip]'].on.click(); await 0; arrive(); await second; same(asked.at(-1),['/_nx_ui/jobs/answer?id=j%201',{choice:'skip',all:false}]); await wait(260); assert.equal(made['#ask'].hidden,true);
+ console.log('test_name_question87: the question, its switch, Stop and two at once are right');
 })().catch(e=>{ console.error(e); process.exit(1); });
