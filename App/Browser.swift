@@ -183,7 +183,11 @@ final class Pane: ObservableObject {
     private var sortCancellable: AnyCancellable?
     private var placeKey: String { savedFolderKey + ".place" }
 
+    /// "A", "B", or "extra.2" for the third tab.
+    let label: String
+
     init(label: String, sortStore: SortStore? = nil) {
+        self.label = label
         let resolvedStore = sortStore ?? .shared
         self.sortStore = resolvedStore
         location = .appFiles
