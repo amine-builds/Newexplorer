@@ -341,18 +341,34 @@ final class AwayNews {
 
 // MARK: - Build 86: Away on the page of a PC
 
-/// "Open it away from home": Face ID, then the way in, then the PC's folders in pane A. Only after a tap.
+/// What went wrong when a PC was to be opened from outside, when neither the row nor its colour says it.
+struct AwayProblem: Equatable {
+    let pc: String, words: String
+    /// The PC has turned this iPhone away. That is over as soon as it answers again.
+    var isFromThePC = false
+
+    /// Also while a pane still has this PC open from outside.
+    func shows(on row: PCRow) -> Bool {
+        pc == row.fingerprint && !row.atHome && (!isFromThePC || row.record?.away?.unanswered != nil || row.record?.away?.turnedAway != nil)
+    }
+}
+
+/// "Open it away from home": Face ID, then the way in, then the PC's folders in a pane. Only after a tap.
 @MainActor
 final class AwayOpening: ObservableObject {
     static let shared = AwayOpening()
     /// The PC that is being opened, by certificate.
     @Published private(set) var opening: String?
-    /// What went wrong, when neither the row nor its colour says it.
-    @Published private(set) var problem: (pc: String, words: String)?
+    @Published private(set) var problem: AwayProblem?
     private var session: WebDAVSession?
+    /// The pane of a try that went wrong, by certificate. "Try again" opens it there.
+    private var panes: [String: String] = [:]
 
-    func open(_ row: PCRow, pane: String = "A") async {
+    /// Without a `pane`: pane A, or the one of the last try.
+    func open(_ row: PCRow, pane: String? = nil) async {
         guard opening == nil, let server = row.server, let pc = row.fingerprint else { return }
+        let pane = pane ?? panes[pc] ?? "A"
+        panes[pc] = pane
         problem = nil
         let began = ProcessInfo.processInfo.systemUptime
         do {
@@ -361,6 +377,8 @@ final class AwayOpening: ObservableObject {
             defer { opening = nil }
             let session = try await AwayWay.open(server)
             NXStep.ended(.connect, at: .pc(.away), began: began)
+            panes[pc] = nil
+            TrustedPCs.shared.answersAgain(pc)
             // What the PC says now is newer than what it said at home.
             if let details = try? await session.deviceDetails() {
                 PCPages.shared.took(details, of: pc)
@@ -373,8 +391,8 @@ final class AwayOpening: ObservableObject {
             if let no = error as? AwayWay.Refused {
                 TrustedPCs.shared.outside(no.isSure ? no.no : .noAnswer, of: pc)
                 // The row says that it didn't answer, and that isn't the whole truth here.
-                if no.no == .notLetIn, !no.isSure { problem = (pc, words) }
-            } else if !NXProblem.isStop(error) { problem = (pc, words) }
+                if no.no == .notLetIn, !no.isSure { problem = AwayProblem(pc: pc, words: words, isFromThePC: true) }
+            } else if !NXProblem.isStop(error) { problem = AwayProblem(pc: pc, words: words) }
         }
     }
 
@@ -420,12 +438,16 @@ extension USBBridgeService {
 
     /// "Turn off Away on this iPhone": the key goes at once. The PC is told now when it is here, and else at the next contact at home.
     func turnOffAway(_ pc: String) {
-        AwaySetUp.shared.cancel(pc)
+        let setUp = AwaySetUp.shared.cancel(pc)
         TrustedPCs.shared.turnOffAway(pc)
-        Task { await tellAwayIsOff(pc) }
+        Task {
+            await setUp?.value
+            await tellAwayIsOff(pc)
+        }
     }
+    /// Not while a new "Set up" runs: with its yes the PC takes the new key, and the old one is gone there too.
     func tellAwayIsOff(_ pc: String) async {
-        guard TrustedPCs.shared.records[pc]?.awayIsOff == true, (try? await awayTalk(with: pc)(.turnOff)) != nil else { return }
+        guard !AwaySetUp.shared.isRunning(pc), TrustedPCs.shared.records[pc]?.awayIsOff == true, (try? await awayTalk(with: pc)(.turnOff)) != nil else { return }
         TrustedPCs.shared.awayOffWasTold(to: pc)
     }
 }

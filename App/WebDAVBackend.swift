@@ -1418,6 +1418,13 @@ final class WebDAVSession: @unchecked Sendable {
         }
     }
 
+    /// Build 86: the last try to open this PC from outside went wrong, and now it has answered this session.
+    private func hearAgain(_ http: HTTPURLResponse) {
+        let pc = capabilities.peerID
+        guard AwayDoors.shared.isNews(http.statusCode, over: activeLink, from: pc) else { return }
+        Task { @MainActor in TrustedPCs.shared.answersAgain(pc) }
+    }
+
     private func sendDataOnce(_ req: URLRequest, meter: TransferMeter? = nil,
                               onBytesReceived: ((Int64) -> Void)? = nil) async throws -> (Data, HTTPURLResponse) {
         try await ensureWayIsOpen(req)
@@ -1448,6 +1455,7 @@ final class WebDAVSession: @unchecked Sendable {
                                     continuation.resume(throwing: ExplorerError("Unexpected non-HTTP response from WebDAV server."))
                                     return
                                 }
+                                self.hearAgain(http)
                                 continuation.resume(returning: (data ?? Data(), http))
                             }
                         }
@@ -1503,6 +1511,7 @@ final class WebDAVSession: @unchecked Sendable {
                                     continuation.resume(throwing: ExplorerError("Unexpected non-HTTP response from WebDAV server."))
                                     return
                                 }
+                                self.hearAgain(http)
                                 continuation.resume(returning: (data ?? Data(), http))
                             }
                         }
@@ -3299,6 +3308,7 @@ final class WebDAVSession: @unchecked Sendable {
                     let task = wire.dataTask(with: routed)
                     taskHolder.set(task)
                     let state = StreamingDownloadState(localURL: localURL, meter: meter, hashBytes: hashBytes) { result in
+                        if case let .success((http, _)) = result { self.hearAgain(http) }
                         continuation.resume(with: result)
                     }
                     stateHolder.set(state)

@@ -337,10 +337,11 @@ impl Away {
             (rest, was_open)
         };
         if rest == 0 || !self.built() {
-            // The report goes by the last word. So the end is written down too when it came while the PC was off.
+            // The report goes by the last word. So the end is written down too when it came while the PC was off. The log writes the time of
+            // now beside it, so this has a word of its own: now isn't when it was closed.
             match self.inner().notice {
                 Some(n) => step("closed", n.word(), 0),
-                None if was_open => step("closed", if rest == 0 { "time" } else { "by_hand" }, 0),
+                None if was_open => step("closed", if rest == 0 { "over_while_off" } else { "by_hand" }, 0),
                 None => {}
             }
             return;
@@ -687,4 +688,4 @@ fn clean_name(typed: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

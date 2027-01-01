@@ -1279,7 +1279,8 @@ struct ExplorerView: View {
         return Set(openCompanionSessions().filter { $0.activeLink == .wifi }.compactMap { CompanionPeer.normalized($0.capabilities.peerID) })
     }
 
-    /// Build 86: the same for the way in from outside. What nobody may use any more, or what is closed by now, isn't open.
+    /// Build 86: the same for the way in from outside. What nobody may use any more, what is closed by now, or a PC that
+    /// didn't answer the last try isn't open.
     private func pcsFromOutside() -> Set<String> {
         guard Away.isBuilt else { return [] }
         return Set(openCompanionSessions().filter { $0.activeLink == .away }.compactMap { CompanionPeer.normalized($0.capabilities.peerID) }

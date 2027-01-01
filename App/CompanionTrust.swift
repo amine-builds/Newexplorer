@@ -355,10 +355,14 @@ final class TrustedPCs: ObservableObject {
                            + (inUse ? [.inUse(now)] : []))
     }
 
-    /// Build 86: until when this PC stays open that is in use from outside. Nil: its time is over, or somebody has turned Away off on this
-    /// iPhone, disconnected it or ended the trust. Then nothing in the app shows Away for it any more, also while its folder is still open.
+    /// Build 86: this iPhone has its key for this PC and may use it.
+    func hasDoor(to pc: String) -> Bool { doors.door(to: pc) != nil }
+
+    /// Build 86: until when this PC stays open that is in use from outside. Nil: its time is over, somebody has turned Away off on this
+    /// iPhone, disconnected it or ended the trust, or the last try went wrong and the PC hasn't answered since. Then nothing in the app shows
+    /// Away for it, also while its folder is still open.
     func awayUntil(_ pc: String?, now: Date = Date()) -> Date? {
-        guard let pc = CompanionPeer.normalized(pc), doors.door(to: pc) != nil, let until = records[pc]?.away?.until, until > now else { return nil }
+        guard let pc = CompanionPeer.normalized(pc), let door = doors.door(to: pc), !door.isSilent, let until = records[pc]?.away?.until, until > now else { return nil }
         return until
     }
 
@@ -409,6 +413,14 @@ final class TrustedPCs: ObservableObject {
         keep(r)
     }
 
+    /// Build 86: it answers from outside again, whatever the last try said.
+    func answersAgain(_ pc: String?) {
+        guard let pc = CompanionPeer.normalized(pc), var r = records[pc], r.away?.unanswered != nil || r.away?.turnedAway != nil else { return }
+        r.away?.unanswered = nil
+        r.away?.turnedAway = nil
+        keep(r)
+    }
+
     private func keep(_ record: PCTrustRecord) {
         records[record.fingerprint] = record
         save()
@@ -419,7 +431,8 @@ final class TrustedPCs: ObservableObject {
         var open: [String: AwayDoors.Door] = [:]
         for r in records.values where r.state == .trusted && !r.disconnected && !r.pcPaused {
             guard let key = r.awayKey else { continue }
-            open[r.fingerprint] = .init(certificate: key.certificate, address: r.away?.address, port: r.away?.port, pin: r.away?.door)
+            open[r.fingerprint] = .init(certificate: key.certificate, address: r.away?.address, port: r.away?.port, pin: r.away?.door,
+                                       isSilent: r.away?.unanswered != nil || r.away?.turnedAway != nil)
         }
         doors.set(open)
     }

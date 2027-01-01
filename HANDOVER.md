@@ -91,6 +91,17 @@ The places at the door, measured on Linux with a debug build and a line of 150 m
 
 As a Windows program under Wine the last column came out the same (the mixed crowd 176 of 176 in 40 seconds). On a real Windows only the tests have run, not this measurement.
 
+### After the second look
+
+It read `bd321e4`. All points of the first one were repaired. Four small ones were left, none of them in the door. Each test was red with the old behaviour.
+
+| Problem | Cause | Repair | Test |
+| --- | --- | --- | --- |
+| **Cancel** during **Set up** took only the words away when the PC had said yes already and its last answer was missing. The key stayed here, and maybe on the PC. The page still said "Choose Allow". | With the key saved, `cancel` did nothing more. There was one text for all of the waiting. | `App/AwayKey.swift` (`AwaySetUp`): then the key goes as with **Turn off**, here at once, and the PC is told now or at the next contact at home. A cancel before the yes touches no older key. After the yes the page says that only the end is missing. A new **Set up** waits until the PC has heard that the last key is off. | `testB86CancelAfterTheYesTakesTheKeyAway` (the last question gets lost, only the answer gets lost, each also without any network), `testB86CancelLeavesTheKeysBeforeAndAfterIt`, `testB86WhatEndsAwayEndsASetUpToo` (changed) |
+| "Away is set up" stayed in green after **Turn off**, until the page was left. | Without a running **Set up** `cancel` came back before it took the words away. | `cancel` takes them away in every case, also the red ones. The green ones are there only while this iPhone has its key and may use it. | `testB86TheWordsGoWhenAwayEnds` |
+| A folder was open in pane A from outside, and the PC didn't answer any more. **Open files** in pane B went wrong, and the page said nothing but "Connected away from home". "Last seen" went on. | The open folder alone counted as a connection. | `App/CompanionTrust.swift` (`awayUntil`): after a try that went wrong it doesn't count until the PC answers again. The next answer over Away to an open folder, a copy or a film brings all back (`WebDAVSession.hearAgain`, `answersAgain`), and so does a new try. What else can go wrong has its words on the page too. **Try again** opens it in the pane of the last try. Copies don't ask this, so they run on. | `testB86AFailedTryIsSaidBehindAnOpenPane`. That a real answer from outside brings it back isn't tested, because a test can't answer Face ID. |
+| The time ran out while the PC was off, and the report said "closed by itself" with the time of the next start. | The log writes the time of now beside each line. | `Companion/src/away.rs` (`use_dir`) has a word of its own for it, and `report.rs` says that it was closed already when the Companion started. | `b86_the_report_says_how_away_stands_and_never_an_address` (changed: the finished line, seven hours after the end), `b86_after_a_restart_only_the_rest_of_the_time_is_left` (changed) |
+
 ### Known issues
 
 - Very many callers together, about 60 with 1,000 calls a second in the measurement, can still make Away unreachable while they call. They don't get in.
@@ -101,6 +112,10 @@ As a Windows program under Wine the last column came out the same (the mixed cro
 - A copy from outside goes back to the Wi-Fi at home by itself only in the first minute after the iPhone has come into it. Later it goes on over Away until it ends.
 - A copy asks "Go on away from home?" only when the iPhone knows that Away is open. What was opened in the last seconds before leaving can be tried on the page of the PC, but the copy ends after 60 seconds as before.
 - The network goes while a copy makes a new folder on the PC: the copy ends, as it did before Build 86.
+- While no PC is at home, the app looks every 2 seconds whether one is there, also for somebody who never uses Away. It only reads what it has in memory.
+- After Away was taken from an iPhone on the PC, one connection at home stays open without a use until the app goes behind or the PC goes.
+- Should iOS ever ask for the iPhone's key before the door's certificate, the app answers without a key instead of breaking off. iOS 27.2.1 asks after it.
+- The PC sleeps while Away's time runs out: the report gives the time at which it woke up, because only then it is closed.
 
 ### Decided while writing
 

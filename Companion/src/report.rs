@@ -1142,6 +1142,7 @@ fn away_text(rows: &[Value], off: i32) -> Option<String> {
         (Some("open"), Some("restart")) => format!("open again since a restart, {at}"),
         (Some("open"), _) => format!("open since {at}"),
         (_, Some("time")) => format!("closed by itself, {at}"),
+        (_, Some("over_while_off")) => format!("already closed when the Companion started at {at}, because its time had run out while it was off"),
         (_, Some("by_hand") | None) => format!("closed, {at}"),
         (_, Some(why)) => format!("stays closed, {at}: {}", why.replace('_', " ")),
     };
@@ -2302,6 +2303,14 @@ mod tests {
         assert_eq!(line(&[away(60_000, 1, "open", "by_hand")]).unwrap(), "| Away | - | open since 00:01:00 |");
         assert_eq!(line(&[away(60_000, 1, "open", "by_hand"), away(120_000, 2, "closed", "time")]).unwrap(), "| Away | - | closed by itself, 00:02:00 |");
         assert_eq!(line(&[away(60_000, 1, "closed", "clock_back")]).unwrap(), "| Away | - | stays closed, 00:01:00: clock back |");
+        // Opened at 14:00 for 12 hours. The PC goes off at 22:00 and starts again at 09:00. Nobody closed it at 09:00, so the report doesn't say that.
+        const HOUR: u64 = 3_600_000;
+        let (state, reason) = crate::away::tests::said_at_the_start(11 * 3600);
+        assert_eq!(line(&[away(14 * HOUR, 1, "open", "by_hand"), away(33 * HOUR, 2, state, reason)]).unwrap(),
+                   "| Away | - | already closed when the Companion started at 09:00:00, because its time had run out while it was off |");
+        // Back before the end: it goes on.
+        let (state, reason) = crate::away::tests::said_at_the_start(2 * 3600);
+        assert_eq!(line(&[away(14 * HOUR, 1, "open", "by_hand"), away(24 * HOUR, 2, state, reason)]).unwrap(), "| Away | - | open again since a restart, 00:00:00 |");
         let named = [away(60_000, 1, "open", "restart"), pc_row("away_name", 61_000, 2, json!({ "outcome": "bad_login" }))];
         assert_eq!(line(&named).unwrap(), "| Away | - | open again since a restart, 00:01:00 · name at Dynu: bad login |");
         // The records as they leave this PC: the words and the seconds stay, an address wouldn't.

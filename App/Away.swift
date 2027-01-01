@@ -212,6 +212,7 @@ enum AwayWords {
     static func nothingAtHome(until: Date, now: Date = Date()) -> String { "Nothing answers at home. Away is open until \(Away.time(until, now: now))." }
 
     static let setUp = "Set up", waiting = "Waiting for the PC…", chooseAllow = "Choose Allow in NewExplorer on the PC."
+    static let saidYes = "The PC said yes. Waiting until it’s done…"
     static let isSetUp = "Away is set up. Before you leave, open it on the PC."
     static let saidNo = "The PC said no. Tap Set up again, and choose Allow there.", tryAgain = "That didn’t work. Tap Set up again."
     static let notSaidYet = "The PC stopped answering before it said that it’s done. Look here again when the PC is in reach."

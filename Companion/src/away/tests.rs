@@ -209,6 +209,25 @@ fn b86_the_running_clock_counts_and_not_the_date() {
     assert_eq!(saved(&dir)["seen"], json!(NOW - 300 * DAY + 60));
 }
 
+/// For the report's own test: opened for 12 hours, and after 8 hours the PC goes off. What the log hears when it starts `later`.
+pub(crate) fn said_at_the_start(later: u64) -> (&'static str, &'static str) {
+    let dir = folder("night");
+    let pc = Pc::new();
+    let (away, _) = start(&pc, &dir);
+    away.open(12).unwrap();
+    pc.pass(8 * HOUR);
+    look(&away);
+    let next = Pc::new();
+    next.ms.store(0, SeqCst);
+    next.date.store(NOW + 8 * HOUR + later, SeqCst);
+    let copy = folder("morning");
+    fs::copy(dir.join(FILE), copy.join(FILE)).unwrap();
+    let (again, _) = start(&next, &copy);
+    let said = STEPS.with_borrow(|s| *s.last().unwrap());
+    let _ = (away.close(), again.close());
+    said
+}
+
 #[test]
 fn b86_after_a_restart_only_the_rest_of_the_time_is_left() {
     let dir = folder("restart");
@@ -234,8 +253,8 @@ fn b86_after_a_restart_only_the_rest_of_the_time_is_left() {
     };
     let port = port as u64;
     assert_eq!(again(2 * HOUR as i64), (9 * HOUR, port, false, false, ("open", "restart")), "the rest, at the same port");
-    assert_eq!(again(11 * HOUR as i64), (0, 0, false, true, ("closed", "time")), "its time was over, and the report hears it too");
-    assert_eq!(again(400 * DAY as i64), (0, 0, false, true, ("closed", "time")));
+    assert_eq!(again(11 * HOUR as i64), (0, 0, false, true, ("closed", "over_while_off")), "its time was over, and the report hears it too");
+    assert_eq!(again(400 * DAY as i64), (0, 0, false, true, ("closed", "over_while_off")));
     assert_eq!(again(-300), (11 * HOUR, port, false, false, ("open", "restart")), "a clock that was put right: never more than before");
     assert_eq!(again(-301), (0, 0, true, true, ("closed", "clock_back")), "the clock was set back: closed, and the card says why");
     // Closed before the restart: there is nothing new to say.

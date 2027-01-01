@@ -83,6 +83,8 @@ final class AwayDoors: @unchecked Sendable {
         var port: Int?
         /// The door's own certificate, 64 upper-case hex digits.
         var pin: String?
+        /// The last try from outside went wrong, and the PC hasn't answered since.
+        var isSilent = false
     }
     static let shared = AwayDoors()
     private let lock = NSLock()
@@ -92,6 +94,11 @@ final class AwayDoors: @unchecked Sendable {
     func door(to pc: String?) -> Door? {
         guard let pc = CompanionPeer.normalized(pc) else { return nil }
         return lock.withLock { doors[pc] }
+    }
+    /// An open folder, a copy or a film has got an answer of this PC. True: the PC didn't answer before, so this is news. 401 is the answer of a
+    /// PC that doesn't let this iPhone in.
+    func isNews(_ status: Int, over link: CompanionLink, from pc: String?) -> Bool {
+        link == .away && status != 401 && door(to: pc)?.isSilent == true
     }
 }
 
@@ -174,7 +181,20 @@ final class AwayLock: @unchecked Sendable {
 /// "Set up": it asks the PC every 2 seconds until somebody has chosen there. It goes on when the page is closed.
 @MainActor
 final class AwaySetUp: ObservableObject {
-    enum State: Equatable { case waiting, done, failed(String) }
+    enum State: Equatable {
+        /// `saidYes`: somebody has chosen Allow, and the key is here. Only the PC's last answer is missing.
+        case waiting, saidYes, done, failed(String)
+
+        var isRunning: Bool { self == .waiting || self == .saidYes }
+        var words: String {
+            switch self {
+            case .waiting: return AwayWords.chooseAllow
+            case .saidYes: return AwayWords.saidYes
+            case .done: return AwayWords.isSetUp
+            case let .failed(words): return words
+            }
+        }
+    }
     /// Says one step to the PC, at home.
     typealias Talk = @MainActor (AwayKeyStep) async throws -> AwayKeyAnswer
     static let shared = AwaySetUp()
@@ -183,6 +203,8 @@ final class AwaySetUp: ObservableObject {
 
     @Published private(set) var states: [String: State] = [:]
     private var running: [String: (number: String, talk: Talk, task: Task<Void, Never>)] = [:]
+    /// Each tells the PC that a key is off. The next "Set up" waits for it, so that it doesn't take the new key away.
+    private var ending: [String: Task<Void, Never>] = [:]
     private let trust: TrustedPCs
     private let pause: UInt64
 
@@ -197,7 +219,9 @@ final class AwaySetUp: ObservableObject {
         let number = AwayKey.newNumber()
         trust.doorKeys.keepOnly(Set(trust.records.values.compactMap(\.awayKey?.number) + running.values.map(\.number)))
         states[pc] = .waiting
+        let before = ending[pc]
         let task = Task {
+            await before?.value
             let end = await run(pc, number, talk)
             guard running[pc]?.number == number else { return }
             running[pc] = nil
@@ -207,23 +231,39 @@ final class AwaySetUp: ObservableObject {
         return task
     }
 
+    func isRunning(_ pc: String) -> Bool { running[pc] != nil }
+
+    /// What the page says. "Away is set up" only as long as this iPhone can use it.
+    func state(of pc: String) -> State? { states[pc] == .done && !trust.hasDoor(to: pc) ? nil : states[pc] }
+
     /// "Cancel" while it waits, and everything that ends Away for this PC: "Turn off", "Disconnect" and "Revoke trust". The PC is told on the
     /// line that the questions went over, because a new one may not be possible any more.
     @discardableResult
     func cancel(_ pc: String) -> Task<Void, Never>? {
+        // What came of the last one isn't so any more either.
+        states[pc] = nil
         guard let (number, talk, task) = running.removeValue(forKey: pc) else { return nil }
         task.cancel()
-        states[pc] = nil
-        return Task {
+        // The PC has said yes already, and the key is here. It goes as with "Turn off", whether the PC has heard the last question or not.
+        // Before the yes there is no new key, and an older one stays as it is.
+        let isHere = trust.records[pc]?.awayKey?.number == number
+        if isHere { trust.turnOffAway(pc) }
+        let end = Task {
             await task.value
-            // The yes was faster: it is set up, and "Turn off" ends it.
-            guard trust.records[pc]?.awayKey?.number != number else { return }
-            _ = try? await talk(.cancel(number))
+            guard isHere else {
+                _ = try? await talk(.cancel(number))
+                return
+            }
+            // When this gets lost, the PC is told at the next contact at home.
+            guard trust.records[pc]?.awayIsOff == true, (try? await talk(.turnOff)) != nil else { return }
+            trust.awayOffWasTold(to: pc)
         }
+        if isHere { ending[pc] = end }
+        return end
     }
 
     /// The words of the last time have been read.
-    func seen(_ pc: String) { if states[pc] != .waiting { states[pc] = nil } }
+    func seen(_ pc: String) { if states[pc]?.isRunning != true { states[pc] = nil } }
 
     /// Nil: it was cancelled.
     private func run(_ pc: String, _ number: String, _ talk: Talk) async -> State? {
@@ -243,6 +283,7 @@ final class AwaySetUp: ObservableObject {
             _ = try? await talk(.cancel(number))
             return .failed(NXProblem.text(error, doing: .trust, at: .pc(nil)))
         }
+        if running[pc]?.number == number { states[pc] = .saidYes }
         // Now the PC may forget the older key. It is set up when the PC itself says "done", and not before.
         for turn in 0..<Self.mostMisses {
             if turn > 0 { try? await Task.sleep(nanoseconds: pause) }

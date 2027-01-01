@@ -430,6 +430,9 @@ struct DevicePage: View {
                 } else if isMissing(row) {
                     // Build 85: the note stands under its row, not in it. The round corner of the row cut off a letter of its second line.
                     Section { buttons(row) } footer: { notFound(row) }
+                } else if let problem = outside.problem, problem.shows(on: row) {
+                    // A pane has it open from outside, and it couldn't be opened in the other one.
+                    Section { buttons(row) } footer: { redWords(problem) }
                 } else {
                     Section { buttons(row) }
                 }
@@ -534,9 +537,13 @@ struct DevicePage: View {
         return Text(words).font(.footnote).foregroundStyle(isRed ? Seaglass.red : .secondary).accessibilityIdentifier("device-away-words")
     }
 
+    private func redWords(_ problem: AwayProblem) -> some View {
+        Text(problem.words).font(.footnote).foregroundStyle(Seaglass.red).accessibilityIdentifier("device-away-words")
+    }
+
     private func wordsOutside(_ row: PCRow) -> (String, isRed: Bool) {
         if isOpening(row) { return (AwayWords.seconds, false) }
-        if let problem = outside.problem, problem.pc == row.fingerprint { return (problem.words, true) }
+        if let problem = outside.problem, problem.shows(on: row) { return (problem.words, true) }
         // "Connect" has just looked at home.
         if ways.no?.of.pc == row.fingerprint { return (WaySwitch.isItOn, true) }
         switch row.outside() {
@@ -663,33 +670,33 @@ struct DevicePage: View {
             if let trying = ways.trying, trying.pc == row.fingerprint { Text(WaySwitch.tryingWords(trying)) }
             else if let no = ways.no, no.of.pc == row.fingerprint, row.atHome { Text(no.words).foregroundStyle(Seaglass.red) }
             else if let words = linkProblem(row) { Text(words).foregroundStyle(Seaglass.orange).accessibilityIdentifier("usb-wifi-link-status") }
-            else if let state = row.fingerprint.flatMap({ setUp.states[$0] }) { setUpWords(state, row) }
+            else if let state = row.fingerprint.flatMap({ setUp.state(of: $0) }) { setUpWords(state, row) }
         }
     }
 
     private func awayLine(_ row: PCRow) -> some View {
-        let state = row.fingerprint.flatMap { setUp.states[$0] }
+        let state = row.fingerprint.flatMap { setUp.state(of: $0) }
         // Only at home, because the PC has to be asked there.
         let begins: (() -> Void)? = row.open && row.atHome ? {
             if let pc = row.fingerprint { setUp.begin(pc, talk: bridge.awayTalk(with: pc)) }
         } : nil
         return AwayLine(away: row.record?.away, hasKey: row.record?.awayKey != nil, inUse: row.inUse == .away, atHome: row.atHome,
-                        waits: state == .waiting, setUp: begins)
+                        waits: state?.isRunning == true, setUp: begins)
     }
 
     /// Below the rows, as on the drawing: what to do on the PC, and then what came of it.
     @ViewBuilder private func setUpWords(_ state: AwaySetUp.State, _ row: PCRow) -> some View {
         switch state {
-        case .waiting:
+        case .waiting, .saidYes:
             VStack(alignment: .leading, spacing: 6) {
-                Text(AwayWords.chooseAllow)
+                Text(state.words)
                 Button("Cancel") { if let pc = row.fingerprint { setUp.cancel(pc) } }
                     .font(.body)
                     .frame(minHeight: 32)
                     .accessibilityIdentifier("device-away-cancel")
             }
-        case .done: Text(AwayWords.isSetUp).foregroundStyle(Seaglass.green).accessibilityIdentifier("device-away-words")
-        case let .failed(words): Text(words).foregroundStyle(Seaglass.red).accessibilityIdentifier("device-away-words")
+        case .done: Text(state.words).foregroundStyle(Seaglass.green).accessibilityIdentifier("device-away-words")
+        case .failed: Text(state.words).foregroundStyle(Seaglass.red).accessibilityIdentifier("device-away-words")
         }
     }
 
@@ -872,7 +879,7 @@ private struct AwayLine: View {
     let hasKey: Bool
     let inUse: Bool
     let atHome: Bool
-    /// "Set up" was tapped, and the PC hasn't said anything yet.
+    /// "Set up" was tapped, and it isn't done yet.
     let waits: Bool
     /// Nil: not now.
     let setUp: (() -> Void)?
