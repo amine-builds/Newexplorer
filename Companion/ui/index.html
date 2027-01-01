@@ -32,8 +32,8 @@
     <a class="nav navon" href="Main.dc.html" title="Home"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"></path></svg>Home</a>
     <a class="nav" href="#" title="My devices"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15.5 7V6a2 2 0 0 0-2-2h-9a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2H11M1.5 19H11"></path><rect x="14" y="9" width="7.5" height="12" rx="2"></rect></svg>My devices</a>
     <a class="nav" href="ThisPC.dc.html" title="This PC"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4"></path></svg>This PC</a>
-    <a class="nav" href="#" title="Photos"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"></rect><circle cx="9" cy="9" r="2"></circle><path d="M21 15l-5-5L5 21"></path></svg>Photos</a>
-    <a class="nav" href="#" title="iPhone Files"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="2" width="10" height="20" rx="2.5"></rect><path d="M11 18h2"></path></svg>iPhone Files</a>
+    <a class="nav" href="#" title="Photos" hidden><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"></rect><circle cx="9" cy="9" r="2"></circle><path d="M21 15l-5-5L5 21"></path></svg>Photos</a>
+    <a class="nav" href="#" title="iPhone Files" hidden><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="2" width="10" height="20" rx="2.5"></rect><path d="M11 18h2"></path></svg>iPhone Files</a>
     <div style="flex-grow: 1"></div>
     <a class="nav" href="#" title="Settings"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.8 1.2V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-2.8-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0-1.2-2.8H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.2-2.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 2.8-1.2V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 2.8 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0 1.2 2.8H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"></path></svg>Settings</a>
     <div class="pillrow">
@@ -50,58 +50,18 @@
     </div>
     <div id="awHome"></div>
 
-    <section class="card rise" style="padding: 24px 28px; display: flex; flex-direction: column; gap: 18px; animation-delay: .08s">
-      <div style="display: flex; align-items: center; gap: 18px 28px; flex-wrap: wrap">
-      <div class="device" style="width: 76px; height: 76px; border-radius: 24px; background: rgba(0,122,255,.12); display: flex; align-items: center; justify-content: center; flex-shrink: 0">
-        <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#007AFF" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6.5" y="2" width="11" height="20" rx="3"></rect><path d="M10.5 18.5h3"></path></svg>
+    <section class="card hmdev" id="devCard" hidden>
+      <div class="hmline">
+        <button type="button" class="hmwho" id="devOpen"><span class="dvpic" id="devPic"></span><span class="dvgrow"><b id="devName">iPhone</b><small id="devNote">Photos, App files, On My iPhone and iCloud Drive are shared with this PC.</small></span></button>
+        <span id="devChip" class="hmchip">Connected · Wi-Fi</span>
+        <div class="dvbtns" id="devBtns"></div>
       </div>
-      <div style="flex: 1 1 220px; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 4px">
-        <h2 id="devName" style="margin: 0; font-size: 22px; font-weight: 600">iPhone</h2>
-        <p id="devNote" style="margin: 0; font-size: 14px; color: #6E6E73">Photos, App files, On My iPhone and iCloud Drive are shared with this PC.</p>
-        <span id="devChip" style="margin-top: 4px; padding: 4px 10px; border-radius: 999px; background: rgba(52,199,89,.14); color: #1E7B34; font-size: 12px; font-weight: 600">Connected · Wi-Fi</span>
-      </div>
-      <div style="display: flex; gap: 10px; flex-wrap: wrap">
-        <button class="btn gray">Switch to USB</button>
-        <button class="btn green">Disconnect</button>
-      </div>
-      </div>
-      <div class="dvfacts" id="devFacts" hidden></div>
       <div class="pinrow" id="pinRow" hidden><div class="tx">Enter the PIN shown in NewExplorer on your iPhone<small id="pinMsg">It keeps your files private to this PC.</small></div><input class="field" id="pinIn" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="PIN" aria-label="PIN from your iPhone"><button class="btn green sm" id="pinGo">Unlock</button></div>
-      <div style="height: 1px; background: rgba(0,0,0,.06)"></div>
-      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 28px">
-        <label style="display: flex; align-items: center; gap: 14px; cursor: pointer">
-          <div style="flex-grow: 1"><div style="font-size: 14px; font-weight: 500">Share over Wi-Fi</div><div style="font-size: 12px; color: #6E6E73; margin-top: 2px">The iPhone can open the shared folder without a cable.</div></div>
-          <span class="sw"><input type="checkbox" id="swLan" checked=""><span></span></span>
-        </label>
-        <label style="display: flex; align-items: center; gap: 14px; cursor: pointer">
-          <div style="flex-grow: 1"><div style="font-size: 14px; font-weight: 500">Open the Companion when Windows starts</div><div style="font-size: 12px; color: #6E6E73; margin-top: 2px">Sits in the tray, ready when the iPhone connects.</div></div>
-          <span class="sw"><input type="checkbox" id="swAuto"><span></span></span>
-        </label>
-        <label style="display: flex; align-items: center; gap: 14px; cursor: pointer; grid-column: 1 / -1">
-          <div style="flex-grow: 1"><div style="font-size: 14px; font-weight: 500">Allow other WebDAV apps (shared password)</div><div style="font-size: 12px; color: #6E6E73; margin-top: 2px">Off: only iPhones you approved can open the shared folder, and the password just lets an iPhone ask to pair. On: any app with the password can open it.</div></div>
-          <span class="sw"><input type="checkbox" id="swShared"><span></span></span>
-        </label>
-      </div>
     </section>
     <div class="dvothers" id="homeOthers"></div>
-
-    <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px">
-      <a class="card tile rise" href="#" style="animation-delay: .16s">
-        <div class="ic" style="width: 44px; height: 44px; border-radius: 14px; background: rgba(255,149,0,.14); display: flex; align-items: center; justify-content: center"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#C93400" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"></rect><circle cx="9" cy="9" r="2"></circle><path d="M21 15l-5-5L5 21"></path></svg></div>
-        <div style="font-size: 16px; font-weight: 600; color: #1D1D1F">Photos</div>
-        <div style="font-size: 13px; color: #6E6E73; line-height: 1.5">Browse albums and save photos to this PC.</div>
-      </a>
-      <a class="card tile rise" href="#" style="animation-delay: .22s">
-        <div class="ic" style="width: 44px; height: 44px; border-radius: 14px; background: rgba(0,122,255,.14); display: flex; align-items: center; justify-content: center"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#007AFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="2" width="10" height="20" rx="2.5"></rect><path d="M11 18h2"></path></svg></div>
-        <div style="font-size: 16px; font-weight: 600; color: #1D1D1F">iPhone Files</div>
-        <div style="font-size: 13px; color: #6E6E73; line-height: 1.5">Open the folders you shared from the iPhone.</div>
-      </a>
-      <a class="card tile rise" href="ThisPC.dc.html" style="animation-delay: .28s">
-        <div class="ic" style="width: 44px; height: 44px; border-radius: 14px; background: rgba(52,199,89,.14); display: flex; align-items: center; justify-content: center"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#1E7B34" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4"></path></svg></div>
-        <div style="font-size: 16px; font-weight: 600; color: #1D1D1F">This PC</div>
-        <div style="font-size: 13px; color: #6E6E73; line-height: 1.5">Every drive and folder, in two panes.</div>
-      </a>
-    </div>
+    <p class="hmnone" id="homeNone" hidden>No device is here now. <button type="button" class="dvlink" id="homeAdd">Add a device</button></p>
+    <div id="homeDrives" hidden><div class="dvlab">Drives</div><div class="drives"></div></div>
+    <div id="homePins" hidden><div class="dvlab">Pinned folders</div><div class="hmpins"></div></div>
 
     <section class="card rise" style="padding: 22px 26px; display: flex; flex-direction: column; gap: 16px; animation-delay: .34s">
       <div style="display: flex; justify-content: space-between; align-items: center">
@@ -249,6 +209,9 @@
   <section class="card mcard">
     <div class="mrow"><div class="nm">Shared folder<small>Where photos and files from your iPhone are saved.</small><div class="path sel-text" id="cRoot"></div></div><button class="btn gray" id="cRootBtn" style="height: 38px">Change</button></div>
     <div class="mrow"><div class="nm">Pair over Wi-Fi<small>In NewExplorer on your iPhone, choose Add a PC, then scan this code.</small><div class="path" id="cQrNote"></div><div class="path sel-text" id="cQrToken" hidden></div><div class="path sel-text" id="cQrCert" hidden></div><div class="dvwarn" data-shut hidden></div></div><div class="qr" id="cQr"><img alt="Pairing code for NewExplorer on your iPhone" id="cQrImg" hidden></div></div>
+    <label class="mrow"><div class="nm">Share over Wi-Fi<small>The iPhone can open the shared folder without a cable.</small></div><span class="sw"><input type="checkbox" id="swLan" checked=""><span></span></span></label>
+    <label class="mrow"><div class="nm">Open the Companion when Windows starts<small>Sits in the tray, ready when the iPhone connects.</small></div><span class="sw"><input type="checkbox" id="swAuto"><span></span></span></label>
+    <label class="mrow"><div class="nm">Allow other WebDAV apps (shared password)<small>Off: only iPhones you approved can open the shared folder, and the password just lets an iPhone ask to pair. On: any app with the password can open it.</small></div><span class="sw"><input type="checkbox" id="swShared"><span></span></span></label>
   </section>
 </div>
 <div class="spane" id="paneAbout">

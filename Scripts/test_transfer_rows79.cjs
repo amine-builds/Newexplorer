@@ -29,8 +29,8 @@ vm.runInContext(`
   let refuse = null, engine = {}, listed = [];
   const SVG = { pause: 'pause', play: 'play', x: 'x', retry: 'retry', chk: 'chk' };
   const q = encodeURIComponent, TRM = new Map(), FILE_KINDS = new Set(["copy", "move"]);
-  let ST = { shared_root: 'C:/Shared' }, OPID = null, trCount = element(), cbStat = element();
-  const baseName = p => String(p).split('/').pop(), fmtSpeed = b => b + ' B/s', sfx = () => {}, pollSoon = () => {}, showOp = () => {}, askConflict = () => {}, pillTransfer = () => {};
+  let ST = { shared_root: 'C:/Shared' }, OPID = null, trCount = element(), trSec = element(), looks = 0, cbStat = element();
+  const baseName = p => String(p).split('/').pop(), fmtSpeed = b => b + ' B/s', sfx = () => {}, pollSoon = () => {}, showOp = () => {}, askConflict = () => {}, homeLook = () => { looks++; }, pillTransfer = () => {};
   const toast = (kind, text) => toasts.push(text), fail = e => toasts.push('ERROR ' + e.message);
   const makeTrRow = t => { const el = element(); return { el, name: element(), stat: element(), bar: element(), t }; };
   async function api(path, o) { calls.push(path); if (refuse) { const e = Error(refuse); e.status = 409; throw e; } return {}; }
@@ -106,8 +106,12 @@ vm.runInContext(`(async () => {
   ingest([save('publishing')]);
   await trControl(row('s1'), 'cancel');
   assert.deepEqual(toasts, [refuse]); refuse = null;
+  const before = looks;
   ingest([save('done')]);
   assert.ok(row('s1').ended);
+  // Build 87: the free space is looked at once after the end, and the card is there as long as there is a row.
+  ingest([save('done')]); assert.equal(looks, before + 1);
+  assert.equal(trSec.hidden, false); const rows = [...TRM]; TRM.clear(); trCountText(); assert.equal(trSec.hidden, true); rows.forEach(([k, r]) => TRM.set(k, r));
 
   // Send to iPhone: the open folder if it can take files, else NewExplorer's own files.
   engine.list = { scope: 'own', entries: [] };

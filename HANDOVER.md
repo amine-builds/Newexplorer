@@ -66,6 +66,22 @@ Left out: **Send to my PC** in the share menu of other apps. It needs an app ext
 
 Tests: `Tests/Build87TextsTests.swift`, `testATextFromAPCComesOnceAndEnds` (changed), `clipboard.rs` (`b87_eleven_texts_leave_the_last_ten_of_each_direction`, `b87_a_text_stays_for_one_hour_also_after_copy`, `b87_clear_and_the_end_of_the_trust_take_them_at_once`), `notice.rs`, `windows_tray.rs` (`b87_a_click_on_the_notice_shows_the_texts_once`, only Windows), `b85_details_and_text_for_a_trusted_iphone` (changed), `Scripts/test_my_devices85.cjs`. Not tested: the notice on a real Windows.
 
+### Home on the PC
+
+**Problem.** Home showed one phone large, with switches that nobody changes twice, three tiles that the left side has too, and an empty card for copies. The drives and the own folders were one page further.
+
+**Now**, from top to bottom: Away in one line (**Close now** while it is open), one row for each device that is here (**Open files**, **Send text**, a tap on the name opens its page), the drives with their free space, the pinned folders, and the copies while something runs or has just ended. Without a device one quiet line: **Add a device**, which opens the pairing code in the Settings. The three switches stand in the Settings under **Connections**. **Photos** and **iPhone Files** stand at the left only while a phone is there.
+
+| Part | Where | What to know before changing it |
+| --- | --- | --- |
+| The devices | `Companion/ui/app.js`, section HOME (`homeDevices`, `homeBtns`, `homeRow`) | `#devCard` is the phone of this window, also one that came in with the PIN and has no page: only this one has **Disconnect** in its row. The others get a row each. One that only uses the shared folder never stands there twice. |
+| The left side | `navShow` | The page that is open keeps its entry until somebody leaves it. |
+| The drives | `rootsLoad`, `homeDrivesDraw` | One answer for This PC and Home. It is asked for when Home comes up, when the window comes to the front, and after a copy. |
+| Pinned folders | `pinSet`, `pinsLook`, `homeOpen`; `POST /_nx_ui/pc/there` (`pc_files.rs`, `there_json`) | Right-click on a folder in This PC, **Pin to Home**. Only the paths are kept, in the settings of the window (`pins`). One that is missing is grey. Each folder is looked at on its own and for 3 seconds at most, so a drive that is asleep holds nothing up. A renamed folder isn't followed. |
+| The copies | `trCountText` | The card is hidden without a row. |
+
+Tests: `Scripts/test_home87.cjs`, `pc_files.rs` (`b87_home_hears_which_pinned_folders_are_there`, `b87_a_drive_that_does_not_answer_holds_nothing_up`), and changed `test_my_devices85.cjs`, `test_transfer_rows79.cjs`, `test_pairing_token81.cjs`. Looked at in a browser with a made-up engine. Not tested: a real Windows with a drive that is asleep.
+
 ## Build 86, local development, not finished
 
 Branch `dev/build86`, on top of `a590203` (Build 85). Version 2.0.86 in both apps. **Away** opens the files of a PC from outside its home network. The Companion has a door of its own for it, and an iPhone gets a key for this door at home. Away is switched on in both apps. Away has been tried over mobile data with the real app and the real Companion (`d59d56f`): one copy to the iPhone and one to the PC, without an error.

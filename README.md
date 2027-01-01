@@ -322,7 +322,7 @@ What you can do in each:
 
 ### Connect an iPhone and a PC
 
-1. **On the PC**, open Companion, switch **Share over Wi-Fi** on under **Home** and choose the shared folder in **Settings**. The QR code is there too, under **Pair over Wi-Fi**.
+1. **On the PC**, open Companion and go to **Settings**, **Connections**. Switch **Share over Wi-Fi** on and choose the shared folder. The QR code is there too, under **Pair over Wi-Fi**.
 2. **On the iPhone**, choose **Add a PC** and scan the code. Without the camera, type the address and the pairing token that stand beside it. When the iPhone asks about the certificate, compare it with the one on the PC. Add only a computer you control.
 3. **Trust it on both sides.** Adding a PC doesn't trust it yet. Its page in **My devices** opens. Choose **Trust this PC** there and compare the six digits on both screens. Choose **Approve** on the PC only if they match.
 

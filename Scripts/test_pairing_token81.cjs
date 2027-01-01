@@ -32,7 +32,7 @@ assert.equal(note(), "https://192.0.2.10:8443");
 status(); both(true, "after the same status"); assert.equal(asked.length, 1);
 // "Share over Wi-Fi" is turned off: both go. Turned on again: both come back.
 status({ lan_enabled: false }); both(false, "while Wi-Fi is off");
-assert.equal(note(), "Turn on Share over Wi-Fi on Home to pair over Wi-Fi.");
+assert.equal(note(), "Turn on Share over Wi-Fi to pair over Wi-Fi.");
 status(); assert.equal(asked.length, 2, "the code is loaded again after Wi-Fi was off"); asked.at(-1).onload(); both(true, "after Wi-Fi was off");
 // The same on Home while Settings is closed: the row is right as soon as Settings is opened, without a click on its tab.
 ctx.ST = { ...engine, lan_enabled: false }; ctx.onShow.settings(); both(false, "when Settings is opened while Wi-Fi is off");

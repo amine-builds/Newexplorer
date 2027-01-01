@@ -58,11 +58,6 @@ a{color:#007AFF}a:hover{color:#0062CC}
 .green:hover{background:linear-gradient(180deg,#5BE070,#30B84F);box-shadow:inset 0 1px 0 rgba(255,255,255,.5),0 8px 22px rgba(52,199,89,.48)}
 .navon{background:rgba(255,255,255,.75);color:#1D1D1F;box-shadow:inset 0 1px 0 rgba(255,255,255,1),0 2px 10px rgba(20,30,60,.08)}
 
-.tile{display:flex;flex-direction:column;gap:14px;padding:22px;text-decoration:none;transition:transform .35s cubic-bezier(.34,1.56,.64,1),box-shadow .3s,border-color .3s}
-.tile:hover{transform:translateY(-5px);box-shadow:0 2px 4px rgba(0,0,0,.04),0 18px 40px rgba(0,0,0,.10);border-color:rgba(52,199,89,.5)}
-.tile:active{transform:scale(.97)}
-.tile .ic{transition:transform .35s cubic-bezier(.34,1.56,.64,1)}
-.tile:hover .ic{transform:scale(1.1) rotate(-4deg)}
 /* NewExplorer Companion • light glass */
 @font-face {
   font-family: Inter;
@@ -118,8 +113,8 @@ a:focus-visible, button:focus-visible, .sw input:focus-visible + span,
   border-color: #fffffff0;
   box-shadow: var(--glint), inset 0 0 14px #ffffff52, var(--lift);
   }
-.card.tile, .card.drive { position: relative; isolation: isolate; }
-.card.tile::before, .card.drive::before {
+.card.drive { position: relative; isolation: isolate; }
+.card.drive::before {
   content: "";
   position: absolute;
   inset: 0;
@@ -129,14 +124,13 @@ a:focus-visible, button:focus-visible, .sw input:focus-visible + span,
   z-index: -1;
   transition: background-position .65s ease-in-out;
 }
-.card.tile:hover::before, .card.drive:hover::before { background-position: -20% center; }
-.card.tile:hover, .card.drive:hover {
+.card.drive:hover::before { background-position: -20% center; }
+.card.drive:hover {
   transform: translateY(-3px);
   border-color: white;
   box-shadow: var(--glint), 0 14px 34px -9px #16559533, 0 1px 3px #24497a14;
 }
-.card.tile:active { transform: scale(.984); }
-.card.tile, .card.drive, .tile .ic {
+.card.drive {
   transition-timing-function: var(--spring);
 }
 .ic {
@@ -149,28 +143,6 @@ a:focus-visible, button:focus-visible, .sw input:focus-visible + span,
               0 5px 12px -2px var(--aura),0 1px 2px #163c6214;
 }
 .ic svg { stroke: white; filter: drop-shadow(0 1px 1px #0002); }
-.tile:nth-child(2) .ic { --base: #0060f5; --light: #42cdff; --aura:#0975ff55; }
-.tile:nth-child(3) .ic { --base: #009d80; --light: #42e09e; --aura:#08ba8852; }
-.device {
-  position: relative;
-  background: linear-gradient(140deg,#e0f5ff,#b2dcff) !important;
-  box-shadow: inset 0 1px 2px #fff, inset 0 -2px 4px #2984ed24,0 5px 12px #1369cc12;
-}
-.device svg { opacity: 0; }
-.device::before, .device::after {
-  content: "";
-  position: absolute;
-}
-.device::before {
-  width: 26px;
-  height: 52px;
-  border: 2px solid #0c213b;
-  border-radius: 8px;
-  background: radial-gradient(ellipse at 85% 90%,#0345d0 22%,#269dff 49%,#b2f6ff 50%,transparent 55%),
-              radial-gradient(ellipse at 15% 20%,#1455eb,#57caff 54%,#124ced 55%);
-  box-shadow: 0 0 0 1px #8b9aa8, inset 0 1px 2px #fff8, 0 5px 8px #0350b43b;
-}
-.device::after { width: 9px; height: 3px; border-radius: 4px; top: 14px; background: #102140; }
 .drive svg { filter: drop-shadow(0 2px 2px #12497d12); }
 .row:hover { background: #acd6ff28; transform: translateX(2px); }
 .row.sel {
@@ -222,7 +194,7 @@ input::placeholder { color: #5a6b83; }
 .rise, .row, .thumb { animation-duration: .4s; }
 @media (prefers-reduced-motion:reduce) {
   *, *::before, *::after { transition: none !important; animation:none !important; }
-  .tile:hover, .tile:hover .ic, .drive:hover, .thumb:hover, .row:hover, .btn:hover { transform:none !important; }
+  .drive:hover, .thumb:hover, .row:hover, .btn:hover { transform:none !important; }
 }
 
 /* ===== Prototype layer: tokens, simulated acrylic, window, interactions ===== */
@@ -539,7 +511,7 @@ html.noanim *,html.noanim *::before,html.noanim *::after{transition:none!importa
 .dvpic.off{background:rgba(18,34,59,.09)}
 .dvtx{min-width:0;display:flex;flex-direction:column;gap:2px;font-size:14px}
 .dvtx b{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dvtx small,.dvmini small{font-size:12.5px;color:#485c76}
+.dvtx small{font-size:12.5px;color:#485c76}
 .dvdot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#98a2b1;margin-right:7px}
 .dvdot.here{background:#1f9d45}
 .dvnew{width:9px;height:9px;border-radius:50%;background:#0065dc;margin-left:auto;flex-shrink:0}
@@ -590,7 +562,6 @@ html.compact .nav.navnew::after{position:absolute;right:5px;top:5px}
 .dvfacts .dvall{grid-column:1/-1}
 .dvothers{display:grid;gap:14px}
 .dvothers:empty{display:none}
-.dvmini{display:flex;align-items:center;gap:16px;padding:16px 20px!important}
 /* The window is at least 980 wide, and the side bar takes 236 of it. */
 @media (max-width:1220px){.dvcols{grid-template-columns:230px minmax(0,1fr);gap:16px}.dvtwo{grid-template-columns:minmax(0,1fr)}}
 @media (max-width:760px){.dvcols,.dvfacts{grid-template-columns:minmax(0,1fr)}}
@@ -1033,3 +1004,28 @@ html.compact .tctl select.field{height:30px}
 #txText:focus-visible{outline:3px solid #006ccc;outline-offset:2px}
 #txText{box-sizing:border-box;width:100%;flex:none;margin:0 0 14px;padding:10px 12px;border-radius:14px;border:1px solid rgba(18,40,80,.16);background:#fff;font:400 14px Inter,sans-serif;color:#12223b;resize:vertical;min-height:72px}
 .txgap{flex:1}
+/* Build 87: Home, one row for each device that is here, the drives, the pinned folders. */
+.hmdev{display:flex;flex-direction:column;gap:14px;padding:12px 18px!important}
+.hmline{display:flex;align-items:center;gap:10px 16px;flex-wrap:wrap}
+.hmwho{flex:1 1 220px;min-width:0;display:flex;align-items:center;gap:14px;padding:0;border:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.hmwho:disabled{cursor:default}
+.hmwho b{display:block;font-size:16px;font-weight:650;color:#12223b;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hmwho small{display:block;margin-top:2px;font-size:13px;line-height:1.4;color:#485c76}
+.hmwho:not(:disabled):hover b{color:#0065dc}
+.hmchip{padding:4px 10px;border-radius:999px;background:rgba(52,199,89,.14);color:#1E7B34;font-size:12px;font-weight:600;white-space:nowrap}
+.hmnone{margin:0;font-size:14px;color:#485c76}
+#homeOthers{gap:10px}
+#homeDrives .drives{padding:4px 2px 18px;margin-bottom:-18px}
+.hmpins{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px}
+.hmpin{display:flex;align-items:center;gap:12px;min-width:0;padding:12px 14px!important;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.hmpin .dvi{margin:0}
+.hmpin b,.hmpin small{display:block}
+.hmpin b{font-size:14px;font-weight:600;color:#12223b}
+.hmpin small{font-size:12px;color:#485c76}
+.hmpin.off{opacity:.55}
+.aw.one{padding:10px 18px!important}
+.aw.one .awic{width:32px;height:32px;border-radius:10px}
+.aw.one .awic svg{width:18px;height:18px}
+.aw.one .dvgrow{display:flex;flex-direction:row;align-items:baseline;gap:2px 10px;flex-wrap:wrap}
+.aw.one .dvgrow small{margin:0}
+.aw.one .awh{font-size:15px}

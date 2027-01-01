@@ -1,5 +1,5 @@
 // Run from the repository root with node Scripts/test_my_devices85.cjs.
-// Build 85: the window's page My devices and the card on Home. Real window code, phones and an engine that are made up.
+// Build 85: the window's page My devices. `test_home87.cjs` has Home. Real window code, phones and an engine that are made up.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
@@ -28,10 +28,9 @@ const context=vm.createContext({console,Date,Math,JSON,crypto:globalThis.crypto,
 const run=code=>vm.runInContext(code,context);
 run(part('/* The drawings are ours','function dvDraw() {'));
 run(part('function awState() {','/* The same words as the engine'));
-run(part('/* Text: it is new until','/* Home: the card of the phone'));
+run(part('/* Text: it is new until','/* ================= HOME'));
 run(part('function trustRender(j) {','// Build 76 review (B76-17): the same short ID'));
-run(part('function homeFacts(d, asked) {','const devName = '));
-run(part('function dvModel(d) {','homeMain.addEventListener'));
+run(part('function dvModel(d) {','setInterval('));
 run('function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", \'"\': "&quot;" }[c])); }');
 const call=(name,...args)=>{ context.args=args; return run(`${name}(...args)`); };
 const text=h=>h.replace(/<svg[\s\S]*?<\/svg>/g,'').replace(/<[^>]+>/g,'|').replace(/\|+/g,'|');
@@ -68,7 +67,7 @@ const page=(d,asked='ok')=>call('dvParts',d,asked).map(p=>p[1]).join('\n');
 // 4. Nothing assumes an iPhone, and nothing that a phone says can become a part of the page.
 {
  const d=phone({system:'android',title:'Example One',shape:'plain',name:'<img src=x onerror=1>',app:'"><u>',last:{...last,os:'<i>18</i>',model:''},text:{id:'0123456789abcdef',begins:'<script>',chars:9}});
- const p=page(d)+call('dvListHtml',[d],'p1','ABCD')+call('homeFacts',d); assert.ok(!/iPhone/.test(text(p).replace(/On My iPhone/g,'')),text(p));
+ const p=page(d)+call('dvListHtml',[d],'p1','ABCD'); assert.ok(!/iPhone/.test(text(p).replace(/On My iPhone/g,'')),text(p));
  for(const bad of ['<img','<i>18','<script>','"><u>']) assert.ok(!p.includes(bad),bad);
  assert.ok(text(p).includes('Text from your phone') && text(p).includes('Android'));
 }
@@ -79,19 +78,18 @@ const page=(d,asked='ok')=>call('dvParts',d,asked).map(p=>p[1]).join('\n');
  assert.ok(!text(page(none,'older')).includes('Storage|') && !text(page(none,'older')).includes('undefined') && !text(page(none,'older')).includes('null'));
 }
 // 5b. Values of an earlier time: the phone is here, but it hasn't said new ones yet, doesn't answer, or its app is too old for it. They have
-// their time on the page, in the list and on Home, and what went wrong is said too.
+// their time on the page and in the list, and what went wrong is said too.
 {
  const old=phone({last:{...last,at:now-86_400}}), of=call('dvWhen',now-86_400);
  for(const [asked,words] of [['ok','Asking the iPhone…'],[undefined,'Asking the iPhone…'],['not_here',"didn't answer"],['older','Update NewExplorer on this iPhone']]) {
   const t=text(page(old,asked)); for(const word of [words,'Storage · '+of,'Details · '+of,'112 GB free','76 %']) assert.ok(t.includes(word),`${asked}: ${word} in ${t}`);
-  const home=text(call('homeFacts',old,asked)); assert.ok(home.includes('Storage · '+of)&&home.includes('Battery · '+of),home);
  }
  assert.ok(text(call('dvListHtml',[old],'p1','')).includes('112 GB free, 76 % · '+of));
- // A minute-old answer, and the last question had none: the list says the time too, as the page and Home do.
+ // A minute-old answer, and the last question had none: the list says the time too, as the page does.
  for(const [asked,has] of [['ok',false],['not_here',true],['older',true]]) { context.DV.asked={p1:{said:asked}}; assert.equal(text(call('dvListHtml',[phone()],'p1','')).includes('76 % · today, '),has,asked); }
  delete context.DV.asked;
  const failed=text(page(phone(),'not_here')); assert.ok(failed.includes("didn't answer")&&failed.includes('Storage · today, '),'the last question had no answer');
- for(const h of [page(phone()),page(phone(),undefined),call('homeFacts',phone(),'ok'),call('dvListHtml',[phone()],'p1','')]) assert.ok(!/ · (today|yesterday)|Asking/.test(text(h)),text(h));
+ for(const h of [page(phone()),page(phone(),undefined),call('dvListHtml',[phone()],'p1','')]) assert.ok(!/ · (today|yesterday)|Asking/.test(text(h)),text(h));
 }
 // 6. The list: who asks comes first, then who is here. Two with one name show their ID.
 {
@@ -167,7 +165,7 @@ const page=(d,asked='ok')=>call('dvParts',d,asked).map(p=>p[1]).join('\n');
   const second=call('dvSwitch','wifi'); stop(new Error('no')); await second; assert.ok(cable()); assert.match(said.at(-1),/^red/); assert.equal(asked.length,2);
  }
  // 9. The page has every element that the code asks for, and the old list is gone.
- for(const id of ['pill','txBtn','txBar','txScrim','txList','txTo','txText','dvList','dvPage','trustNote','devName','devNote','devChip','devFacts','homeOthers']) assert.equal(html.split(`id="${id}"`).length,2,id);
+ for(const id of ['pill','txBtn','txBar','txScrim','txList','txTo','txText','dvList','dvPage','trustNote','devName','devNote','devChip','devBtns','homeOthers']) assert.equal(html.split(`id="${id}"`).length,2,id);
  assert.ok(!/trustCard|trustList|btnTrust/.test(html+source)); const order=JSON.parse(/const ORDER = (\[.*?\]);/.exec(source)[1]);
  const navs=[...html.matchAll(/<a class="nav[^"]*"[^>]*title="([^"]+)"/g)].map(m=>m[1]), pages=[...html.matchAll(/data-pg="([a-z]+)"/g)].map(m=>m[1]);
  assert.deepEqual(navs,['Home','My devices','This PC','Photos','iPhone Files','Settings']); assert.deepEqual([...order].sort(),[...pages].sort()); assert.equal(order.indexOf('devices'),1);

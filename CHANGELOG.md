@@ -18,6 +18,8 @@ Development build. Paired device testing is pending. Both the iPhone app and the
 - **Texts** have a symbol of their own: in the app at the top, in the Companion beside the sign of the connection. It shows the last ten of each direction for one hour, each with **Copy**, and a field with **Paste** and **Send**. **Clear** deletes them at once.
 - When a text comes, the Companion shows a bar on every page. When its window is closed, Windows says from which device it is, without its words.
 - **Keep screen awake** stands in the three dashes now.
+- **Home** in the Companion shows Away in one line, one row for each device that is here with **Open files** and **Send text**, the drives with their free space, your pinned folders, and copies while they run. Right-click a folder in This PC and choose **Pin to Home**.
+- The switches for Wi-Fi, the start with Windows and other WebDAV apps stand in the Settings under **Connections**. **Photos** and **iPhone Files** show at the left only while a phone is there.
 - Replacing, renaming, moving and deleting from outside is one switch for each device. It is off at first, and it never allows more than at home.
 
 ### 2.0.86 (build 86)

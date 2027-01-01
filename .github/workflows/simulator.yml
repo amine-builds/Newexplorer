@@ -125,6 +125,7 @@ jobs:
           node Scripts/test_away86.cjs
           node Scripts/test_box_select86.cjs
           node Scripts/test_rules87.cjs
+          node Scripts/test_home87.cjs
           python3 Scripts/check_problem.py
           python3 Scripts/check_unused.py
       - name: Test and start loopback WebDAV Companion

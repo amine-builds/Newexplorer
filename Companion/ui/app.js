@@ -323,6 +323,11 @@ function placeNav(animate = true) {
   if (!animate) { navind.offsetWidth; navind.style.transition = ""; }
 }
 applyLayout.nav = () => placeNav(false);
+/* Build 87: Photos and iPhone Files stand at the left only while a phone is there. The page that is open keeps its entry. */
+function navShow() {
+  const there = !!conn && conn !== "off" || DV.devs.some(dvHere);
+  navs.forEach(n => { if (n.dataset.nav === "photos" || n.dataset.nav === "files") n.hidden = !there && n.dataset.nav !== cur; });
+}
 const firstShow = {}, onShow = {};
 function go(name, quiet) {
   if (name === cur || !pages[name]) return;
@@ -330,7 +335,7 @@ function go(name, quiet) {
   clearListingRetry();
   const a = pages[cur], b = pages[name], dir = ORDER.indexOf(name) > ORDER.indexOf(cur) ? 1 : -1; const was = cur; cur = name;
   navs.forEach(n => { n.classList.toggle("navon", n.dataset.nav === name); n.toggleAttribute("aria-current", n.dataset.nav === name); });
-  placeNav(true); if (!quiet) sfx("nav");
+  navShow(); placeNav(true); if (!quiet) sfx("nav");
   b.classList.add("cur"); b.style.zIndex = 2; a.style.zIndex = 1;
   anim(b, [{ opacity: 0, transform: `translateY(${10 * dir}px)` }, { opacity: 1, transform: "none" }], 280);
   const out = anim(a, [{ opacity: 1 }, { opacity: 0, transform: `translateY(${-6 * dir}px)` }], 190, { fill: "forwards" });
@@ -342,8 +347,7 @@ function go(name, quiet) {
   if (name === "thispc") requestAnimationFrame(() => { layoutPanes(false); placeTabInd(false); });
 }
 navs.forEach(n => n.addEventListener("click", e => { e.preventDefault(); go(n.dataset.nav); }));
-$$(".tile", pages.home).forEach((t, i) => t.addEventListener("click", e => { e.preventDefault(); go(["photos", "files", "thispc"][i]); }));
-$$("a[href]", ws).forEach(a => { if (!a.dataset.nav && !a.classList.contains("tile")) a.addEventListener("click", e => e.preventDefault()); });
+$$("a[href]", ws).forEach(a => { if (!a.dataset.nav) a.addEventListener("click", e => e.preventDefault()); });
 pages.home.classList.add("cur"); firstShow.home = 1;
 // Links and pictures never start a browser drag or open as a page.
 ws.addEventListener("dragstart", e => { if (e.target.closest && e.target.closest("a,img")) e.preventDefault(); });
@@ -356,7 +360,7 @@ ws.addEventListener("click", e => { if (e.target.closest(".btn, .ib")) sfx("btn"
 
 /* ================= CONNECTION ================= */
 const homeMain = pages.home;
-const devCard = $(".device", homeMain).closest("section");
+const devCard = $("#devCard", homeMain);
 // Build 76 (NX076-08): the status chip carries the same 24-unit line symbol as the iPhone, before its words.
 // The words live in their own span, so swapText changes them without removing the symbol.
 const CONN_SVG = (inner, extra = "") => `<svg class="cicon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"${extra}>${inner}</svg>`;
@@ -372,8 +376,6 @@ const chip = $("#devChip", devCard); chip.classList.add("cchip");
 const chipIcon = document.createElement("span"); chipIcon.className = "cic"; chipIcon.innerHTML = CONN_ICON.wifi;
 const chipTxt = document.createElement("span"); chipTxt.className = "swap"; chipTxt.textContent = chip.textContent.trim();
 chip.replaceChildren(chipIcon, chipTxt);
-const [btnUsb, btnDisc] = $$(".btn", devCard).filter(b => b.id !== "pinGo");
-[btnUsb, btnDisc].forEach(b => { const t = [...b.childNodes].find(n => n.nodeType === 3 && n.textContent.trim()); const s = document.createElement("span"); s.className = "swap"; s.textContent = t.textContent.trim(); t.replaceWith(s); });
 const pill = $("#pill", aside); const pillTxt = (() => { const t = [...pill.childNodes].find(n => n.nodeType === 3 && n.textContent.trim()); const s = document.createElement("span"); s.className = "swap"; s.textContent = t.textContent.trim(); t.replaceWith(s); return s; })();
 // Build 70: Compact shows only the dot, so the words show on hover.
 const pillTitle = () => { pill.title = pillTxt.textContent.trim(); };
@@ -394,9 +396,9 @@ function pillTransfer(t) {
   pillStat.textContent = parts.join(" · ");
   pillBar.style.width = (t.total > 0 ? pct : 0) + "%";
 }
-const devNote = $("#devNote"), DEV_NOTE = devNote.textContent;
+const devNote = $("#devNote"), DEV_NOTE = devNote.textContent, devPic = $("#devPic");
 const pinRow = $("#pinRow"), pinIn = $("#pinIn"), pinMsg = $("#pinMsg"), PIN_MSG = pinMsg.textContent;
-let conn = null, ST = null, lostT = 0, everConnected = false;
+let conn = null, shown = null, ST = null, lostT = 0, everConnected = false;
 function swapText(el, txt) {
   if (!el) return;
   clearTimeout(el.swapTimer);
@@ -428,30 +430,19 @@ function displayConn(state, was) {
   chip.classList.toggle("chip-off", offLike(state)); chip.classList.toggle("chip-warn", warn);
   pill.classList.toggle("pill-off", offLike(state)); pill.classList.toggle("pill-warn", warn);
   ws.classList.toggle("conn-off", offLike(state)); ws.classList.toggle("conn-warn", warn);
-  swapText(btnUsb.firstElementChild, state === "usb" ? "Switch to Wi-Fi" : "Switch to USB");
-  swapText(btnDisc.firstElementChild, offLike(state) || state === "lock" ? "Connect" : "Disconnect");
-  btnUsb.disabled = !(state === "wifi" || state === "usb");
-  btnDisc.disabled = offLike(state) || state === "warn";
-  devNote.textContent = state === "share" ? SHARE_NOTE : state === "off" ? "Open NewExplorer on your iPhone, then connect it with a cable or over Wi-Fi." : state === "lock" ? "Enter the PIN to see your photos and files here, or trust this PC on the iPhone and no PIN is needed." : state === "warn" ? "The iPhone stopped answering. Waiting for it to come back." : DEV_NOTE;
+  shown = state;
+  devNote.textContent = state === "share" ? SHARE_NOTE : state === "lock" ? "Choose Trust this PC on the iPhone and no PIN is needed." : state === "warn" ? "The iPhone stopped answering. Waiting for it to come back." : DEV_NOTE;
   setTimeout(homeAgain); // Build 85: the details of the phone in use, once this page is ready
   const showPin = state === "lock";
   if (showPin && pinRow.hidden) { pinRow.hidden = false; anim(pinRow, [{ opacity: 0, transform: "translateY(-6px)" }, { opacity: 1, transform: "none" }], 260); }
   if (!showPin) pinRow.hidden = true;
-  const dev = $(".device", devCard);
-  if ((state === "wifi" || state === "usb") && was !== state) { dev.classList.remove("bounce", "ring"); dev.offsetWidth; dev.classList.add("bounce", "ring"); }
+  if ((state === "wifi" || state === "usb") && was !== state) { devPic.classList.remove("bounce"); devPic.offsetWidth; devPic.classList.add("bounce"); }
 }
-btnUsb.addEventListener("click", () => {
-  // Build 85: when both ways are there, a tap changes to the other one. Else the words say what is missing.
-  const d = DV.devs.find(x => x.active);
-  if (d && conn === "usb" && d.wifi) { dvSwitch("wifi"); return; }
-  if (d && conn === "wifi" && d.cable) { dvSwitch("usb"); return; }
-  toast("warn", conn === "usb" ? "To use Wi-Fi, unplug the cable and choose Wi-Fi in NewExplorer on your iPhone." : "To use USB, plug the iPhone into this PC and choose USB in NewExplorer on your iPhone.");
-});
-btnDisc.addEventListener("click", async () => {
-  if (conn === "lock") { pinIn.focus(); return; }
+// A phone that came in with the PIN has no page, so the way to end it stands in its row on Home.
+async function pinEnd() {
   if (conn !== "wifi" && conn !== "usb") return;
   try { await api("/_nx_ui/pin", { method: "DELETE" }); ST.pin_set = false; setConn("lock", ["disconnected"]); } catch (e) { fail(e, "Couldn't disconnect"); }
-});
+}
 let checkingPin = false;
 async function unlock(input, msgEl) {
   const pin = input.value.replace(/\s+/g, "");
@@ -633,7 +624,7 @@ const baseName = p => String(p || "").replace(/[\\/]+$/, "").split(/[\\/]/).pop(
 const trSec = $$("section", homeMain).find(s => /Transfers/.test(s.querySelector("h2")?.textContent || ""));
 const trCount = trSec.querySelector("h2 + span");
 const trTpl = [...trSec.children].slice(1).map(r => r.outerHTML);
-[...trSec.children].slice(1).forEach(r => r.remove());
+[...trSec.children].slice(1).forEach(r => r.remove()); trSec.hidden = true;
 const TRM = new Map(); // key -> row
 const FILE_KINDS = new Set(["copy", "move", "extract", "dupes"]);
 function groupOf(t) { if (t.src === "job" && (FILE_KINDS.has(t.kind) || (t.kind === "zip" && !/iPhone/.test(t.label)))) return "file"; return "tr"; }
@@ -691,7 +682,7 @@ function makeTrRow(t) {
   ctl.querySelector(".tp").onclick = () => trControl(r, "pause");
   ctl.querySelector(".tc").onclick = () => trControl(r, "cancel");
   if (t.src === "phone") ctl.hidden = true;
-  trSec.children[0].after(el);
+  trSec.hidden = false; trSec.children[0].after(el);
   const h = el.offsetHeight; el.classList.add("collapse"); el.style.height = "0px"; el.style.opacity = "0"; el.style.marginBottom = "-16px"; el.offsetWidth;
   el.style.height = h + "px"; el.style.opacity = "1"; el.style.marginBottom = "0px"; setTimeout(() => { el.classList.remove("collapse"); el.style.height = ""; }, 360);
   return r;
@@ -718,6 +709,7 @@ function trRemove(r) {
   setTimeout(() => { el.remove(); TRM.delete(r.t.key); trCountText(); }, 340);
 }
 function trCountText() {
+  trSec.hidden = !TRM.size; // Build 87: the card is there while something runs or has just ended
   const rs = [...TRM.values()].filter(r => !r.gone && r.t.group === "tr" || !r.gone && r.t.src === "job");
   const run = rs.filter(r => ACTIVE.has(r.t.state)).length, done = rs.filter(r => r.t.state === "done").length;
   const waiting = rs.some(r => r.t.state === "unknown");
@@ -781,7 +773,7 @@ function ingest(list, reported = new Set()) {
     if (r.gone) continue;
     paintTr(r);
     if (!ACTIVE.has(t.state) && !r.ended) {
-      r.ended = true;
+      r.ended = true; homeLook();
       endedJobs.set(t.key, t);
       if (endedJobs.size > 256) endedJobs.delete(endedJobs.keys().next().value);
       if (t.src === "job") { api(`/_nx_ui/jobs/control?id=${q(t.id)}&action=dismiss`, { method: "POST" }).catch(() => {}); const w = jobWaiters.get(t.id); if (w) { jobWaiters.delete(t.id); w(t); } }
@@ -1242,6 +1234,17 @@ function renderDrives() {
   $(".meta", ic).textContent = CONN_T[visibleConnection()][1];
   drivesEl.innerHTML = h + ic.outerHTML;
 }
+/* Drives and places. They are asked for again when Home comes up, because the free space changes and a drive can come and go. */
+let rootsNow = null, rootsSig = "";
+function rootsLoad() {
+  return rootsNow ||= (async () => {
+    try {
+      const r = await api("/_nx_ui/pc/roots"), sig = JSON.stringify(r);
+      if (sig !== rootsSig) { rootsSig = sig; ROOTS = r; renderDrives(); homeDrivesDraw(); }
+    } catch (e) { if (!rootsSig) { fail(e); renderDrives(); } }
+    rootsNow = null;
+  })();
+}
 drivesEl.addEventListener("click", e => {
   const c = e.target.closest(".drive"); if (!c) return;
   if (c.classList.contains("iphone")) { go("files"); return; }
@@ -1412,6 +1415,7 @@ function paneMenu(p, el, cx, cy) {
     if (real) h += MB("zip", "Compress to ZIP");
     if (one && isArchiveFile(one)) h += MB("xhere", "Extract here") + (on ? MB("xother", `Extract to ${esc(on)}`) : "");
     if (one && real) h += MB("rename", "Rename");
+    if (one && one.dir && real) h += pinned(one.path) ? MB("unpin", "Remove from Home") : MB("pin", "Pin to Home");
     if (one) h += MB("info", "Properties");
     if (real) h += '<hr>' + MB("delete", "Delete", "danger");
   } else {
@@ -1448,6 +1452,7 @@ function paneMenu(p, el, cx, cy) {
     if (a === "send") sendToIphone(sel.map(i => i.path));
     if (a === "zip") zipItems(p, sel);
     if (a === "rename") rename(p, $(".sel", p.body));
+    if (a === "pin" || a === "unpin") pinSet(one.path, a === "pin");
     if (a === "info") showInfo(one);
     if (a === "delete") del(p, sel, ev.shiftKey);
     if (a === "newf") newFolder(p);
@@ -1657,8 +1662,7 @@ document.addEventListener("keydown", e => {
 
 /* start: drives and places, then the two panes the way you left them */
 async function startPc() {
-  try { ROOTS = await api("/_nx_ui/pc/roots"); } catch (e) { fail(e); }
-  renderDrives();
+  await rootsLoad();
   const s = UIS.pc || {};
   const pics = ROOTS.places.find(x => x.icon === "pictures"), docs = ROOTS.places.find(x => x.icon === "documents");
   const saved = Array.isArray(s.panes) && s.panes.length >= 2 ? s.panes.slice(0, 8) : [{ path: docs ? docs.path : "", kind: "list" }, { path: pics ? pics.path : "", kind: "grid" }];
@@ -2483,7 +2487,7 @@ function connInfo() {
   if (!ST) return;
   cRoot.textContent = ST.shared_root || "Not set";
   cVer.textContent = `Companion ${ST.build_name || ST.version || NATIVE.build || ""}${ST.iphone_version ? ` · iPhone app ${ST.iphone_version}` : ""} · ${ST.hostname || ""}`.replace(/ · $/, "");
-  if (!ST.lan_enabled) { codeShown(false); qrUrl = ""; cQrNote.textContent = "Turn on Share over Wi-Fi on Home to pair over Wi-Fi."; return; }
+  if (!ST.lan_enabled) { codeShown(false); qrUrl = ""; cQrNote.textContent = "Turn on Share over Wi-Fi to pair over Wi-Fi."; return; }
   // Build 85: the engine looks up the address each time. Empty means that this PC is in no network now.
   if (!ST.lan_url) { codeShown(false); qrUrl = ""; cQrNote.textContent = "This PC isn't connected to a network. The code appears as soon as it is."; return; }
   cQrNote.textContent = ST.lan_url;
@@ -2868,34 +2872,100 @@ async function dvSwitch(way) {
   catch (e) { over(); fail(e); }
 }
 
-/* Home: the card of the phone in use shows its details, and every other one that is here gets a small card. */
-function homeFacts(d, asked) {
-  const l = d.last || {}, places = dvPlaces(d), then = dvThen(d, asked), at = then && " · " + then;
-  const bar = (pct, cls) => `<div class="dvtrack"><i class="${cls}" style="width:${pct.toFixed(1)}%"></i></div>`;
-  return [
-    l.total ? `<div><h3>Storage${at}</h3><b class="dvmid">${dvGB(l.free)} free</b>${bar(Math.min(100, Math.max(0, (1 - (l.free || 0) / l.total) * 100)), "")}<small>of ${dvBox(d)}</small></div>` : "",
-    l.battery != null ? `<div><h3>Battery${at}</h3><b class="dvmid">${l.battery} %</b>${bar(l.battery, "good")}<small>${l.charging ? "Charging" : "On battery"}</small></div>` : "",
-    l.shares ? `<div><h3>Shares with this PC</h3><b class="dvmid">${places.length === 1 ? "1 place" : places.length + " places"}</b><small>${esc(places.join(", "))}</small></div>` : ""
-  ].join("");
+/* ================= HOME ================= */
+/* Build 87: from top to bottom: Away, the devices that are here (one row each), the drives with their free space, the pinned folders, and the copies
+   while something runs or has just ended. Everything else about a device stands on its page. */
+const devName = $("#devName"), homeOthers = $("#homeOthers"), homeNone = $("#homeNone"), homeDrives = $("#homeDrives"), homePins = $("#homePins");
+function homeBtns(d, state) {
+  const on = state === "wifi" || state === "usb", may = d && (d.allow || []).includes("clipboard");
+  const no = on ? "" : state === "warn" ? "Reconnecting…" : state === "lock" ? "Enter the PIN first." : state === "other" ? "This window shows the files of one phone at a time." : "Its files can't be opened here now.";
+  // A phone without a page came in with the PIN. While it waits for that, the words of its row say what to do.
+  if (!d) return on || state === "warn" ? dvBtn("open", "Open files", "blue", dvIcon("folder"), no) + (on ? dvBtn("pin-end", "Disconnect", "gray", dvIcon("off")) : "") : "";
+  return dvBtn("open", "Open files", "blue", dvIcon("folder"), no) + dvBtn("write", "Send text", "gray", dvIcon("text"), may ? "" : "Turn on Text in both directions first, on the page of this device.");
 }
-const devName = $("#devName"), devFacts = $("#devFacts"), devPic = $(".device", devCard), DEV_PIC = devPic.innerHTML, homeOthers = $("#homeOthers");
+const homeWho = d => `<button type="button" class="hmwho" data-act="page" title="${esc(dvName(d))}"><span class="dvpic">${phoneSvg(d.shape, 40)}</span><span class="dvgrow"><b>${esc(dvName(d))}</b><small>${esc(dvModel(d))}</small></span></button>`;
+const homeRow = (d, state) => `<section class="card hmdev" data-pid="${esc(d.pairing_id)}"><div class="hmline">${homeWho(d)}<span class="hmchip">${esc(dvWay(d))}</span><div class="dvbtns">${homeBtns(d, state)}</div></div></section>`;
 let homeSig = "";
 function homeAgain() { homeSig = ""; homeDevices(); }
 function homeDevices() {
-  const here = DV.devs.filter(dvHere), d = here.find(x => x.active), linked = conn === "wifi" || conn === "usb";
-  const asked = d && DV.asked[d.pairing_id]?.said, sig = JSON.stringify([here, conn, asked, here.map(x => dvThen(x, x === d ? asked : ""))]); if (sig === homeSig) return; homeSig = sig;
-  devName.textContent = d ? dvName(d) : "iPhone";
-  const facts = d && linked ? homeFacts(d, asked) : "";
-  devFacts.hidden = !(d && linked); devFacts.innerHTML = d && linked ? `${facts}<div class="dvall"><button type="button" class="dvlink" data-pid="${esc(d.pairing_id)}">All details ›</button></div>` : "";
-  if (d && d.last && d.last.at) { devPic.innerHTML = phoneSvg(d.shape, 62, !linked); if (linked) devNote.textContent = dvModel(d); } else { devPic.innerHTML = DEV_PIC; }
-  homeOthers.innerHTML = here.filter(x => x !== d).map(x => `<section class="card dvmini"><span class="dvpic">${phoneSvg(x.shape, 40)}</span><div class="dvgrow"><b>${esc(dvName(x))}</b><small>${esc(dvModel(x))}</small><small><i class="dvdot here"></i>${esc(dvWay(x))}</small></div><button type="button" class="dvlink" data-pid="${esc(x.pairing_id)}">All details ›</button></section>`).join("");
+  const here = DV.devs.filter(dvHere), d = here.find(x => x.active), sig = JSON.stringify([shown, here.map(x => [x.pairing_id, x.active, dvName(x), dvModel(x), dvWay(x), x.shape, x.allow])]);
+  if (sig === homeSig) return; homeSig = sig; navShow();
+  const linked = shown === "wifi" || shown === "usb", others = here.filter(x => x !== d);
+  // The phone of this window. One that only uses the shared folder is in the list already when it's trusted.
+  devCard.hidden = !shown || shown === "off" || shown === "share" && others.length > 0;
+  devCard.dataset.pid = d ? d.pairing_id : ""; $("#devOpen").disabled = !d;
+  devName.textContent = d ? dvName(d) : "iPhone"; devPic.innerHTML = phoneSvg(d && d.shape, 40, !linked);
+  if (d && linked && dvModel(d)) devNote.textContent = dvModel(d);
+  $("#devBtns").innerHTML = homeBtns(d, shown);
+  homeOthers.innerHTML = others.map(x => homeRow(x, d ? "other" : shown)).join("");
+  homeNone.hidden = !shown || !devCard.hidden || here.length > 0;
 }
+/* The drives, as on This PC, with the space that is free. */
+function homeDrivesDraw() {
+  const box = $(".drives", homeDrives), f = document.activeElement?.closest?.("#homeDrives .drive")?.dataset.path;
+  homeDrives.hidden = !ROOTS.drives.length;
+  box.innerHTML = $$(".drive", drivesEl).filter(c => c.dataset.path).map(c => { const x = c.cloneNode(true); x.classList.remove("rise"); return x.outerHTML; }).join("");
+  ROOTS.drives.forEach((d, i) => { $(".meta", box.children[i]).textContent = d.total ? `${fmtSize(d.free)} free of ${fmtSize(d.total)}` : "Not ready"; });
+  if (f) $$(".drive", box).find(c => c.dataset.path === f)?.focus();
+}
+/* The pinned folders. Only their paths are kept, and whether one is there is asked when Home comes up. */
+const HP = { there: new Map(), now: null };
+const pinsOf = () => (Array.isArray(UIS.pins) ? UIS.pins.filter(p => p && typeof p === "string") : []);
+const pinSame = (a, b) => a.toLowerCase() === b.toLowerCase();
+const pinned = path => pinsOf().some(p => pinSame(p, path));
+function pinSet(path, on) {
+  UIS.pins = pinsOf().filter(p => !pinSame(p, path)); if (on) { UIS.pins.push(path); HP.there.set(path, true); }
+  persist(); homePinsDraw(); toast("ok", on ? `${baseName(path)} is on Home now` : `${baseName(path)} is no longer on Home`);
+}
+function homePin(path) {
+  const gone = HP.there.get(path) === false, at = parentOf(path) || path;
+  return `<button type="button" class="card hmpin${gone ? " off" : ""}" data-path="${esc(path)}" title="${esc(path)}"><span class="dvi">${dvIcon("folder")}</span><span class="dvgrow"><b class="dvcut">${esc(baseName(path))}</b><small class="dvcut">${gone ? "Not there now · " : ""}${esc(at)}</small></span></button>`;
+}
+function homePinsDraw() {
+  const pins = pinsOf(), box = $(".hmpins", homePins), html = pins.map(homePin).join("");
+  homePins.hidden = !pins.length; if (html === HP.html) return;
+  const f = document.activeElement?.closest?.(".hmpin")?.dataset.path; HP.html = html; box.innerHTML = html;
+  if (f) $$(".hmpin", box).find(c => c.dataset.path === f)?.focus();
+}
+function pinsLook() {
+  return HP.now ||= (async () => {
+    const paths = pinsOf();
+    try { if (paths.length) { const { there } = await api("/_nx_ui/pc/there", { method: "POST", json: { paths } }); paths.forEach((p, i) => HP.there.set(p, there[i] !== false)); } } catch (e) {}
+    HP.now = null; homePinsDraw();
+  })();
+}
+function homeLook() { if (cur === "home" && !document.hidden) { rootsLoad(); pinsLook(); } }
+async function homeOpen(path, pin) {
+  if (pin && HP.there.get(path) === false) { await pinsLook(); if (HP.there.get(path) === false) { toast("warn", `${baseName(path)} isn't there now`); return; } }
+  const p = commandPane(); if (!p) return;
+  go("thispc"); nav(p, path, 1, true);
+}
+homeMain.addEventListener("click", e => {
+  const b = e.target.closest("[data-act]"), pid = e.target.closest(".hmdev")?.dataset.pid, drive = e.target.closest(".drive"), pin = e.target.closest(".hmpin");
+  if (drive) { homeOpen(drive.dataset.path); return; }
+  if (pin) { homeOpen(pin.dataset.path, true); return; }
+  if (e.target.closest("#homeAdd")) { settingsTab("conn", true); go("settings"); return; }
+  if (!b) return;
+  if (b.dataset.act === "open") go("files");
+  if (b.dataset.act === "write") txOpen(pid, b);
+  if (b.dataset.act === "pin-end") pinEnd();
+  if (b.dataset.act === "page" && pid) { go("devices"); dvOpen(pid); }
+});
+homeDrives.addEventListener("keydown", e => { const c = e.target.closest(".drive"); if (c && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); c.click(); } });
+homePins.addEventListener("contextmenu", e => {
+  const pin = e.target.closest(".hmpin"); if (!pin) return; e.preventDefault(); closeMenu();
+  const path = pin.dataset.path, m = document.createElement("div"), wr = ws.getBoundingClientRect(), r = pin.getBoundingClientRect(); m.className = "menu"; m.setAttribute("role", "menu");
+  m.innerHTML = MB("open", "Open") + "<hr>" + MB("unpin", "Remove from Home");
+  // From the keyboard the menu has no place of its own, so it opens at the folder.
+  placeMenu(m, (e.clientX || r.left + 20) - wr.left, (e.clientY || r.top + 20) - wr.top);
+  m.addEventListener("click", ev => { const a = ev.target.closest("button")?.dataset.a; if (!a) return; closeMenu(); if (a === "open") homeOpen(path, true); else pinSet(path, false); });
+});
 function dvModel(d) { const os = d.last && d.last.os; return [d.title, os ? (d.system === "ios" ? "iOS " : "") + os : ""].filter(Boolean).join(" · "); }
-homeMain.addEventListener("click", e => { const b = e.target.closest(".dvlink[data-pid]"); if (b) { go("devices"); dvOpen(b.dataset.pid); } });
 
 setInterval(() => { if (!document.hidden) { trustLoad(); dvAsk(); } }, 3000);
 onShow.devices = () => { trustLoad(); dvDraw(); dvAsk(); };
-onShow.home = () => { trustLoad(); dvAsk(); };
+onShow.home = () => { trustLoad(); dvAsk(); homeLook(); };
+addEventListener("focus", homeLook);
 trustLoad().then(dvAsk);
 
 /* ================= AWAY ================= */
@@ -2955,7 +3025,7 @@ function awCard(s, devs) {
 function awHomeCard(s, devs) {
   if (!s.built) return "";
   const may = devs.filter(awComes).map(d => esc(dvName(d)));
-  return `<section class="card aw${s.open ? " open" : ""}"><div class="awline">${awTile(s.open)}<div class="dvgrow"><b class="awh">${s.open ? awOpen(s) : "Away is closed"}</b><small>${!s.open ? "Nobody gets in from outside." : may.length ? dvAnd(may) + " may come in from outside." : "No phone is set up to come in yet."}</small></div>${s.open ? awBtn("close", "Close now") : awLink("devices", "Open ›")}</div></section>`;
+  return `<section class="card aw one${s.open ? " open" : ""}"><div class="awline">${awTile(s.open)}<div class="dvgrow"><b class="awh">${s.open ? awOpen(s) : "Away is closed"}</b><small>${!s.open ? "Nobody gets in from outside." : may.length ? dvAnd(may) + " may come in from outside." : "No phone is set up to come in yet."}</small></div>${s.open ? awBtn("close", "Close now") : awLink("devices", "Open ›")}</div></section>`;
 }
 /* The window for the address: a name at Dynu, or the address as the router shows it. */
 function awNameDlg(s, by) {
@@ -3177,7 +3247,7 @@ document.addEventListener("visibilitychange", () => {
   lockPanels();
   await statusLoop();
   pollTransfers();
-  await startPc();
+  await startPc(); pinsLook();
   const want = asked || location.hash.slice(1); if (pages[want]) go(want, true);
   started = true;
   askLeftovers();

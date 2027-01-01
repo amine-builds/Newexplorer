@@ -369,6 +369,43 @@ fn roots_json() -> Value {
     json!({ "drives": drives, "places": places() })
 }
 
+/// Build 87: which of these folders are there now, for the pinned folders on Home. A drive that is asleep or a network
+/// that is gone can hold an answer up, so each folder is looked at on its own, and one without an answer in time counts
+/// as not there. While that look goes on, no second one starts for the same folder.
+fn there_json(paths: &[PathBuf], within: Duration, is_there: fn(&Path) -> bool) -> Value {
+    static LOOKING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let looking = || LOOKING.lock().unwrap_or_else(|e| e.into_inner());
+    let (tell, told) = std::sync::mpsc::channel();
+    let mut open = 0;
+    for (i, path) in paths.iter().enumerate() {
+        {
+            let mut now = looking();
+            if now.contains(path) {
+                continue;
+            }
+            now.push(path.clone());
+        }
+        let (tell, mine) = (tell.clone(), path.clone());
+        let started = thread::Builder::new().name("nx-there".into()).spawn(move || {
+            let there = is_there(&mine);
+            LOOKING.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| *p != mine);
+            let _ = tell.send((i, there));
+        });
+        if started.is_ok() {
+            open += 1;
+        } else {
+            looking().retain(|p| p != path);
+        }
+    }
+    let (mut there, end) = (vec![false; paths.len()], Instant::now() + within);
+    while open > 0 {
+        let Ok((i, yes)) = told.recv_timeout(end.saturating_duration_since(Instant::now())) else { break };
+        there[i] = yes;
+        open -= 1;
+    }
+    json!({ "there": there })
+}
+
 // MARK: - Listing and search
 
 fn list_json(dir: &Path, hidden: bool) -> io::Result<Value> {
@@ -1570,6 +1607,11 @@ fn route_with(head: &HttpRequestHead, body: &[u8], jobs: &SharedJobs, bin: &dyn 
     }
     match (head.method.as_str(), sub) {
         ("GET", "roots") => Reply::json(roots_json()),
+        ("POST", "there") => {
+            let v = b();
+            let paths: Vec<PathBuf> = str_list(&v, "paths").into_iter().take(100).map(PathBuf::from).collect();
+            Reply::json(there_json(&paths, Duration::from_secs(3), |p| p.is_dir()))
+        }
         ("GET", "compare") => ok(crate::tools::compare(Path::new(arg(head, "a")), Path::new(arg(head, "b")), Duration::from_secs(30))),
         ("POST", "duplicates") => {
             let v = b();
@@ -2215,6 +2257,46 @@ mod tests {
             assert_eq!(r.code, 200);
             assert!(String::from_utf8_lossy(&r.body).contains("amine-builds/Newexplorer"));
         }
+    }
+
+    /// Build 87: Home shows a pinned folder that isn't there now in grey.
+    #[test]
+    fn b87_home_hears_which_pinned_folders_are_there() {
+        let (d, jobs) = (tmpdir("there"), SharedJobs::default());
+        fs::create_dir_all(d.join("Photos")).unwrap();
+        fs::write(d.join("note.txt"), b"a file is no folder").unwrap();
+        let paths: Vec<String> = ["Photos", "note.txt", "gone", ""].iter().map(|n| if n.is_empty() { String::new() } else { d.join(n).display().to_string() }).collect();
+        let ask = |body: Value| {
+            let r = route(&head("POST", "/_nx_ui/pc/there", &[]), body.to_string().as_bytes(), &jobs);
+            assert_eq!(r.code, 200);
+            serde_json::from_slice::<Value>(&r.body).unwrap()
+        };
+        assert_eq!(ask(json!({ "paths": paths })), json!({ "there": [true, false, false, false] }));
+        assert_eq!(ask(json!({ "paths": [] })), json!({ "there": [] }));
+        assert_eq!(ask(json!({})), json!({ "there": [] }));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A drive that doesn't answer holds nothing up, and it isn't asked again while it is still at it.
+    #[test]
+    fn b87_a_drive_that_does_not_answer_holds_nothing_up() {
+        static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn slow(p: &Path) -> bool {
+            if p.ends_with("asleep") {
+                ASKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(900));
+            }
+            true
+        }
+        let paths = [PathBuf::from("nx87/asleep"), PathBuf::from("nx87/awake")];
+        let begun = Instant::now();
+        let look = || there_json(&paths, Duration::from_millis(200), slow);
+        assert_eq!(look(), json!({ "there": [false, true] }));
+        assert_eq!(look(), json!({ "there": [false, true] }));
+        assert!(begun.elapsed() < Duration::from_millis(800), "{:?}", begun.elapsed());
+        assert_eq!(ASKED.load(std::sync::atomic::Ordering::SeqCst), 1);
+        thread::sleep(Duration::from_millis(1100));
+        assert_eq!(there_json(&paths, Duration::from_secs(5), slow), json!({ "there": [true, true] }), "awake again, and it counts again");
     }
 
     #[test]
