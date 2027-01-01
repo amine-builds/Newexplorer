@@ -91,6 +91,10 @@ const words=(b,...all)=>{ const t=text(b.innerHTML); for(const w of all) assert.
  // 6. What needs a look stands on the card.
  {
   state({...closed,notice:'The clock of this PC was set back, so Away stays closed.'}); words(awTop,'The clock of this PC was set back');
+  // Build 87: after a restart its port is still taken. It is tried again until it opens or somebody presses Close now.
+  state({...closed,waits:true,notice:'Another program on this PC still uses its port.'});
+  for (const box of [awTop,awHome]) { words(box,'Away waits for its port','Another program on this PC still uses its port.','Close now'); assert.equal(box.innerHTML.split('still uses its port').length,2,'said once'); }
+  assert.ok(!awTop.innerHTML.includes('data-h=')); asked.length=0; engine=()=>({...closed}); await press(awHome,'close'); assert.deepEqual(asked,[{action:'close'}]); words(awHome,'Away is closed');
   state({...open,notice:'old'}); assert.ok(!awTop.innerHTML.includes('awnote'),'nothing old while it is open');
   for(const s of [open,closed]) { state({...s,home_changed:true,home:'192.0.2.31'}); words(awTop,'another address at home now: |192.0.2.31','Router help'); }
   const named={...open,name:'my-pc.example.net'};

@@ -25,6 +25,7 @@ Development build. Paired device testing is pending. Both the iPhone app and the
 - **Compare & Sync** says **A** and **B** with the name of the folder.
 - In the app's Settings, logs, the report and **Clear temporary transfer files** stand together under **Help**.
 - When a copy in the Companion ends, it says for example "8 copied, 2 skipped", with **Show in folder**.
+- **Always** after a restart while another program still has the port: the Companion says that Away waits for its port, and **Close now** ends that.
 - Replacing, renaming, moving and deleting from outside is one switch for each device. It is off at first, and it never allows more than at home.
 
 ### 2.0.86 (build 86)

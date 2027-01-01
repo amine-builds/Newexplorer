@@ -3033,7 +3033,7 @@ const awFact = (title, value, more = "") => `<div><h3>${title}</h3><b class="dvm
 /* What needs a look, one line each: why it stays closed, another address of this PC at home, and what Dynu didn't take. */
 function awNotes(s) {
   const out = [];
-  if (!s.open && s.notice) out.push(esc(s.notice));
+  if (!s.open && !s.waits && s.notice) out.push(esc(s.notice));
   if (s.home_changed && s.home) out.push(`This PC has another address at home now: <b>${esc(s.home)}</b>. Change it in the router's rule. ${awLink("help", "Router help")}`);
   const dynu = s.open && AW_DYNU[s.dynu]; if (dynu && dynu[1]) out.push(esc(dynu[1]));
   return out.map(t => `<p class="awnote">${t}</p>`).join("");
@@ -3041,6 +3041,8 @@ function awNotes(s) {
 function awCard(s, devs) {
   if (!s.built) return "";
   const notes = awNotes(s);
+  // Build 87: after a restart its port is still taken. What was chosen stays, and Close now ends it.
+  if (s.waits) return `<section class="card aw"><div class="awline">${awTile()}<div class="dvgrow"><b class="awh">Away waits for its port</b><small>${esc(s.notice)} ${awLink("help", "Router help")}</small></div>${awBtn("close", "Close now")}</div>${notes}</section>`;
   if (!s.open) return `<section class="card aw"><div class="awline">${awTile()}<div class="dvgrow"><b class="awh">Away is closed</b><small>Nobody gets in from outside. ${awLink("help", "Router help")}</small></div><div class="awseg" role="group" aria-label="How long">${[[12, "12 hours"], [168, "7 days"], ["always", "Always"]].map(([h, t]) => `<button type="button" data-aw="hours" data-h="${h}" aria-pressed="${AW.hours === h}">${t}</button>`).join("")}</div>${awBtn("open", "Open")}</div>${notes}</section>`;
   const may = devs.filter(awComes).map(d => esc(dvName(d))), last = s.last_use, who = last && devs.find(d => d.pairing_id === last.pairing), when = last && dvWhen(last.at);
   const good = (AW_DYNU[s.dynu] || [""])[0], where = s.name || s.address;
@@ -3050,7 +3052,7 @@ function awCard(s, devs) {
 function awHomeCard(s, devs) {
   if (!s.built) return "";
   const may = devs.filter(awComes).map(d => esc(dvName(d)));
-  return `<section class="card aw one${s.open ? " open" : ""}"><div class="awline">${awTile(s.open)}<div class="dvgrow"><b class="awh">${s.open ? awOpen(s) : "Away is closed"}</b><small>${!s.open ? "Nobody gets in from outside." : may.length ? dvAnd(may) + " may come in from outside." : "No phone is set up to come in yet."}</small></div>${s.open ? awBtn("close", "Close now") : awLink("devices", "Open ›")}</div></section>`;
+  return `<section class="card aw one${s.open ? " open" : ""}"><div class="awline">${awTile(s.open)}<div class="dvgrow"><b class="awh">${s.open ? awOpen(s) : s.waits ? "Away waits for its port" : "Away is closed"}</b><small>${s.waits ? esc(s.notice) : !s.open ? "Nobody gets in from outside." : may.length ? dvAnd(may) + " may come in from outside." : "No phone is set up to come in yet."}</small></div>${s.open || s.waits ? awBtn("close", "Close now") : awLink("devices", "Open ›")}</div></section>`;
 }
 /* The window for the address: a name at Dynu, or the address as the router shows it. */
 function awNameDlg(s, by) {

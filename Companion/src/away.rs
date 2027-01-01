@@ -53,6 +53,9 @@ const PORT_AGAIN_ALWAYS: usize = 300;
 /// next one was made late, the iPhones still have this much time at home to hear of it.
 const DOOR_CHANGES_BEFORE: u64 = DAY;
 const DOOR_NEXT_IS_KNOWN_AFTER: u64 = 30 * DAY;
+/// Build 87: the date of this PC decides about the door's certificates only after it has gone along with the running clock for this long.
+/// So a date that is wrong for a moment, as after a start with an empty battery, changes nothing.
+const DATE_IS_STEADY_AFTER: u64 = HOUR;
 const FILE: &str = "away.json";
 /// The file gets this name when "closed" couldn't be written into it. Its end counts for nothing.
 const CLOSED_FILE: &str = "away.closed.json";
@@ -158,6 +161,8 @@ enum Notice {
     Unreadable,
     ClockBack,
     DidNotOpen(NoWay),
+    /// Build 87: after a restart its port is still taken, and it is tried again. The file keeps its end meanwhile.
+    Waits,
 }
 
 impl Notice {
@@ -165,6 +170,7 @@ impl Notice {
         match self {
             Notice::Unreadable => "What was saved about Away couldn't be read, so it stays closed. Look at the port and the address before you open it.",
             Notice::ClockBack => "The clock of this PC was set back, so Away stays closed. Open it again if you need it.",
+            Notice::Waits => "Another program on this PC still uses its port. Away opens again by itself when the port is free.",
             Notice::DidNotOpen(NoWay::PortTaken) => AwayError::PortTaken.message(),
             Notice::DidNotOpen(NoWay::Failed) => AwayError::Failed.message(),
         }
@@ -174,7 +180,7 @@ impl Notice {
         match self {
             Notice::Unreadable => "unreadable",
             Notice::ClockBack => "clock_back",
-            Notice::DidNotOpen(NoWay::PortTaken) => "port_taken",
+            Notice::DidNotOpen(NoWay::PortTaken) | Notice::Waits => "port_taken",
             Notice::DidNotOpen(NoWay::Failed) => "failed",
         }
     }
@@ -279,6 +285,7 @@ struct Open {
 
 impl Inner {
     fn always(&self) -> bool { self.open.as_ref().is_some_and(|o| o.end_ms.is_none()) }
+    fn waits(&self) -> bool { self.notice == Some(Notice::Waits) }
 }
 
 struct Inner {
@@ -292,6 +299,8 @@ struct Inner {
     /// The door's own certificate with its key in the clear, once it was needed. `next` is the one after it.
     own: Option<Own>,
     next: Option<Own>,
+    /// How far the date is from the running clock, and since when it has been so.
+    steady: Option<(i64, u64)>,
 }
 
 pub struct Away {
@@ -320,7 +329,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Away {
     pub fn with(world: Box<dyn World>) -> Away {
         let saved = Saved { port: new_port(), ..Default::default() };
-        let inner = Inner { path: None, saved, open: None, opening: 0, notice: None, dynu: Default::default(), own: None, next: None };
+        let inner = Inner { path: None, saved, open: None, opening: 0, notice: None, dynu: Default::default(), own: None, next: None, steady: None };
         Away { world, way: OnceLock::new(), inner: Mutex::new(inner), turn: Mutex::new(()), asks: Default::default(), changed: Condvar::new() }
     }
 
@@ -346,9 +355,10 @@ impl Away {
         // The iPhones know the next one already.
         if i.next.as_ref().is_some_and(|o| o.holds(date)) { return self.take_next(&mut i); }
         let (own, door) = self.new_door(date)?;
-        let before = i.saved.door.replace(door);
-        if self.save(&mut i).is_err() { i.saved.door = before; return Err(AwayError::NotSaved); }
-        i.own = Some(own.clone());
+        // A next one that is too old itself goes too. Else the door would take it after this one.
+        let before = (i.saved.door.replace(door), i.saved.next_door.take());
+        if self.save(&mut i).is_err() { (i.saved.door, i.saved.next_door) = before; return Err(AwayError::NotSaved); }
+        (i.own, i.next) = (Some(own.clone()), None);
         Ok(own)
     }
 
@@ -380,13 +390,25 @@ impl Away {
     /// While Away is always open, nobody closes it and opens it again. So 100 days before the end of its certificate the next one is made, and
     /// the iPhones hear of it each time they are at home (`for_phone`). True: its time has come, and the door has to change.
     fn look_at_the_door(&self) -> bool {
-        let date = self.world.date();
+        let (date, running) = (self.world.date(), self.world.running_ms() / 1000);
         let mut i = self.inner();
+        let apart = date as i64 - running as i64;
+        let since = match i.steady { Some((then, since)) if then.abs_diff(apart) < DAY => since, _ => running };
+        // A clock that is set right by a few seconds again and again is still the same one.
+        i.steady = Some((apart, since));
+        if running - since < DATE_IS_STEADY_AFTER { return false; }
         self.read_doors(&mut i);
         let Some(until) = i.own.as_ref().filter(|o| !o.holds(date)).map(|o| o.until) else { return false };
-        if let Some((_, from)) = i.saved.next_door.as_ref().filter(|_| i.next.is_some()) { return *from <= date; }
-        let Ok((next, door)) = self.new_door(date) else { return false };
         let from = until.saturating_sub(DOOR_CHANGES_BEFORE).max(date + DOOR_NEXT_IS_KNOWN_AFTER);
+        if let Some(planned) = i.saved.next_door.as_ref().filter(|_| i.next.is_some()).map(|(_, planned)| *planned) {
+            // Planned while the date was far ahead: it comes as late as one that is made today.
+            if planned > from {
+                if let Some(next) = i.saved.next_door.as_mut() { next.1 = from; }
+                let _ = self.save(&mut i);
+            }
+            return planned <= date;
+        }
+        let Ok((next, door)) = self.new_door(date) else { return false };
         i.saved.next_door = Some((door, from));
         // Not saved: the next look makes another one, and no iPhone has heard of this one.
         if self.save(&mut i).is_err() { i.saved.next_door = None; return false; }
@@ -445,23 +467,44 @@ impl Away {
             Rest::Seconds(s) => (Some(self.world.running_ms() + s * 1000), PORT_AGAIN),
             Rest::Always => (None, PORT_AGAIN_ALWAYS),
         };
-        if self.goes_on(until) != Err(AwayError::PortTaken) { return; }
+        if !self.goes_on(until, true) { return; }
         // After an update the older Companion may still have the port for a moment.
         let me = self.clone();
         thread::spawn(move || {
             for _ in 0..again {
                 thread::sleep(Duration::from_secs(1));
-                if me.inner().notice != Some(Notice::DidNotOpen(NoWay::PortTaken)) || me.goes_on(until) != Err(AwayError::PortTaken) { return; }
+                if !me.goes_on(until, false) { return; }
             }
+            let _turn = lock(&me.turn);
+            me.ends_waiting(Some(Notice::DidNotOpen(NoWay::PortTaken)));
         });
     }
 
-    fn goes_on(self: &Arc<Self>, until: Option<u64>) -> Result<(), AwayError> {
-        let done = self.start(until.map(|t| t.saturating_sub(self.world.running_ms()).div_ceil(1000)), "restart");
-        if let Err(e) = done {
-            self.inner().notice = Some(Notice::DidNotOpen(if e == AwayError::PortTaken { NoWay::PortTaken } else { NoWay::Failed }));
+    /// One try after a restart. True: the port is still taken, and it is tried again. Somebody who closes it, opens it by hand or takes
+    /// another port meanwhile ends that.
+    fn goes_on(self: &Arc<Self>, until: Option<u64>, first: bool) -> bool {
+        let _turn = lock(&self.turn);
+        if !first && !self.inner().waits() { return false; }
+        let left = until.map(|t| t.saturating_sub(self.world.running_ms()).div_ceil(1000));
+        if left == Some(0) && self.ends_waiting(None).is_some() { step("closed", "time", 0); return false; }
+        match self.start_now(left, "restart") {
+            Ok(()) => false,
+            Err(AwayError::PortTaken) => true,
+            Err(_) => {
+                let mut i = self.inner();
+                i.notice = Some(Notice::DidNotOpen(NoWay::Failed));
+                let _ = self.save_closed(&mut i);
+                false
+            }
         }
-        done
+    }
+
+    /// Needs `turn`. It isn't tried any more, and the file says closed. None: it wasn't tried. Else whether that could be saved.
+    fn ends_waiting(&self, notice: Option<Notice>) -> Option<bool> {
+        let mut i = self.inner();
+        if !i.waits() { return None; }
+        i.notice = notice;
+        Some(self.save_closed(&mut i).is_ok())
     }
 
     // Opening and closing
@@ -476,21 +519,36 @@ impl Away {
 
     /// `seconds`: None is always.
     fn start(self: &Arc<Self>, seconds: Option<u64>, why: &'static str) -> Result<(), AwayError> {
-        let way = self.way.get().cloned().ok_or(AwayError::NotBuilt)?;
         let _turn = lock(&self.turn);
+        // By hand it is a new choice.
+        self.ends_waiting(Some(Notice::DidNotOpen(NoWay::PortTaken)));
+        self.start_now(seconds, why)
+    }
+
+    /// Needs `turn`.
+    fn start_now(self: &Arc<Self>, seconds: Option<u64>, why: &'static str) -> Result<(), AwayError> {
+        let way = self.way.get().cloned().ok_or(AwayError::NotBuilt)?;
         if self.left() > 0 { return Err(AwayError::IsOpen); }
         // Its time is over, and the thread that closes it hasn't looked yet.
         self.end_now(Why::Time);
         // After a restart it goes on, and an iPhone that is outside knows only the door of before.
         let own = self.own_while(why == "restart")?;
-        let port = {
+        let (port, waits) = {
             let mut i = self.inner();
-            let now = self.world.date();
-            (i.saved.end, i.saved.seen) = (Some(seconds.map_or(NO_END, |s| now + s)), now);
-            if self.save(&mut i).is_err() { i.saved.end = None; return Err(AwayError::NotSaved); }
-            i.saved.port
+            let (now, waits) = (self.world.date(), i.waits());
+            // While it is tried again the file has its end already.
+            if !waits {
+                (i.saved.end, i.saved.seen) = (Some(seconds.map_or(NO_END, |s| now + s)), now);
+                if self.save(&mut i).is_err() { i.saved.end = None; return Err(AwayError::NotSaved); }
+            }
+            (i.saved.port, waits)
         };
         if let Err(e) = way.open(port, &own) {
+            if why == "restart" && e == NoWay::PortTaken {
+                self.inner().notice = Some(Notice::Waits);
+                if !waits { step("closed", Notice::Waits.word(), 0); }
+                return Err(AwayError::PortTaken);
+            }
             let _ = self.save_closed(&mut self.inner());
             step("closed", Notice::DidNotOpen(e).word(), 0);
             return Err(if e == NoWay::PortTaken { AwayError::PortTaken } else { AwayError::Failed });
@@ -513,7 +571,9 @@ impl Away {
     /// "Close now".
     pub fn close(&self) -> Result<(), AwayError> {
         let _turn = lock(&self.turn);
-        self.end_now(Why::ByHand).map_or(Ok(()), |saved| if saved { Ok(()) } else { Err(AwayError::ClosedNotSaved) })
+        let waited = self.ends_waiting(None);
+        if waited.is_some() { step("closed", "by_hand", 0); }
+        waited.or_else(|| self.end_now(Why::ByHand)).map_or(Ok(()), |saved| if saved { Ok(()) } else { Err(AwayError::ClosedNotSaved) })
     }
 
     /// Needs `turn`. First nobody counts as let in any more, then the way in is closed, then it is saved. None: it was
@@ -608,6 +668,8 @@ impl Away {
         let port = u16::try_from(port).ok().filter(|p| *p >= 1024).ok_or(AwayError::BadPort)?;
         let _turn = lock(&self.turn);
         if self.left() > 0 { return Err(AwayError::IsOpen); }
+        // The router's rule isn't made for the new port yet. Somebody opens it when it is.
+        if self.ends_waiting(None).is_some() { step("closed", "by_hand", 0); }
         self.change(|s| s.port = port)
     }
 
@@ -708,7 +770,7 @@ impl Away {
             "router": self.world.router().map(|ip| ip.to_string()),
             "last_use": s.last_use.as_ref().map(|(p, at)| json!({ "pairing": p, "at": at })),
             "kept_out": if s.kept_out.0 == day { s.kept_out.1 } else { 0 },
-            "notice": i.notice.map(Notice::words),
+            "notice": i.notice.map(Notice::words), "waits": i.waits(),
         })
     }
 

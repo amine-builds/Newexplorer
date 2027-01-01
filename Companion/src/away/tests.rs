@@ -260,6 +260,9 @@ fn b86_a_certificate_that_ran_out_while_the_pc_was_off_stays_until_the_iphones_k
     let later = Pc::new();
     later.date.store(old.until + 10 * DAY, SeqCst);
     let (again, way) = start(&later, &dir);
+    // Its date counts after an hour.
+    look(&again);
+    later.pass(HOUR);
     until("the next one is made", || { look(&again); again.for_phone(true, true).unwrap()["door_next"].is_string() });
     let next = again.for_phone(true, true).unwrap()["door_next"].as_str().unwrap().to_string();
     later.pass(29 * DAY);
@@ -456,14 +459,155 @@ fn b86_a_port_that_another_program_has_is_said_and_can_be_changed() {
         away.use_dir(&dir);
         (away, way)
     };
-    assert_eq!((away.left(), &saved(&dir)["end"]), (0, &Value::Null));
-    assert_eq!(away.window()["notice"], AwayError::PortTaken.message());
+    // It is tried again meanwhile (the tests of Build 87). By hand it is a new choice.
+    assert_eq!((away.left(), away.window()["waits"].as_bool()), (0, Some(true)));
     assert_eq!(away.open(12), Err(AwayError::PortTaken));
+    assert_eq!((away.window()["waits"].as_bool(), &saved(&dir)["end"]), (Some(false), &Value::Null));
+    assert_eq!(away.window()["notice"], AwayError::PortTaken.message());
     for bad in [0, 80, 1023, 65_536, u64::MAX] { assert_eq!(away.set_port(bad), Err(AwayError::BadPort), "{bad}"); }
     away.set_port(23_456).unwrap();
     *lock(&way.says) = None;
     away.open(12).unwrap();
     assert_eq!(way.open.load(SeqCst), 23_456);
+}
+
+/// Build 87: after a restart another program has the port. Away is tried again and keeps what was chosen, also over one more restart.
+/// Nothing is written at each try. Close now, another port and a new choice end the tries.
+#[test]
+fn b87_a_port_that_is_taken_after_a_restart_is_tried_again_until_somebody_closes_it() {
+    let dir = folder("waits");
+    let pc = Pc::new();
+    let (away, _) = start(&pc, &dir);
+    away.open_always().unwrap();
+    let restart = |name: &str, from: &Path, says: Option<NoWay>| {
+        let copy = folder(name);
+        fs::copy(from.join(FILE), copy.join(FILE)).unwrap();
+        let (away, way) = (Arc::new(Away::with(Box::new(pc.clone()))), Arc::new(Way { says: Mutex::new(says), ..Default::default() }));
+        away.use_way(way.clone());
+        STEPS.with_borrow_mut(|s| s.clear());
+        away.use_dir(&copy);
+        (away, way, copy)
+    };
+    let steps = || STEPS.with_borrow(|s| s.clone());
+    let state = |a: &SharedAway| { let w = a.window(); (w["open"].as_bool().unwrap(), w["waits"].as_bool().unwrap(), w["always"].as_bool().unwrap()) };
+    let free = |way: &Way| *lock(&way.says) = None;
+
+    let (one, way, copy) = restart("waits-1", &dir, Some(NoWay::PortTaken));
+    assert_eq!((state(&one), steps()), ((false, true, false), vec![("closed", "port_taken")]));
+    assert!(one.window()["notice"].as_str().unwrap().contains("opens again by itself") && one.for_phone(true, true).unwrap()["open"] == json!(false));
+    let file = fs::read(copy.join(FILE)).unwrap();
+    let written = fs::metadata(copy.join(FILE)).unwrap().modified().unwrap();
+    for _ in 0..20 { assert!(one.goes_on(None, false)); }
+    assert_eq!((steps().len(), fs::read(copy.join(FILE)).unwrap(), fs::metadata(copy.join(FILE)).unwrap().modified().unwrap()), (1, file, written), "20 tries write nothing");
+    // The PC starts once more in this time, and then the port is free.
+    let (two, free_way, _) = restart("waits-2", &copy, None);
+    assert_eq!((state(&two), free_way.is_open()), ((true, false, true), true));
+    two.close().unwrap();
+    free(&way);
+    assert!(!one.goes_on(None, false));
+    assert_eq!(state(&one), (true, false, true));
+    one.close().unwrap();
+
+    // Close now while it is tried: closed for good, also when the port is free and after one more restart.
+    let (closed, way, copy) = restart("waits-3", &dir, Some(NoWay::PortTaken));
+    closed.close().unwrap();
+    free(&way);
+    assert!(!closed.goes_on(None, false));
+    assert_eq!((state(&closed), &saved(&copy)["end"], closed.window()["notice"].is_null()), ((false, false, false), &Value::Null, true));
+    assert_eq!(steps(), [("closed", "port_taken"), ("closed", "by_hand")]);
+    assert!(!restart("waits-4", &copy, None).1.is_open());
+
+    // Another port: the router's rule has to be made first, so it stays closed.
+    let (other, way, copy) = restart("waits-5", &dir, Some(NoWay::PortTaken));
+    other.set_port(23_456).unwrap();
+    free(&way);
+    assert!(!other.goes_on(None, false));
+    assert_eq!((state(&other), way.is_open(), &saved(&copy)["end"], &saved(&copy)["port"]), ((false, false, false), false, &Value::Null, &json!(23_456)));
+
+    // Opened by hand for 12 hours: that counts, and not the "always" of before.
+    let (hand, way, _) = restart("waits-6", &dir, Some(NoWay::PortTaken));
+    free(&way);
+    hand.open(12).unwrap();
+    assert!(!hand.goes_on(None, false));
+    assert_eq!((state(&hand), hand.left()), ((true, false, false), 12 * HOUR));
+    hand.close().unwrap();
+    away.close().unwrap();
+
+    // With an end: it is over while it is tried. And after the last try the card says what it said before.
+    away.open(12).unwrap();
+    let end = Some(pc.ms.load(SeqCst) + 12 * HOUR * 1000);
+    let (late, _, copy) = restart("waits-7", &dir, Some(NoWay::PortTaken));
+    let (last, _, last_copy) = restart("waits-8", &dir, Some(NoWay::PortTaken));
+    until("the last try", || !last.inner().waits());
+    assert_eq!((last.window()["notice"].as_str(), &saved(&last_copy)["end"]), (Some(AwayError::PortTaken.message()), &Value::Null));
+    pc.pass(12 * HOUR);
+    late.goes_on(end, false);
+    assert_eq!((state(&late), &saved(&copy)["end"]), ((false, false, false), &Value::Null));
+    let _ = away.close();
+}
+
+/// Build 87: two years closed. The certificate and the next one are both too old. The fresh one takes the place of both.
+#[test]
+fn b87_a_fresh_certificate_ends_an_old_next_one_too() {
+    let dir = folder("both-old");
+    let pc = Pc::new();
+    let (away, way) = start(&pc, &dir);
+    away.open_always().unwrap();
+    let end = away.own().unwrap().until;
+    look(&away);
+    pc.pass(end - 99 * DAY - pc.date.load(SeqCst));
+    look(&away);
+    let next = away.for_phone(true, true).unwrap()["door_next"].as_str().unwrap().to_string();
+    away.close().unwrap();
+    pc.pass(1000 * DAY);
+    away.open_always().unwrap();
+    let told = away.for_phone(true, true).unwrap();
+    assert!(told.get("door_next").is_none() && told["door"].as_str() != Some(next.as_str()));
+    assert!(saved(&dir).get("door_next_certificate").is_none());
+    // And at the end of the fresh one the door takes one that is made then.
+    let end = away.own().unwrap().until;
+    for left in [99, 1] { pc.pass(end - left * DAY - pc.date.load(SeqCst)); look(&away); }
+    until("the door has changed", || lock(&way.pins).len() == 3);
+    assert!(away.own().unwrap().pin() != next && away.own().unwrap().holds(pc.date.load(SeqCst)));
+    away.close().unwrap();
+}
+
+/// Build 87: the date of this PC is wrong for a while, as after a start with an empty battery. That makes no certificate and changes none.
+/// When it was wrong for longer, the next one comes as late as one that is made with the right date.
+#[test]
+fn b87_a_date_that_jumps_changes_no_certificate() {
+    let dir = folder("jump");
+    let pc = Pc::new();
+    let (away, way) = start(&pc, &dir);
+    away.open_always().unwrap();
+    let (first, end) = (away.own().unwrap().pin(), away.own().unwrap().until);
+    let next = || away.for_phone(true, true).unwrap()["door_next"].as_str().map(str::to_string);
+    look(&away);
+    pc.pass(2 * HOUR);
+    look(&away);
+    // Five years ahead for 50 minutes, and right again.
+    pc.date.fetch_add(5 * 365 * DAY, SeqCst);
+    for _ in 0..5 { look(&away); pc.pass(HOUR / 6); }
+    look(&away);
+    assert_eq!(next(), None);
+    pc.date.fetch_sub(5 * 365 * DAY, SeqCst);
+    look(&away);
+    // Ahead for two hours: a next one is made, for a day that is far away.
+    pc.date.fetch_add(5 * 365 * DAY, SeqCst);
+    look(&away);
+    pc.pass(2 * HOUR);
+    look(&away);
+    assert!(next().is_some() && saved(&dir)["door_next_from"].as_u64().unwrap() > end + DAY);
+    pc.date.fetch_sub(5 * 365 * DAY, SeqCst);
+    look(&away);
+    pc.pass(end - 99 * DAY - pc.date.load(SeqCst));
+    look(&away);
+    assert_eq!(saved(&dir)["door_next_from"].as_u64(), Some(end - DAY));
+    assert_eq!(*lock(&way.pins), [first.clone()]);
+    pc.pass(98 * DAY);
+    look(&away);
+    until("the door has changed in time", || lock(&way.pins).len() == 2);
+    away.close().unwrap();
 }
 
 #[test]

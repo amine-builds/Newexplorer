@@ -465,6 +465,8 @@ final class AwayOpening: ObservableObject {
     private var session: WebDAVSession?
     /// The pane of a try that went wrong, by certificate. "Try again" opens it there.
     private var panes: [String: String] = [:]
+    /// From the tap on, also while Face ID is asked. `opening` begins after the yes, for the words on the page.
+    private var isBusy = false
     private let lock: AwayLock
 
     init(lock: AwayLock = .shared) { self.lock = lock }
@@ -472,7 +474,9 @@ final class AwayOpening: ObservableObject {
     /// Without a `pane`: pane A, or the one of the last try. Build 86: with the words when it didn't work, for a pane that offers it itself.
     @discardableResult
     func open(_ row: PCRow, pane: String? = nil, place: String? = nil) async -> BestWay.AwayEnd {
-        guard opening == nil, let server = row.server, let pc = row.fingerprint else { return .stopped }
+        guard !isBusy, let server = row.server, let pc = row.fingerprint else { return .stopped }
+        isBusy = true
+        defer { isBusy = false }
         let pane = pane ?? panes[pc] ?? "A"
         panes[pc] = pane
         problem = nil
@@ -515,6 +519,19 @@ final class AwayOpening: ObservableObject {
 extension PCRow {
     /// How the PC with this certificate can be opened from outside now.
     @MainActor static func outside(of pc: String?) -> Outside { MyDevices.shared.rows().first { pc != nil && $0.fingerprint == pc }?.outside() ?? .nothing }
+}
+
+/// The pane whose last folder was one of a PC that isn't here: why, and the way from outside. Build 87: it looks again when the network changes.
+struct NotHereLine: View {
+    @ObservedObject var pane: Pane
+    let pc: String
+    let label: String
+    @ObservedObject private var bridge = USBBridgeService.shared
+
+    var body: some View {
+        if let info = pane.infoNow(onWiFi: WiFiStatus.shared.isOnWiFi) { Text(info).font(.footnote) }
+        OpenOutsideButton(pc: pc, pane: label) { pane.info = $0 }
+    }
 }
 
 /// Build 86: in a pane whose last folder was one of a PC that isn't here. Nothing, when Away isn't set up for it.

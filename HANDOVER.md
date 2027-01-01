@@ -112,6 +112,22 @@ Tests: `Tests/Build87NameTests.swift`, changed `NameExistsTests.swift` (`testWha
 
 Tests: `Tests/Build87SmallTests.swift`, changed `SlideRowTests.swift`, `UnpackTouchTests.swift`, `LocationChoiceTests.swift` and `ScreenTourTests.swift` (they look for the buttons of the bar), `Scripts/test_transfer_rows79.cjs`.
 
+### Known issues of Build 86 that are repaired here
+
+| Problem | Cause | Now |
+| --- | --- | --- |
+| **Always**, after a restart while another program has the port: each second for 5 minutes the file was written twice and the log once. A port that was changed meanwhile opened by itself, **Close now** wasn't there, and one more restart lost **Always**. | Each try was a whole opening that failed: saved as open, saved as closed, logged. The try only looked at the notice. | `Notice::Waits` in `Companion/src/away.rs`. The file keeps the end, and nothing is written until something changes. The card says **Away waits for its port**, with **Close now**. Close now, another port, and opening by hand end the tries (`ends_waiting`, under the same lock as the tries). |
+| Closed for two years, the door could go back to an old certificate later. | The next certificate stayed in the file when a fresh one was made. | `own_while` takes the old next one out with it. |
+| A date that is wrong for a while could change the certificate too early or too late. | The date alone decided. | It decides only after it has gone along with the running clock for an hour (`DATE_IS_STEADY_AFTER`), and a day planned with a wrong date is planned again. |
+| Two taps while Face ID asks opened a PC twice. | `opening` begins after the yes. | `AwayOpening.isBusy` begins with the tap. The second tap does nothing. |
+| "This iPhone isn't on Wi-Fi" stayed in a pane after the iPhone had come into a Wi-Fi. | The words were written once, at the start. | `Pane.infoNow`, `NotHereLine`: then it says that the PC wasn't here when the app opened. |
+
+A PC that answers just too late no longer changes where the link goes. That was repaired in Build 86 already: only an answer in time leads to the link (`getsReady`).
+
+Still open, because it is very rare: a PC whose date is wrong for longer than an hour can take its next certificate too early. Then an iPhone has to come home once. Nobody gets in by it.
+
+Tests: `Companion/src/away/tests.rs` (`b87_a_port_that_is_taken_after_a_restart_is_tried_again_until_somebody_closes_it`, `b87_a_fresh_certificate_ends_an_old_next_one_too`, `b87_a_date_that_jumps_changes_no_certificate`), `Scripts/test_away86.cjs`, `Tests/Build87SmallTests.swift` (`testB87TwoTapsWhileFaceIDAsksOpenOnce`, `testB87TheWordsAboutWiFiEndWhenTheWiFiIsBack`). Not tested: a real restart of Windows with a port that is taken.
+
 ## Build 86, local development, not finished
 
 Branch `dev/build86`, on top of `a590203` (Build 85). Version 2.0.86 in both apps. **Away** opens the files of a PC from outside its home network. The Companion has a door of its own for it, and an iPhone gets a key for this door at home. Away is switched on in both apps. Away has been tried over mobile data with the real app and the real Companion (`d59d56f`): one copy to the iPhone and one to the PC, without an error.
@@ -296,7 +312,7 @@ Not tested: all of this on an iPhone, a real cable that is pulled out during a *
 - **Connect** with a cable that is in and doesn't answer: it is asked once more before Away, which can take 3 seconds more.
 - **Connect** to a PC that waits for another PC's copy: when somebody taps **Connect** or **Switch** for another PC meanwhile, this one is still connected after the copy, but without the sign for success.
 - **Always**: after a restart of the PC, Away opens when somebody has signed in to Windows, because the Companion starts then. The PC stays awake for it only on the charger.
-- **Always**: a folder that is open from outside in the moment in which the door changes its certificate, once in about two years, shows an error and has to be opened again. When the port stays taken for 5 minutes after a start, Away closes and the window says so.
+- **Always**: a folder that is open from outside in the moment in which the door changes its certificate, once in about two years, shows an error and has to be opened again. When the port stays taken for 5 minutes after a start, Away closes and the window says so. (Build 87: **Close now** is there meanwhile.)
 - **Set up** while the Wi-Fi link of the page reports a problem: its warning takes the place of **Cancel**. After the yes of the PC **Turn off** is there further down.
 - Two quick changes: **Cancel** after the yes of the PC and **Set up** at once says "Choose Allow" before the new question has gone out. And a **Turn off** that is still on its way and very late can take the key of a **Set up** that was made after it, while the iPhone says that it worked.
 - "Let in from outside" is switched off on the PC within ten seconds after **Set up**: the green words can stay beside **Set up** for about a minute.
@@ -305,7 +321,7 @@ Not tested: all of this on an iPhone, a real cable that is pulled out during a *
 - **Connect** at home with the PC off: after 3 seconds it tries Away and asks for Face ID, also when this iPhone believes that Away is closed, because somebody can have opened it since.
 - Very many callers together, about 60 with 1,000 calls a second in the measurement, can still make Away unreachable while they call. They don't get in.
 - After an update with Away open, the door keeps its old certificate until Away is closed once. Then the iPhone has to hear the new one at home. Its key stays good.
-- Away starts again after a restart of the PC while its port is still taken: a port that is changed in these 8 seconds, or a time that ends in them, can open the door for a moment or on the new port. When Away can't be opened and the disk can't be written either, `away.json` still says open, and the window says closed.
+- (Repaired in Build 87: a port that is changed while Away tries to open again after a restart.) When Away can't be opened and the disk can't be written either, `away.json` still says open, and the window says closed.
 - Each caller that is turned away waits for a moment when `away.json` is just being written, once a minute.
 - Very rare: on Windows a file whose name looks like that of a copy's unfinished file, but in small letters, counts as one. A shared address with a space in its path can't be opened from outside, and the Companion never has one. A server at home whose name begins with a digit and has no dot isn't taken as one at home with "http://". When **Close now** comes while the PC compares a very large upload, the comparison runs to its end, and then the file is thrown away.
 - A copy from outside goes back to the Wi-Fi at home by itself only in the first minute after the iPhone has come into it. Later it goes on over Away until it ends.

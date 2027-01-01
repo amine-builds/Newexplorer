@@ -157,6 +157,12 @@ final class Pane: ObservableObject {
     /// Build 86: the last folder was one of this PC (by certificate), and it isn't here because this iPhone isn't on Wi-Fi.
     @Published private(set) var notHere: String?
     private var missing: String?
+    /// Build 87: what the pane said about that, and what it says when this iPhone is on Wi-Fi again.
+    private var aboutWiFi: (off: String, on: String)?
+    func infoNow(onWiFi: Bool) -> String? {
+        guard let aboutWiFi, info == aboutWiFi.off, onWiFi else { return info }
+        return aboutWiFi.on
+    }
     /// Tests say it themselves.
     var isOffWiFi: @MainActor () async -> Bool = { await WiFiStatus.shared.isOff() }
     private var newFolderAliases: [FolderAliasRequest] = []
@@ -576,7 +582,9 @@ final class Pane: ObservableObject {
                 guard generation == ticket else { return true }
                 NXDiagnostics.shared.event("restore_off_wifi")
                 missing = PCRow.fingerprint(of: saved)
-                note = AwayWords.notHere(saved.title, opens: PCRow.outside(of: missing).button != nil)
+                let words = AwayWords.notHere(saved.title, opens: PCRow.outside(of: missing).button != nil)
+                note = words
+                aboutWiFi = (words, AwayWords.wasNotHere(saved.title))
                 return false
             }
             if let pairing {
@@ -3187,8 +3195,8 @@ struct PaneView: View {
                         // What isn't a file lies on the glass too, like the files.
                         Group {
                             if let warning = pane.bookmarkWarning { Text(warning).font(.footnote) }
-                            if let info = pane.info { Text(info).font(.footnote) }
-                            if let pc = pane.notHere { OpenOutsideButton(pc: pc, pane: label) { pane.info = $0 } }
+                            if let pc = pane.notHere { NotHereLine(pane: pane, pc: pc, label: label) }
+                            else if let info = pane.info { Text(info).font(.footnote) }
                             if let place = currentPlace, pane.found == nil { placeHeader(place) }
                             if pane.searching {
                                 HStack {

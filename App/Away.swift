@@ -224,6 +224,8 @@ enum AwayWords {
     static func notHere(_ pc: String, opens: Bool) -> String {
         "\(pc) isn’t here. This iPhone isn’t on Wi-Fi." + (opens ? "" : " At home, choose it again from the location menu.")
     }
+    /// The same when this iPhone has come into a Wi-Fi since.
+    static func wasNotHere(_ pc: String) -> String { "\(pc) wasn’t here when the app opened. Choose it again from the location menu." }
     static let mayBeOpen = "Nothing answers at home. As far as this iPhone knows, Away is closed. If you have opened it on the PC since, you can try."
     static func nothingAtHome(until: Date, now: Date = Date()) -> String { "Nothing answers at home. Away is open\(until == Away.always ? "" : " until " + Away.time(until, now: now))." }
 
