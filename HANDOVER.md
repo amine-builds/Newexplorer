@@ -189,14 +189,38 @@ Found in other places, with the same causes:
 
 Not tested: all of this on an iPhone with a real PC, and a line that breaks exactly between the saving of a report and its answer, apart from the tests with a made-up PC.
 
+### After the fifth look
+
+It read `1552910`. Five points were left, all in the app. The door and **Always** haven't changed. So that nothing of this kind is left, every case of **Connect** and of a report stands in a table that is a test: `testB86TheTableOfConnect` (7 states of the cable, 6 of the Wi-Fi, 4 of Away) and `testB86TheTableOfAReport` (27 cases, with this Companion and with an older one). Each test was red when its repair was taken out again.
+
+| Problem | Cause | Repair | Test |
+| --- | --- | --- | --- |
+| A second tap on **Send report to PC** took the place of the report that waited, or wrote its own reason under it. | There was one place for a report that waits. | `App/SendReport.swift` (`NXSendReport.kept`, `NXReportSender`): each tap is written down at once, with its own screen, number, PC and reason. Only its own answer changes or ends it. The last five wait, and it is said when the oldest one goes. At home they go one after the other, with 6 seconds between two, and a PC that doesn't answer is asked once in a round. A tap doesn't wait for them. One that an earlier version has kept goes too. | `testB86TheTableOfAReport`, `testB86EachWaitingReportHasItsOwnAnswer`, `testB86TheReportsThatWaitGoOneAfterTheOther`, `testB86TheLastFiveReportsWait`, `testB86AReportOfAnEarlierVersionGoesToo` |
+| **Connect** gave the sign for success while the link waited for another PC's copy, and the words were those for Away. | Waiting counted as ready. | `App/WaySwitch.swift` (`Ready`, `waiting`): the words under **Connect** name the copy, Away isn't tried, and the app goes on looking. The sign for success comes when this PC is connected. The same for **Switch** beside the cable. | `testB86TheTableOfConnect`, `testB86SuccessComesWhenTheOtherCopyHasEnded` |
+| The cable was plugged in while **Connect** looked at the Wi-Fi, and Away was tried all the same. | The list of ways was made once, at the tap. | `BestWay.connect`, `BestWay.getsReady`: the cable counts as soon as it is ready and answers, also while the link is being made, and it is looked at once more before Away. Only a cable to this PC counts (`BestWay.isCable`). | `testB86TheTableOfConnect`, `testB86OnlyTheCableToThisPCCounts`, `testB86ConnectKnowsTheWaysAndTheirOrder` (changed) |
+| Away didn't answer, and the words still said that the PC answers at home. | The words of an earlier way stayed for a minute. | The words of the last way that failed stand there at once (`PCRow.underConnect`, one place for both pages). Somebody who stops it at Face ID sees those of the way before. | `testB86TheTableOfConnect`, `testB86TheWordsAreThoseOfTheLastWayThatFailed` |
+| An older Companion said "too soon", the app was closed in the pause, and the report was given up as "No reply". | The no was written down only after the pause. | It is written down before the pause. | `testB86TooSoonIsWrittenDownBeforeThePause` |
+| "It goes the next time" and "everything the app has noted" promised too much. | | "NewExplorer tries again when you open it at home." "It has the screen of this tap and the latest notes of the app." | `testB86TheWordsOfAReportPromiseNothing` |
+
+Found with the tables:
+
+- A tap was written down only when no PC had taken it. Closed in the middle of the first try, it was gone. Now it is there from the tap on.
+- A tap while reports were on their way did nothing. Now it goes next.
+- The red words of a try stayed for some seconds after the PC had connected by itself.
+- Off Wi-Fi and without a cable **Connect** can only say so. When the cable comes a moment later, the PC is connected by itself and the red words go.
+
+Not tested: `USBBridgeService.getsReady` with the real link and a real cable, and all of this on an iPhone. The tables run the code of the app with a made-up PC, cable and link.
+
 ### Known issues
 
+- **Connect** with a cable that is in and doesn't answer: it is asked once more before Away, which can take 3 seconds more.
+- **Connect** to a PC that waits for another PC's copy: when somebody taps **Connect** or **Switch** for another PC meanwhile, this one is still connected after the copy, but without the sign for success.
 - **Always**: after a restart of the PC, Away opens when somebody has signed in to Windows, because the Companion starts then. The PC stays awake for it only on the charger.
 - **Always**: a folder that is open from outside in the moment in which the door changes its certificate, once in about two years, shows an error and has to be opened again. When the port stays taken for 5 minutes after a start, Away closes and the window says so.
 - **Set up** while the Wi-Fi link of the page reports a problem: its warning takes the place of **Cancel**. After the yes of the PC **Turn off** is there further down.
 - Two quick changes: **Cancel** after the yes of the PC and **Set up** at once says "Choose Allow" before the new question has gone out. And a **Turn off** that is still on its way and very late can take the key of a **Set up** that was made after it, while the iPhone says that it worked.
 - "Let in from outside" is switched off on the PC within ten seconds after **Set up**: the green words can stay beside **Set up** for about a minute.
-- A report that waits has the screen of its tap. The rest of it is read when it goes, so it holds everything up to then.
+- A report that waits has the screen of its tap. The rest of it is read when it goes, and a long log doesn't fit in whole: the newest part does.
 - **Connect** while the PC at home is slow: the search may take its time and the link up to 6 seconds more, before Away is tried.
 - **Connect** at home with the PC off: after 3 seconds it tries Away and asks for Face ID, also when this iPhone believes that Away is closed, because somebody can have opened it since.
 - Very many callers together, about 60 with 1,000 calls a second in the measurement, can still make Away unreachable while they call. They don't get in.

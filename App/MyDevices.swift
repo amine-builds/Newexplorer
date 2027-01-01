@@ -185,8 +185,10 @@ enum LinkTurn {
         return ([.revokedHere, .revoked, .declined] as [PCTrustState]).contains(record.state) || (record.state == .trusted && record.disconnected)
     }
 
-    static func words(busy: String?) -> String {
-        "\(busy ?? "Another PC") is copying to or from this iPhone, and the Wi-Fi link goes to one PC at a time. This PC is connected as soon as that copy has ended."
+    /// `cableStays`: this PC is connected over the cable meanwhile.
+    static func words(busy: String?, cableStays: Bool = false) -> String {
+        "\(busy ?? "Another PC") is copying to or from this iPhone, and the Wi-Fi link goes to one PC at a time. "
+            + (cableStays ? "The cable stays in use until that copy has ended." : "This PC is connected as soon as that copy has ended.")
     }
 }
 
@@ -294,27 +296,32 @@ extension USBBridgeService {
     }
 
     /// Build 86: the PC has answered. The link goes there too, and only when it is up the PC is connected. The search may have given it a new
-    /// address. Nil: it is ready, or it waits for another PC's copy and the page says so. Otherwise why it isn't.
-    func getsReady(_ one: WaySwitch.Try, within seconds: Double = 6) async -> String? {
-        guard one.link == .wifi else { return nil }
-        guard let server = wifiLinkCandidates.first(where: { PCRow.fingerprint(of: $0) == one.pc }), TrustedPCs.shared.allowsRoute(server) else { return WaySwitch.isNotReady }
-        USBSettings.shared.wifiLinkServerID = server.id
-        USBSettings.shared.wifiLink = true
-        refreshAndHurryWiFiLink()
-        if linkWaitsFor == server.id { return nil }
-        let end = ProcessInfo.processInfo.systemUptime + seconds
-        func isReady() -> Bool {
-            guard wifiOutboundReady, let id = linkedServerID, let linked = wifiLinkCandidates.first(where: { $0.id == id }) else { return false }
-            return PCRow.fingerprint(of: linked) == one.pc
+    /// address. `begins`: false only looks how it stands, for one that waits for another PC's copy. Nil then: the link isn't to go there any more.
+    func getsReady(_ one: WaySwitch.Try, begins: Bool = true, within seconds: Double = 6) async -> WaySwitch.Ready? {
+        guard one.link == .wifi else { return .yes(one.link) }
+        guard let server = wifiLinkCandidates.first(where: { PCRow.fingerprint(of: $0) == one.pc }), TrustedPCs.shared.allowsRoute(server) else {
+            return begins ? .no(WaySwitch.isNotReady) : nil
         }
-        while !isReady(), ProcessInfo.processInfo.systemUptime < end, !Task.isCancelled { try? await Task.sleep(nanoseconds: 100_000_000) }
-        if isReady() { return nil }
-        if case let .failed(words) = wifiLinkState { return words }
-        return WaySwitch.isNotReady
+        if begins {
+            USBSettings.shared.wifiLinkServerID = server.id
+            USBSettings.shared.wifiLink = true
+            refreshAndHurryWiFiLink()
+        } else if !USBSettings.shared.wifiLink || USBSettings.shared.wifiLinkServerID != server.id { return nil }
+        return await BestWay.getsReady(one, within: seconds, hasCable: { self.hasOnCable(one.pc) }, cableAnswers: {
+            guard let session = await self.cableSession(to: one.pc) else { return false }
+            session.disconnect()
+            return true
+        }, isLinked: {
+            guard self.wifiOutboundReady, let id = self.linkedServerID, let linked = self.wifiLinkCandidates.first(where: { $0.id == id }) else { return false }
+            return PCRow.fingerprint(of: linked) == one.pc
+        }, waits: { self.linkWaitsFor == server.id ? LinkTurn.words(busy: self.wifiLinkPCName, cableStays: one.otherStays) : nil }, no: {
+            if case let .failed(words) = self.wifiLinkState { return words }
+            return nil
+        })
     }
 
     /// The cable goes to the PC with this certificate.
-    func hasOnCable(_ pc: String?) -> Bool { usbOutboundReady && pc != nil && CompanionPeer.same(connectedPeer?.fingerprint, pinned: pc) }
+    func hasOnCable(_ pc: String?) -> Bool { usbOutboundReady && BestWay.isCable(to: connectedPeer?.fingerprint, of: pc) }
 
     /// A session over the cable, when the cable goes to the PC with this certificate. Nil otherwise.
     func cableSession(to pc: String?, place: String? = nil) async -> WebDAVSession? {
@@ -367,8 +374,9 @@ extension USBBridgeService {
         reconcileUSB(settings: .shared)
         // While it was disconnected, the row didn't know a way from outside.
         let now = MyDevices.shared.rows(bridge: self).first { $0.fingerprint == pc } ?? row
-        let ways = BestWay.ways(to: pc, cable: hasOnCable(pc), onWiFi: WiFiStatus.shared.isOnWiFi, away: now.outside().button != nil)
-        await BestWay.connect(ways, home: { await WaySwitch.shared.choose($0) }, away: { await AwayOpening.shared.open(now) })
+        let outside: @MainActor () async -> BestWay.AwayEnd = { await AwayOpening.shared.open(now) }
+        await BestWay.connect(to: pc, with: WaySwitch.shared, cable: { self.hasOnCable(pc) }, onWiFi: { WiFiStatus.shared.isOnWiFi },
+                              away: now.outside().button == nil ? nil : outside)
     }
 }
 
@@ -449,10 +457,10 @@ final class AwayOpening: ObservableObject {
     /// The pane of a try that went wrong, by certificate. "Try again" opens it there.
     private var panes: [String: String] = [:]
 
-    /// Without a `pane`: pane A, or the one of the last try. Build 86: the words when it didn't work, for a pane that offers it itself.
+    /// Without a `pane`: pane A, or the one of the last try. Build 86: with the words when it didn't work, for a pane that offers it itself.
     @discardableResult
-    func open(_ row: PCRow, pane: String? = nil, place: String? = nil) async -> String? {
-        guard opening == nil, let server = row.server, let pc = row.fingerprint else { return nil }
+    func open(_ row: PCRow, pane: String? = nil, place: String? = nil) async -> BestWay.AwayEnd {
+        guard opening == nil, let server = row.server, let pc = row.fingerprint else { return .stopped }
         let pane = pane ?? panes[pc] ?? "A"
         panes[pc] = pane
         problem = nil
@@ -472,7 +480,7 @@ final class AwayOpening: ObservableObject {
             }
             self.session = session
             MyDevices.shared.open(.away(server), in: pane)
-            return nil
+            return .open
         } catch {
             let words = NXProblem.text(error, doing: .connect, at: .pc(.away))
             if let no = error as? AwayWay.Refused {
@@ -480,7 +488,7 @@ final class AwayOpening: ObservableObject {
                 // The row says that it didn't answer, and that isn't the whole truth here.
                 if no.no == .notLetIn, !no.isSure { problem = AwayProblem(pc: pc, words: words, isFromThePC: true) }
             } else if !NXProblem.isStop(error) { problem = AwayProblem(pc: pc, words: words) }
-            return NXProblem.isStop(error) ? nil : words
+            return NXProblem.isStop(error) ? .stopped : .no(words)
         }
     }
 
@@ -517,7 +525,7 @@ struct OpenOutsideButton: View {
             .font(.footnote).foregroundStyle(.secondary)
         } else if let row = devices.rows().first(where: { $0.fingerprint == pc }), let words = row.outside().button {
             Button(words, systemImage: "globe") {
-                Task { if let no = await outside.open(row, pane: pane) { didntWork(no) } }
+                Task { if case let .no(words) = await outside.open(row, pane: pane) { didntWork(words) } }
             }
             .disabled(outside.opening != nil)
             .accessibilityIdentifier("pane-away-open-" + pane)
