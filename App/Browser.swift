@@ -1344,12 +1344,14 @@ struct ExplorerView: View {
     private func serversInPanes() -> Set<String> {
         Set(([first, second] + tabs.entries.map(\.pane)).compactMap { SavedServer.of($0.location)?.id })
     }
-    /// The panes on the screen that have a folder of this PC open. A way from outside goes to them, and their folder stays open.
+    /// The panes on the screen that have a folder of this PC open, by the letter or number that they listen to. A way from outside goes to them,
+    /// and their folder stays open.
     private func foldersOf(_ pc: String) -> [(pane: String, place: String?)] {
         visiblePanes().compactMap { pane -> (pane: String, place: String?)? in
             guard case let .webdav(session, _) = pane.location, session.capabilities.isCompanion,
                   CompanionPeer.same(session.capabilities.peerID, pinned: pc) else { return nil }
-            return (pane.label, session.capabilities.placeID.flatMap { $0 == PCPlace.shared ? nil : $0 })
+            let name = tabs.entries.first { $0.pane === pane }.map { String($0.index + 1) } ?? pane.label
+            return (name, session.capabilities.placeID.flatMap { $0 == PCPlace.shared ? nil : $0 })
         }
     }
 

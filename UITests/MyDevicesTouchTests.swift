@@ -63,6 +63,65 @@ final class MyDevicesTouchTests: XCTestCase {
         openAppFiles(in: paneB)
     }
 
+    /// Build 87: a server at the address of a PC in the list. After one Yes it stands on the page of that PC, opens from there, and can be taken
+    /// apart again. What was said about this made-up server stays in the settings of the app that is tested, and it concerns nothing else.
+    func testB87AServerOnAPCStandsOnThePageOfThatPC() throws {
+        continueAfterFailure = false
+        let web = try FixtureWeb(["/files": "On the server.txt"])
+        defer { web.stop() }
+        let saved: [[String: Any]] = [
+            ["urlString": "https://127.0.0.1:9", "authKind": "none", "username": "", "displayName": "Fixture PC", "isCompanion": true,
+             "pinnedCertSHA256": String(repeating: "AB", count: 32)],
+            ["urlString": "http://127.0.0.1:\(web.port)/files", "authKind": "none", "username": "", "displayName": "Fixture files", "isCompanion": false],
+        ]
+        let data = try JSONSerialization.data(withJSONObject: saved)
+        app.launchArguments += ["-savedWebDAVServers.v1", "<" + data.map { String(format: "%02x", $0) }.joined() + ">"]
+        app.launch()
+        let mode = app.buttons["view-mode"]
+        XCTAssertTrue(mode.waitForExistence(timeout: 15), app.debugDescription)
+        if mode.label == "Show both panes" { mode.tap() }
+        XCTAssertTrue(wait(10) { self.paneA.isHittable && self.paneB.isHittable }, app.debugDescription)
+        openAppFiles(in: paneA)
+        openAppFiles(in: paneB)
+
+        openMyDevices()
+        let other = app.buttons.matching(NSPredicate(format: "identifier == %@ AND label CONTAINS %@", "other-server-row", "Fixture files")).firstMatch
+        let yes = app.buttons["is-this-pc-yes"]
+        for _ in 0..<5 where !(yes.exists && yes.isHittable) { app.swipeUp() }
+        XCTAssertTrue(other.exists, "until the answer it stands under Other servers. " + app.debugDescription)
+        tap(yes, "Yes")
+        XCTAssertTrue(wait(5) { !yes.exists && !other.exists }, "it goes to its PC. " + app.debugDescription)
+
+        let row = app.buttons.matching(NSPredicate(format: "identifier == %@ AND label CONTAINS %@", "device-row", "Fixture PC")).firstMatch
+        let server = app.buttons["device-server"].firstMatch
+        func openItsPage() {
+            for _ in 0..<5 where !(row.exists && row.isHittable) { app.swipeDown() }
+            tap(row, "the PC")
+            XCTAssertTrue(app.buttons["device-back"].waitForExistence(timeout: 10), app.debugDescription)
+            for _ in 0..<5 where !(server.exists && server.isHittable) { app.swipeUp() }
+        }
+        openItsPage()
+        tap(server, "the server on the page of the PC")
+        tap(app.menuItem("Open in pane B"), "Open in pane B")
+        XCTAssertTrue(wait(20) { self.value(self.paneB) == "Fixture files" }, "pane B still shows \(value(paneB)). " + app.debugDescription)
+        XCTAssertTrue(app.buttons["item-B-On the server.txt"].waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(app.buttons["is-this-pc-yes"].exists, "it was asked once")
+
+        openMyDevices()
+        openItsPage()
+        tap(server, "the server on the page of the PC")
+        tap(app.menuItem("This isn’t on this PC"), "This isn’t on this PC")
+        XCTAssertTrue(wait(5) { !server.exists }, app.debugDescription)
+        tap(app.buttons["device-back"], "My devices")
+        XCTAssertTrue(app.buttons["devices-close"].waitForExistence(timeout: 5), app.debugDescription)
+        for _ in 0..<5 where !(other.exists && other.isHittable) { app.swipeUp() }
+        XCTAssertTrue(other.exists, "it stands under Other servers again. " + app.debugDescription)
+        XCTAssertFalse(yes.exists, "nobody asks again")
+        tap(app.buttons["devices-close"], "Close")
+        openAppFiles(in: paneA)
+        openAppFiles(in: paneB)
+    }
+
     // MARK: Steps
 
     private func openMyDevices() {

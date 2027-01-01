@@ -2,9 +2,9 @@
 
 Updated 1 January 2027. Read [project rules](AGENTS.md) and [verification steps](CONTRIBUTING.md) before editing. See [version history](CHANGELOG.md) for user-visible changes.
 
-## Build 87, local development, not finished
+## Build 87, local development
 
-Branch `dev/build87`, on top of `1552910` (Build 86). Version 2.0.87 in both apps. Nothing of it has run on an iPhone or against a real PC yet.
+Branch `dev/build87`, with everything of `cbf0295` (Build 86). Version 2.0.87 in both apps. Nothing of it has run on an iPhone or against a real PC yet.
 
 ### Rules for each device
 
@@ -122,18 +122,18 @@ Tests: `Tests/Build87SmallTests.swift`, changed `SlideRowTests.swift`, `UnpackTo
 | --- | --- | --- |
 | Which server is on which PC | `App/ServersOnPCs.swift` (`match`, `sort`) | A list of its own, `serversOnPCs.v1`: for each saved server the yes, with what the server showed then, and each no. The four lists stay as they are, so passwords, keys, shares and favorites can't get lost by it. |
 | Certain, without a question | `match` | An SFTP server whose key the PC itself names, and a WebDAV server with the PC's own certificate. Two PCs with the same keys (one copy of Windows) aren't certain. |
-| The PC names its keys | `Companion/src/device.rs` (`ssh_keys`), `App/DeviceDetails.swift` (`sshKeys`) | The public keys in `ProgramData\ssh`, as fingerprints, in the answer that only a trusted iPhone gets. An older Companion names none, and then the app asks. |
+| The PC names its keys | `Companion/src/device.rs` (`ssh_keys`), `App/DeviceDetails.swift` (`sshKeys`) | The public keys in `ProgramData\ssh`, as fingerprints, in the answer for the page of this PC on the iPhone. An older Companion names none, and then the app asks. |
 | The question "Is this …?" | `IsThisPC` in `App/MyDevicesPages.swift` | Only when the address or a name is the same. It stands under the row in **Other servers**, and in the pane that has this server open, so a new connection asks there too. One answer ends both. |
 | A wrong one | the page of the PC, the row of the server | **This isn't on this PC**. Nobody asks about these two again. In **Other servers** a row has **This is one of my PCs** for the other way round. |
 | Another device behind the same address | `Answer.key` | With another key or certificate the yes ends, and the app asks again. |
 | The sign at the top | `App/ConnectionIndicator.swift` (`ConnectionBubbleView`), `PCRow.ways` | A tap shows all ways to the PC. A grey one isn't there now. SMB, SFTP and WebDAV ask for the pane, as on the page. A tap on half of the sign no longer changes over at once. |
 | The open folder stays | `AwayOpening.open`, `Location.folder(for:)` | Cable and Wi-Fi did that already. Away goes to the panes that have a folder of this PC open, and keeps it. |
 
-**What can't be certain.** SMB shows nothing that only one PC has, so a share always asks once. The same for a WebDAV server with a certificate of its own.
+**What can't be certain.** SMB shows nothing that only one PC has, so nobody is put together there without a Yes. The same for a WebDAV server with a certificate of its own. Without the same name or address nobody is asked, and the row stays under **Other servers**.
 
 **For the next one.** `match` is pure and has all rules. Never add a name or an address to what is certain. A server whose PC is no longer in the list stands under **Other servers** again, and it goes back when the same PC is added again. A share that may be on a PC stays out of the menu of places until the question is answered, as before Build 87. The servers on a PC stand on its page and behind the sign, not in the menu of places.
 
-Tests: `Tests/Build87DevicesTests.swift`, `b87_the_keys_of_the_ssh_server_are_told_as_fingerprints` in `Companion/src/device.rs`. Not tested: a real SSH server of Windows (whether its public keys can be read without administrator rights there), the bubble and the question on an iPhone.
+Tests: `Tests/Build87DevicesTests.swift`, `testB87AServerOnAPCStandsOnThePageOfThatPC` in `UITests/MyDevicesTouchTests.swift`, `b87_the_keys_of_the_ssh_server_are_told_as_fingerprints` in `Companion/src/device.rs`. Not tested: a real SSH server of Windows (whether its public keys can be read without administrator rights there), the bubble and the question on an iPhone.
 
 ### Known issues of Build 86 that are repaired here
 
