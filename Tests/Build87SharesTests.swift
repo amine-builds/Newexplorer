@@ -150,7 +150,8 @@ final class Build87SharesTests: XCTestCase {
             try await ask("PUT", "/_nx_usb/files/upload?root=app_files&path=/\(name)\(more)", body, secret: secret).code
         }
         func version(_ name: String) async throws -> String {
-            try XCTUnwrap(try await ask("GET", "/_nx_usb/files/check?root=app_files&path=/\(name)", secret: pin).json["version"] as? String)
+            let answer = try await ask("GET", "/_nx_usb/files/check?root=app_files&path=/\(name)", secret: pin).json
+            return try XCTUnwrap(answer["version"] as? String)
         }
         let old = mark + "-old.txt", new = mark + "-new.txt", folder = mark + "-folder"
         try Data("old".utf8).write(to: Location.documents.appendingPathComponent(old))
