@@ -730,6 +730,7 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
         match transport {
             Some("wifi") => "over Wi-Fi".into(),
             Some("usb") => "over the cable".into(),
+            Some("away") => "from outside (Away)".into(),
             Some("smb") => "over SMB".into(),
             Some("sftp") => "over SFTP".into(),
             Some("local") => "locally".into(),
@@ -882,19 +883,21 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
     // Speed line + historical Wi-Fi / cable comparison from other copies.
     let mut wifi_rates: Vec<f64> = Vec::new();
     let mut cable_rates: Vec<f64> = Vec::new();
+    let mut away_rates: Vec<f64> = Vec::new();
     let mut cable_fast = false;
     for c in &copies {
         if let (Some(b), Some(ms)) = (num(c, "bytes"), num(c, "total_ms")) {
             if b >= 1_000_000.0 && ms > 0.0 {
                 let r = b / 1_000_000.0 / (ms / 1000.0);
                 // A copy that changed its way says nothing about one of them.
-                if text(c, "route_seq").is_some_and(|s| s.contains("wifi") && s.contains("usb")) { continue; }
+                if text(c, "route_seq").is_some_and(|s| ["wifi", "usb", "away"].iter().filter(|w| s.contains(**w)).count() > 1) { continue; }
                 cable_fast |= text(c, "transport") == Some("usb") && r >= 10.0;
                 // Never both directions in one range: to the iPhone the cable is a third slower than to the PC.
                 if text(c, "kind") != kind { continue; }
                 match text(c, "transport") {
                     Some("wifi") => wifi_rates.push(r),
                     Some("usb") => cable_rates.push(r),
+                    Some("away") => away_rates.push(r),
                     _ => {}
                 }
             }
@@ -912,6 +915,11 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
         let hi = cable_rates.iter().copied().fold(0.0_f64, f64::max);
         history_parts.push(format!("over the cable {lo:.0} to {hi:.0}"));
     }
+    if !away_rates.is_empty() {
+        let lo = away_rates.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = away_rates.iter().copied().fold(0.0_f64, f64::max);
+        history_parts.push(format!("from outside {lo:.1} to {hi:.1}"));
+    }
     if history_parts.is_empty() {
         out.push_str(&format!("- **Speed:** {speed_str}.\n"));
     } else {
@@ -922,13 +930,15 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
     let fmt_opt_s = |k: &str| num(copy, k).map(|v| format!("{:.1} s", v / 1000.0)).unwrap_or_else(|| "not recorded".into());
     let wait_s = num(copy, "max_wait_ms").map(|v| format!("{:.1} s", v / 1000.0)).unwrap_or_else(|| "not recorded".into());
     out.push_str(&format!(
-        "- **Where the time went:** preparing {}, copying {}, {} {}. The longest wait for news was {}.\n",
+        "- **Where the time went:** preparing {}, copying {}, {} {}. The longest wait for news was {}.{}\n",
         fmt_opt_s("prep_ms"),
         fmt_opt_s("xfer_ms"),
         // A copy that failed or was cancelled may never have come to the comparison.
         if outcome == "done" || num(copy, "final_ms").is_none() { "checking" } else { "after the last piece" },
         fmt_opt_s("final_ms"),
-        wait_s
+        wait_s,
+        // Build 86: it stands nowhere else, so a copy looked as if it began late.
+        num(copy, "answer_ms").filter(|v| *v > 0.0).map(|v| format!(" A question waited {:.1} s for an answer, which isn't counted.", v / 1000.0)).unwrap_or_default()
     ));
 
     // Sent again & Change of way.
@@ -1138,9 +1148,10 @@ fn away_text(rows: &[Value], off: i32) -> Option<String> {
     let last = |st: &str| rows.iter().rev().find(|r| stage(r) == st);
     let r = last("away")?;
     let at: String = clock(utc(r), off).chars().take(8).collect();
+    let always = if r["data"]["always"] == json!(true) { ", always" } else { "" };
     let mut out = match (text(r, "state"), text(r, "reason")) {
-        (Some("open"), Some("restart")) => format!("open again since a restart, {at}"),
-        (Some("open"), _) => format!("open since {at}"),
+        (Some("open"), Some("restart")) => format!("open again since a restart, {at}{always}"),
+        (Some("open"), _) => format!("open since {at}{always}"),
         (_, Some("time")) => format!("closed by itself, {at}"),
         (_, Some("over_while_off")) => format!("already closed when the Companion started at {at}, because its time had run out while it was off"),
         (_, Some("by_hand") | None) => format!("closed, {at}"),
@@ -1148,6 +1159,16 @@ fn away_text(rows: &[Value], off: i32) -> Option<String> {
     };
     if let Some(said) = last("away_name").and_then(|r| text(r, "outcome")) { out.push_str(&format!(" · name at Dynu: {}", said.replace('_', " "))); }
     Some(out)
+}
+
+/// Build 86: why the Companion ended the last time, and when. The next one tells it when the one before could say nothing.
+fn end_text(rows: &[Value], off: i32) -> Option<String> {
+    let r = rows.iter().rev().find(|r| stage(r) == "engine_end")?;
+    let words = crate::ending::words(text(r, "reason").unwrap_or(""));
+    Some(match num(r, "since") {
+        Some(since) => format!("between {} and {}, {words}", date_time(since as u64, off), date_time(utc(r), off)),
+        None => format!("{}, {words}", date_time(utc(r), off)),
+    })
 }
 
 pub fn compose(input: &Input) -> (String, String) {
@@ -1211,6 +1232,7 @@ pub fn compose(input: &Input) -> (String, String) {
     if away.is_some() || pt("away").is_some() {
         table.push(("Away", or(phone_present, pt("away").map(|w| w.replace('_', " "))), away.unwrap_or_else(|| "not used".into())));
     }
+    if let Some(end) = end_text(input.pc_rows, off) { table.push(("The Companion ended last", dash(), end)); }
     // Build 83 (last points, #6): Advanced switch is gone; keep the row only when an older app still reports it "on".
     if pb("advanced") == Some(true) || input.pc.advanced {
         table.push((
@@ -2293,6 +2315,48 @@ mod tests {
     }
 
     #[test]
+    fn b86_the_report_says_why_the_companion_ended_last() {
+        let line = |rows: &[Value]| {
+            let (md, _) = compose(&Input { asker: Asker::Pc, now_ms: 9_000_000, offset_min: 0, pc: &pc(), pc_rows: rows, phone: None, phone_missing: None, records_file: None });
+            md.lines().find(|l| l.starts_with("| The Companion ended last |")).map(str::to_string)
+        };
+        let end = |ms, seq, data| pc_row("engine_end", ms, seq, data);
+        assert_eq!(line(&[]), None);
+        assert_eq!(line(&[end(60_000, 1, json!({ "reason": "update" })), end(120_000, 2, json!({ "reason": "quit" }))]).unwrap(),
+                   "| The Companion ended last | - | 1970-01-01 00:02:00, Quit in the menu of its icon |");
+        assert_eq!(line(&[end(180_000, 1, json!({ "reason": "no_word", "since": 60_000 }))]).unwrap(),
+                   "| The Companion ended last | - | between 1970-01-01 00:01:00 and 1970-01-01 00:03:00, without a word: stopped from outside, by a setup or Task Manager, or a crash |");
+    }
+
+    /// The first try over mobile data: the report said "over an unrecorded way" and "not recorded" for the PC's network. And a copy that had
+    /// waited two seconds for the answer to "already there" looked as if it began late.
+    #[test]
+    fn b86_the_report_knows_a_copy_from_outside_and_the_wait_for_an_answer() {
+        let (outside, home) = ("36363636363636363636363636363631", "36363636363636363636363636363632");
+        let copy = |op: &str, ms: u64, way: &str, mut more: Value| {
+            for (k, v) in json!({ "schema": 72, "component": "iphone", "build": "2.0.86", "utc_ms": ms, "uptime_ms": ms, "pid": 1, "seq": ms / 1000, "dropped": 0, "operation": op, "stage": "transfer_timing",
+                "kind": "to_pc", "outcome": "done", "transport": way, "route_seq": way, "bytes": 45_000_000, "prep_ms": 700, "xfer_ms": 39_000, "final_ms": 300, "total_ms": 40_000 }).as_object().unwrap() {
+                more.as_object_mut().unwrap().entry(k.clone()).or_insert(v.clone());
+            }
+            more.to_string()
+        };
+        let said = |rows: Vec<String>| {
+            let phone = parse_phone_body(std::iter::once(summary().to_string()).chain(rows).collect::<Vec<_>>().join("\n").as_bytes()).unwrap();
+            let pc_rows = [json!({ "schema": 72, "component": "engine", "build": "2.0.86", "utc_ms": 101_000, "uptime_ms": 1, "pid": 2, "seq": 1, "dropped": 0, "operation": outside, "stage": "pc_network", "data": { "kind": "wifi", "link_mbps": 144 } })];
+            compose(&Input { now_ms: 900_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &pc_rows, phone: Some(&phone), phone_missing: None, records_file: None }).0
+        };
+        let md = said(vec![copy(home, 50_000, "wifi", json!({ "total_ms": 10_000 })),
+                           copy("36363636363636363636363636363633", 60_000, "wifi", json!({ "total_ms": 5_000, "route_seq": "wifi_away" })),
+                           copy(outside, 800_000, "away", json!({ "answer_ms": 1_961 }))]);
+        assert!(md.contains("**iPhone → PC, 45.0 MB from outside (Away), done in 40.0 s."), "{md}");
+        assert!(md.contains("- **The PC's network:** Wi-Fi, 144 Mbit/s."), "{md}");
+        assert!(md.contains("over Wi-Fi 4.5 to 4.5, from outside 1.1 to 1.1."), "a copy that went on from outside counts for neither: {md}");
+        assert!(md.contains("A question waited 2.0 s for an answer, which isn't counted."), "{md}");
+        let md = said(vec![copy(outside, 800_000, "away", json!({}))]);
+        assert!(!md.contains("A question waited"), "{md}");
+    }
+
+    #[test]
     fn b86_the_report_says_how_away_stands_and_never_an_address() {
         let away = |ms, seq, state: &str, reason: &str| pc_row("away", ms, seq, json!({ "state": state, "reason": reason, "left": 43200 }));
         let line = |rows: &[Value]| {
@@ -2301,6 +2365,9 @@ mod tests {
         };
         assert_eq!(line(&[]), None, "never opened: no line about it");
         assert_eq!(line(&[away(60_000, 1, "open", "by_hand")]).unwrap(), "| Away | - | open since 00:01:00 |");
+        let mut without_an_end = away(60_000, 1, "open", "by_hand");
+        without_an_end["data"]["always"] = json!(true);
+        assert_eq!(line(&[without_an_end]).unwrap(), "| Away | - | open since 00:01:00, always |");
         assert_eq!(line(&[away(60_000, 1, "open", "by_hand"), away(120_000, 2, "closed", "time")]).unwrap(), "| Away | - | closed by itself, 00:02:00 |");
         assert_eq!(line(&[away(60_000, 1, "closed", "clock_back")]).unwrap(), "| Away | - | stays closed, 00:01:00: clock back |");
         // Opened at 14:00 for 12 hours. The PC goes off at 22:00 and starts again at 09:00. Nobody closed it at 09:00, so the report doesn't say that.

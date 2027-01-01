@@ -18,6 +18,7 @@ mod clipboard;
 mod config;
 mod crypto;
 mod device;
+mod ending;
 mod file_id;
 mod firewall;
 mod fs_ops;
@@ -332,6 +333,7 @@ fn main() {
         }
         return;
     }
+    if gui_tray_mode { ending::started(); }
 
     // Hide the console window when double-clicked from Explorer or launched at Windows Startup.
     if gui_tray_mode {
@@ -444,6 +446,7 @@ fn main() {
             nxlog::log(&format!("Wi-Fi bind failed: {:?}, using spare port", e.kind()));
             CompanionServer::bind(if tls.is_none() { "127.0.0.1:0" } else { "0.0.0.0:0" }, dav_cfg).unwrap_or_else(|_| {
                 eprintln!("error: failed to bind WebDAV server: {e}");
+                ending::says(ending::Why::NoPort);
                 process::exit(1);
             })
         }
@@ -572,6 +575,8 @@ fn main() {
             }
             let bridge_stop = b.shutdown_handle();
             windows_tray::run_tray_loop(ui_url, bridge_stop.clone());
+            // Nothing else has said why.
+            ending::says(ending::Why::NoTray);
             // Build 84: a deletion of the window ends first, no new one starts.
             window_delete::DELETIONS.close();
             // Build 63: tells the window that the engine stopped on purpose (Quit, or an update),

@@ -431,7 +431,7 @@ final class TrustedPCs: ObservableObject {
         var open: [String: AwayDoors.Door] = [:]
         for r in records.values where r.state == .trusted && !r.disconnected && !r.pcPaused {
             guard let key = r.awayKey else { continue }
-            open[r.fingerprint] = .init(certificate: key.certificate, address: r.away?.address, port: r.away?.port, pin: r.away?.door,
+            open[r.fingerprint] = .init(certificate: key.certificate, address: r.away?.address, port: r.away?.port, pin: r.away?.door, nextPin: r.away?.doorNext,
                                        isSilent: r.away?.unanswered != nil || r.away?.turnedAway != nil)
         }
         doors.set(open)
@@ -600,6 +600,12 @@ final class WiFiStatus: @unchecked Sendable {
 
     /// False only when the iPhone is known to be off Wi-Fi.
     var isOnWiFi: Bool { lock.withLock { !known || onWiFi } }
+
+    /// Build 86: known to be off Wi-Fi. Right after the start of the app iOS needs a moment before it says anything.
+    func isOff() async -> Bool {
+        for _ in 0..<20 where !lock.withLock({ known }) { try? await Task.sleep(nanoseconds: 50_000_000) }
+        return !isOnWiFi
+    }
 
     /// Build 86: false until iOS has said something.
     var isCostly: Bool { lock.withLock { costly } }

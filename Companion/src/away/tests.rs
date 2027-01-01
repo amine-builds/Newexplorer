@@ -9,7 +9,6 @@ thread_local! {
 }
 
 const NOW: u64 = 1_800_000_000;
-const DAY: u64 = 24 * HOUR;
 
 /// A PC whose clock, network and Dynu the test turns.
 pub(super) struct Pc {
@@ -64,12 +63,15 @@ struct Way {
     open: AtomicU64,
     closed: AtomicUsize,
     says: Mutex<Option<NoWay>>,
+    /// The certificates it was opened with.
+    pins: Mutex<Vec<String>>,
 }
 
 impl WayIn for Way {
-    fn open(&self, port: u16, _: &Own) -> Result<(), NoWay> {
+    fn open(&self, port: u16, own: &Own) -> Result<(), NoWay> {
         if let Some(no) = *lock(&self.says) { return Err(no); }
         assert_eq!(self.open.swap(port as u64, SeqCst), 0, "opened twice");
+        lock(&self.pins).push(own.pin());
         Ok(())
     }
     fn close(&self) { self.open.store(0, SeqCst); self.closed.fetch_add(1, SeqCst); }
@@ -162,13 +164,131 @@ fn b86_away_opens_for_12_hours_or_7_days_and_closes_by_itself() {
     assert_eq!(way.closed.load(SeqCst), closed, "closing twice does nothing");
 }
 
+/// The third choice. Neither the time nor the clock of this PC ends it, only somebody.
+#[test]
+fn b86_always_stays_open_until_somebody_closes_it_also_after_a_restart() {
+    let dir = folder("always");
+    let pc = Pc::new();
+    let (away, way) = start(&pc, &dir);
+    away.open_always().unwrap();
+    assert_eq!(STEPS.with_borrow(|s| *s.last().unwrap()), ("open", "by_hand"));
+    assert_eq!((away.open(12), away.open_always()), (Err(AwayError::IsOpen), Err(AwayError::IsOpen)));
+    for _ in 0..3 {
+        pc.pass(30 * DAY);
+        assert_eq!(look(&away), Some(LOOK_EVERY));
+        assert_eq!((way.is_open(), away.window()["open"].as_bool(), away.window()["always"].as_bool()), (true, Some(true), Some(true)));
+    }
+    // An older app knows no "always". It hears 7 days, each time anew.
+    let told = away.for_phone(true, true).unwrap();
+    assert_eq!((&told["open"], &told["left"], &told["always"]), (&json!(true), &json!(7 * DAY), &json!(true)));
+    // The file has an end that an older Companion doesn't believe: it stays closed there.
+    let file = saved(&dir);
+    assert!(file["end"].as_u64().unwrap() - file["seen"].as_u64().unwrap() > 7 * DAY);
+    // The PC starts again, a year later and also with a clock that was set back.
+    for date in [NOW + 365 * DAY, NOW - 300 * DAY] {
+        let next = Pc::new();
+        next.ms.store(0, SeqCst);
+        next.date.store(date, SeqCst);
+        let copy = folder("always-copy");
+        fs::copy(dir.join(FILE), copy.join(FILE)).unwrap();
+        let (again, way) = start(&next, &copy);
+        assert_eq!((way.is_open(), again.window()["always"].as_bool(), again.window()["notice"].is_null()), (true, Some(true), true));
+        assert_eq!(STEPS.with_borrow(|s| *s.last().unwrap()), ("open", "restart"));
+        assert_eq!(way.open.load(SeqCst), away.inner().saved.port as u64, "at the same port");
+        again.close().unwrap();
+        // Closed by somebody: it stays closed.
+        let (third, way) = start(&next, &copy);
+        assert_eq!((third.left(), way.is_open(), &third.window()["always"]), (0, false, &json!(false)));
+    }
+    away.close().unwrap();
+    // With an end nothing says "always".
+    away.open(168).unwrap();
+    assert!(away.window()["always"] == json!(false) && away.for_phone(true, true).unwrap().get("always").is_none());
+    away.close().unwrap();
+}
+
+/// A new certificate came only while Away was closed, and with "always" it never is.
+#[test]
+fn b86_always_open_the_door_gets_its_next_certificate_and_the_iphones_hear_of_it_in_time() {
+    let dir = folder("next-door");
+    let pc = Pc::new();
+    let (away, way) = start(&pc, &dir);
+    away.open_always().unwrap();
+    let pins = || lock(&way.pins).clone();
+    let told = || { let t = away.for_phone(true, true).unwrap(); (t["door"].as_str().unwrap().to_string(), t["door_next"].as_str().map(str::to_string)) };
+    let (first, end) = (away.own().unwrap(), away.own().unwrap().until);
+    let on = |date: u64| { pc.pass(date - pc.date.load(SeqCst)); look(&away); };
+    on(end - 101 * DAY);
+    assert_eq!(told(), (first.pin(), None), "it still holds for long enough");
+    // 100 days before the end the next one is there, and the door keeps the old one.
+    on(end - 99 * DAY);
+    let (now, next) = told();
+    let next = next.expect("the next one");
+    assert!(now == first.pin() && next != first.pin());
+    on(end - 2 * DAY);
+    assert_eq!((told(), pins()), ((first.pin(), Some(next.clone())), vec![first.pin()]), "nothing was closed meanwhile");
+    // A restart in this time knows both.
+    let copy = folder("next-door-copy");
+    fs::copy(dir.join(FILE), copy.join(FILE)).unwrap();
+    let (again, _) = start(&pc, &copy);
+    let t = again.for_phone(true, true).unwrap();
+    assert_eq!((t["door"].as_str(), t["door_next"].as_str()), (Some(first.pin().as_str()), Some(next.as_str())));
+    // Closed by hand and opened again: the iPhones that were at home know this one already.
+    again.close().unwrap();
+    assert_eq!(again.for_phone(true, true).unwrap()["door"].as_str(), Some(next.as_str()));
+    again.open(12).unwrap();
+    again.close().unwrap();
+    // One day before the end the door changes. Away stays open.
+    on(end - DAY);
+    until("the door has changed", || pins().len() == 2);
+    assert_eq!((pins(), way.is_open()), (vec![first.pin(), next.clone()], true));
+    assert_eq!(told(), (next.clone(), None));
+    assert!(away.window()["always"] == json!(true) && away.own().unwrap().holds(pc.date.load(SeqCst)));
+    look(&away);
+    assert_eq!(pins().len(), 2, "once");
+    away.close().unwrap();
+}
+
+/// The PC was off for a year: the old certificate is over, and no iPhone knows another one. So the old one stays for 30 days more.
+#[test]
+fn b86_a_certificate_that_ran_out_while_the_pc_was_off_stays_until_the_iphones_know_the_next_one() {
+    let dir = folder("late-door");
+    let pc = Pc::new();
+    let (away, _) = start(&pc, &dir);
+    away.open_always().unwrap();
+    let old = away.own().unwrap();
+    let later = Pc::new();
+    later.date.store(old.until + 10 * DAY, SeqCst);
+    let (again, way) = start(&later, &dir);
+    until("the next one is made", || { look(&again); again.for_phone(true, true).unwrap()["door_next"].is_string() });
+    let next = again.for_phone(true, true).unwrap()["door_next"].as_str().unwrap().to_string();
+    later.pass(29 * DAY);
+    look(&again);
+    assert_eq!(*lock(&way.pins), [old.pin()]);
+    later.pass(DAY);
+    look(&again);
+    until("the door has changed", || lock(&way.pins).len() == 2);
+    assert_eq!(*lock(&way.pins), [old.pin(), next]);
+    // When the door doesn't open again, Away is closed and says why.
+    assert!(way.is_open());
+    *lock(&way.says) = Some(NoWay::Failed);
+    let end = again.own().unwrap().until;
+    later.pass(end - DAY - later.date.load(SeqCst) - 60 * DAY);
+    look(&again);
+    later.pass(60 * DAY);
+    look(&again);
+    until("closed", || again.left() == 0);
+    assert_eq!((again.window()["notice"].as_str(), &saved(&dir)["end"]), (Some(AwayError::Failed.message()), &Value::Null));
+    let _ = (away.close(), again.close());
+}
+
 /// With this PC's own clock and the thread that watches it.
 #[test]
 fn b86_the_end_comes_without_anybody_asking() {
     let (away, way) = (Arc::new(Away::default()), Arc::new(Way::default()));
     away.use_way(way.clone());
     let t = Instant::now();
-    away.start(1, "by_hand").unwrap();
+    away.start(Some(1), "by_hand").unwrap();
     assert!(way.is_open());
     until("it closes by itself", || !way.is_open());
     assert!((Duration::from_millis(900)..Duration::from_secs(3)).contains(&t.elapsed()), "{:?}", t.elapsed());

@@ -1,4 +1,5 @@
-//! Build 86: Away. An iPhone that is allowed to gets into this PC from outside, for 12 hours or 7 days, never "always".
+//! Build 86: Away. An iPhone that is allowed to gets into this PC from outside, for 12 hours, for 7 days, or always: until somebody closes
+//! it, also after a restart.
 //!
 //! Here stands everything around the way in: its time and the closing by itself, the port, the address or the name, and what
 //! the window and the iPhone are told. The way in is a part of its own (`WayIn`), so that a second one can come later without
@@ -31,8 +32,11 @@ use keys::Own;
 pub type SharedAway = Arc<Away>;
 
 const HOUR: u64 = 3600;
-/// How long it may be open, in hours. There is no third choice.
+/// How long it may be open, in hours. The third choice is "always" (`open_always`).
 pub const HOURS: [u64; 2] = [12, 7 * 24];
+const DAY: u64 = 24 * HOUR;
+/// What the file has as the end of "always": 31 December 9999. An older Companion takes it for longer than 7 days and stays closed.
+const NO_END: u64 = 253_402_300_799;
 /// While it is open, the present time is saved this often. After a restart the rest is worked out from it.
 const SAVE_EVERY: u64 = 60;
 /// The time, the charger and the network are looked at this often while it is open, and exactly at the end.
@@ -41,15 +45,21 @@ const LOOK_EVERY: Duration = Duration::from_secs(30);
 const CLOCK_MAY_BE_BACK: u64 = 5 * 60;
 /// The port is chosen once from these.
 const PORTS: std::ops::Range<u16> = 20_000..45_000;
-/// After a restart a port that is still taken is tried again this often, once a second.
+/// After a restart a port that is still taken is tried again this often, once a second. "Always" is tried for 5 minutes, because nobody
+/// may be there to open it again.
 const PORT_AGAIN: usize = 8;
+const PORT_AGAIN_ALWAYS: usize = 300;
+/// While it is always open, the door takes its next certificate this long before the old one's end. If the PC was off for so long that the
+/// next one was made late, the iPhones still have this much time at home to hear of it.
+const DOOR_CHANGES_BEFORE: u64 = DAY;
+const DOOR_NEXT_IS_KNOWN_AFTER: u64 = 30 * DAY;
 const FILE: &str = "away.json";
 /// The file gets this name when "closed" couldn't be written into it. Its end counts for nothing.
 const CLOSED_FILE: &str = "away.closed.json";
 /// What couldn't be read is put aside under this name.
 const BAD_FILE: &str = "away.unreadable.json";
-const FIELDS: [&str; 13] = ["version", "port", "end", "seen", "address", "name", "name_key", "home", "last_use", "kept_out",
-    "door_certificate", "door_key", "door_until"];
+const FIELDS: [&str; 17] = ["version", "port", "end", "seen", "address", "name", "name_key", "home", "last_use", "kept_out",
+    "door_certificate", "door_key", "door_until", "door_next_certificate", "door_next_key", "door_next_until", "door_next_from"];
 
 /// A way in from outside. `own` is what it proves itself with. `close` comes back when nobody is in any more.
 pub trait WayIn: Send + Sync {
@@ -108,7 +118,7 @@ impl AwayError {
     pub fn message(self) -> &'static str {
         match self {
             AwayError::NotBuilt => "This Companion can’t open Away.",
-            AwayError::BadTime => "Away opens for 12 hours or 7 days.",
+            AwayError::BadTime => "Away opens for 12 hours, for 7 days, or always.",
             AwayError::IsOpen => "Away is open. Close it first.",
             AwayError::BadPort => "Choose a port from 1024 to 65535.",
             AwayError::PortTaken => "Another program on this PC uses this port, so Away stays closed. You can choose another one in the router help.",
@@ -131,6 +141,15 @@ impl AwayError {
 enum Why {
     Time,
     ByHand,
+    /// With its next certificate the door didn't open again.
+    Door(NoWay),
+}
+
+/// What is left of its time after a restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rest {
+    Seconds(u64),
+    Always,
 }
 
 /// Why it is closed although nobody closed it. Stands on the card until Away is opened again.
@@ -181,6 +200,8 @@ struct Saved {
     kept_out: (u32, u64),
     /// The door's own certificate, its key as only this Windows account can read it, and until when it holds.
     door: Option<(Vec<u8>, Vec<u8>, u64)>,
+    /// The next one, and from when on the door uses it. Made while Away is always open, so that the iPhones hear of it in time.
+    next_door: Option<((Vec<u8>, Vec<u8>, u64), u64)>,
     /// Fields that this version doesn't know are saved again as they are.
     other: Map<String, Value>,
 }
@@ -192,6 +213,7 @@ impl Saved {
         let port = u16::try_from(v["port"].as_u64()?).ok().filter(|p| *p >= 1024)?;
         let words = |k: &str| v[k].as_str().unwrap_or("").to_string();
         let bytes = |k: &str| crate::crypto::base64_decode(&words(k)).filter(|b| !b.is_empty());
+        let door = |k: &str| bytes(&format!("{k}_certificate")).zip(bytes(&format!("{k}_key"))).zip(v[format!("{k}_until")].as_u64()).map(|((c, key), until)| (c, key, until));
         let end = match &v["end"] {
             Value::Null => None,
             end => Some(end.as_u64()?),
@@ -206,7 +228,8 @@ impl Saved {
             home: words("home"),
             last_use: v["last_use"]["pairing"].as_str().zip(v["last_use"]["at"].as_u64()).map(|(p, at)| (p.to_string(), at)),
             kept_out: (v["kept_out"]["day"].as_u64().unwrap_or(0) as u32, v["kept_out"]["count"].as_u64().unwrap_or(0)),
-            door: bytes("door_certificate").zip(bytes("door_key")).zip(v["door_until"].as_u64()).map(|((c, k), until)| (c, k, until)),
+            door: door("door"),
+            next_door: door("door_next").zip(v["door_next_from"].as_u64()),
             other: o.iter().filter(|(k, _)| !FIELDS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect(),
         })
     }
@@ -229,22 +252,33 @@ impl Saved {
             put("door_key", json!(crate::crypto::base64_encode(key)));
             put("door_until", json!(until));
         }
+        if let Some(((certificate, key, until), from)) = &self.next_door {
+            put("door_next_certificate", json!(crate::crypto::base64_encode(certificate)));
+            put("door_next_key", json!(crate::crypto::base64_encode(key)));
+            put("door_next_until", json!(until));
+            put("door_next_from", json!(from));
+        }
         Value::Object(o).to_string()
     }
 
-    /// The seconds that are left after a restart. Never more than when it was saved.
-    fn rest(&self, now: u64) -> Result<u64, Notice> {
-        let Some(end) = self.end else { return Ok(0) };
+    /// What is left after a restart. Never more than when it was saved. For "always" no clock counts.
+    fn rest(&self, now: u64) -> Result<Rest, Notice> {
+        let Some(end) = self.end else { return Ok(Rest::Seconds(0)) };
+        if end == NO_END { return Ok(Rest::Always); }
         if now + CLOCK_MAY_BE_BACK < self.seen { return Err(Notice::ClockBack); }
         let then = end.saturating_sub(self.seen);
         if then > HOURS[1] * HOUR { return Err(Notice::Unreadable); }
-        Ok(end.saturating_sub(now).min(then))
+        Ok(Rest::Seconds(end.saturating_sub(now).min(then)))
     }
 }
 
 struct Open {
-    /// On the running clock.
-    end_ms: u64,
+    /// On the running clock. None: always.
+    end_ms: Option<u64>,
+}
+
+impl Inner {
+    fn always(&self) -> bool { self.open.as_ref().is_some_and(|o| o.end_ms.is_none()) }
 }
 
 struct Inner {
@@ -255,8 +289,9 @@ struct Inner {
     opening: u64,
     notice: Option<Notice>,
     dynu: dynu::Plan,
-    /// The door's own certificate with its key in the clear, once it was needed.
+    /// The door's own certificate with its key in the clear, once it was needed. `next` is the one after it.
     own: Option<Own>,
+    next: Option<Own>,
 }
 
 pub struct Away {
@@ -285,7 +320,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Away {
     pub fn with(world: Box<dyn World>) -> Away {
         let saved = Saved { port: new_port(), ..Default::default() };
-        let inner = Inner { path: None, saved, open: None, opening: 0, notice: None, dynu: Default::default(), own: None };
+        let inner = Inner { path: None, saved, open: None, opening: 0, notice: None, dynu: Default::default(), own: None, next: None };
         Away { world, way: OnceLock::new(), inner: Mutex::new(inner), turn: Mutex::new(()), asks: Default::default(), changed: Condvar::new() }
     }
 
@@ -299,24 +334,84 @@ impl Away {
     pub fn date(&self) -> u64 { self.world.date() }
 
     /// The door's own certificate. It stays the same, because every iPhone knows it. A new one comes only while Away is closed, when
-    /// the old one isn't good any more (`Own::holds`) or its key can't be read. The iPhones hear of it at home.
+    /// the old one isn't good any more (`Own::holds`) or its key can't be read. The iPhones hear of it at home. While Away is always open, the
+    /// next one is made in time and the door takes it at the end of the old one (`look_at_the_door`).
     pub fn own(&self) -> Result<Own, AwayError> { self.own_while(self.left() > 0) }
 
     fn own_while(&self, is_open: bool) -> Result<Own, AwayError> {
         let date = self.world.date();
         let mut i = self.inner();
-        if i.own.is_none() {
-            i.own = i.saved.door.as_ref().and_then(|(certificate, key, until)| {
-                Some(Own { certificate: certificate.clone(), key: self.world.protector().unprotect(key)?, until: *until })
-            });
-        }
+        self.read_doors(&mut i);
         if let Some(own) = i.own.as_ref().filter(|o| is_open || o.holds(date)) { return Ok(own.clone()); }
-        let own = Own::new(date).ok_or(AwayError::Failed)?;
-        let key = self.world.protector().protect(&own.key).ok_or(AwayError::Failed)?;
-        let before = i.saved.door.replace((own.certificate.clone(), key, own.until));
+        // The iPhones know the next one already.
+        if i.next.as_ref().is_some_and(|o| o.holds(date)) { return self.take_next(&mut i); }
+        let (own, door) = self.new_door(date)?;
+        let before = i.saved.door.replace(door);
         if self.save(&mut i).is_err() { i.saved.door = before; return Err(AwayError::NotSaved); }
         i.own = Some(own.clone());
         Ok(own)
+    }
+
+    fn read_doors(&self, i: &mut Inner) {
+        let read = |door: &(Vec<u8>, Vec<u8>, u64)| Some(Own { certificate: door.0.clone(), key: self.world.protector().unprotect(&door.1)?, until: door.2 });
+        if i.own.is_none() { i.own = i.saved.door.as_ref().and_then(read); }
+        if i.next.is_none() { i.next = i.saved.next_door.as_ref().and_then(|(door, _)| read(door)); }
+    }
+
+    fn new_door(&self, date: u64) -> Result<(Own, (Vec<u8>, Vec<u8>, u64)), AwayError> {
+        let own = Own::new(date).ok_or(AwayError::Failed)?;
+        let key = self.world.protector().protect(&own.key).ok_or(AwayError::Failed)?;
+        let door = (own.certificate.clone(), key, own.until);
+        Ok((own, door))
+    }
+
+    /// The next one takes the place of the old one, in the file first.
+    fn take_next(&self, i: &mut Inner) -> Result<Own, AwayError> {
+        let (Some(next), Some((door, from))) = (i.next.clone(), i.saved.next_door.take()) else { return Err(AwayError::Failed) };
+        let before = i.saved.door.replace(door);
+        if self.save(i).is_err() {
+            i.saved.next_door = std::mem::replace(&mut i.saved.door, before).map(|door| (door, from));
+            return Err(AwayError::NotSaved);
+        }
+        (i.own, i.next) = (Some(next.clone()), None);
+        Ok(next)
+    }
+
+    /// While Away is always open, nobody closes it and opens it again. So 100 days before the end of its certificate the next one is made, and
+    /// the iPhones hear of it each time they are at home (`for_phone`). True: its time has come, and the door has to change.
+    fn look_at_the_door(&self) -> bool {
+        let date = self.world.date();
+        let mut i = self.inner();
+        self.read_doors(&mut i);
+        let Some(until) = i.own.as_ref().filter(|o| !o.holds(date)).map(|o| o.until) else { return false };
+        if let Some((_, from)) = i.saved.next_door.as_ref().filter(|_| i.next.is_some()) { return *from <= date; }
+        let Ok((next, door)) = self.new_door(date) else { return false };
+        let from = until.saturating_sub(DOOR_CHANGES_BEFORE).max(date + DOOR_NEXT_IS_KNOWN_AFTER);
+        i.saved.next_door = Some((door, from));
+        // Not saved: the next look makes another one, and no iPhone has heard of this one.
+        if self.save(&mut i).is_err() { i.saved.next_door = None; return false; }
+        i.next = Some(next);
+        false
+    }
+
+    /// The way in closes for a moment and opens again with the next certificate. Whoever is in comes again with it.
+    fn change_the_door(&self, opening: u64) {
+        let _turn = lock(&self.turn);
+        let Some(way) = self.way.get().cloned() else { return };
+        {
+            let mut i = self.inner();
+            if i.opening != opening || i.open.is_none() || self.take_next(&mut i).is_err() { return; }
+        }
+        let Ok(own) = self.own_while(true) else { return };
+        let port = self.inner().saved.port;
+        way.close();
+        let mut done = way.open(port, &own);
+        for _ in 0..PORT_AGAIN {
+            if done != Err(NoWay::PortTaken) { break; }
+            thread::sleep(Duration::from_secs(1));
+            done = way.open(port, &own);
+        }
+        if let Err(no) = done { self.end_now(Why::Door(no)); }
     }
 
     /// Keeps it in `dir` from now on. If it was open when the Companion ended, it goes on for the rest of its time.
@@ -327,39 +422,42 @@ impl Away {
             if let Some(saved) = saved { i.saved = saved; }
             i.path = Some(dir.join(FILE));
             let rest = match (notice, i.saved.rest(self.world.date())) {
-                (Some(n), _) | (None, Err(n)) => { i.notice = Some(n); 0 }
+                (Some(n), _) | (None, Err(n)) => { i.notice = Some(n); Rest::Seconds(0) }
                 (None, Ok(rest)) => rest,
             };
             let was_open = i.saved.end.take().is_some();
             // The port of the first start stays, because the router's rule is made for it. Without a way in no file is made.
             let missing = self.built() && !dir.join(FILE).exists();
-            if missing || was_open && (rest == 0 || !self.built()) { let _ = self.save(&mut i); }
+            if missing || was_open && (rest == Rest::Seconds(0) || !self.built()) { let _ = self.save(&mut i); }
             (rest, was_open)
         };
-        if rest == 0 || !self.built() {
+        if rest == Rest::Seconds(0) || !self.built() {
             // The report goes by the last word. So the end is written down too when it came while the PC was off. The log writes the time of
             // now beside it, so this has a word of its own: now isn't when it was closed.
             match self.inner().notice {
                 Some(n) => step("closed", n.word(), 0),
-                None if was_open => step("closed", if rest == 0 { "over_while_off" } else { "by_hand" }, 0),
+                None if was_open => step("closed", if rest == Rest::Seconds(0) { "over_while_off" } else { "by_hand" }, 0),
                 None => {}
             }
             return;
         }
-        let until = self.world.running_ms() + rest * 1000;
+        let (until, again) = match rest {
+            Rest::Seconds(s) => (Some(self.world.running_ms() + s * 1000), PORT_AGAIN),
+            Rest::Always => (None, PORT_AGAIN_ALWAYS),
+        };
         if self.goes_on(until) != Err(AwayError::PortTaken) { return; }
         // After an update the older Companion may still have the port for a moment.
         let me = self.clone();
         thread::spawn(move || {
-            for _ in 0..PORT_AGAIN {
+            for _ in 0..again {
                 thread::sleep(Duration::from_secs(1));
                 if me.inner().notice != Some(Notice::DidNotOpen(NoWay::PortTaken)) || me.goes_on(until) != Err(AwayError::PortTaken) { return; }
             }
         });
     }
 
-    fn goes_on(self: &Arc<Self>, until: u64) -> Result<(), AwayError> {
-        let done = self.start(until.saturating_sub(self.world.running_ms()).div_ceil(1000), "restart");
+    fn goes_on(self: &Arc<Self>, until: Option<u64>) -> Result<(), AwayError> {
+        let done = self.start(until.map(|t| t.saturating_sub(self.world.running_ms()).div_ceil(1000)), "restart");
         if let Err(e) = done {
             self.inner().notice = Some(Notice::DidNotOpen(if e == AwayError::PortTaken { NoWay::PortTaken } else { NoWay::Failed }));
         }
@@ -370,10 +468,14 @@ impl Away {
 
     pub fn open(self: &Arc<Self>, hours: u64) -> Result<(), AwayError> {
         if !HOURS.contains(&hours) { return Err(AwayError::BadTime); }
-        self.start(hours * HOUR, "by_hand")
+        self.start(Some(hours * HOUR), "by_hand")
     }
 
-    fn start(self: &Arc<Self>, seconds: u64, why: &'static str) -> Result<(), AwayError> {
+    /// Until somebody closes it, also after a restart of this PC or of the Companion.
+    pub fn open_always(self: &Arc<Self>) -> Result<(), AwayError> { self.start(None, "by_hand") }
+
+    /// `seconds`: None is always.
+    fn start(self: &Arc<Self>, seconds: Option<u64>, why: &'static str) -> Result<(), AwayError> {
         let way = self.way.get().cloned().ok_or(AwayError::NotBuilt)?;
         let _turn = lock(&self.turn);
         if self.left() > 0 { return Err(AwayError::IsOpen); }
@@ -384,7 +486,7 @@ impl Away {
         let port = {
             let mut i = self.inner();
             let now = self.world.date();
-            (i.saved.end, i.saved.seen) = (Some(now + seconds), now);
+            (i.saved.end, i.saved.seen) = (Some(seconds.map_or(NO_END, |s| now + s)), now);
             if self.save(&mut i).is_err() { i.saved.end = None; return Err(AwayError::NotSaved); }
             i.saved.port
         };
@@ -395,13 +497,13 @@ impl Away {
         }
         let opening = {
             let mut i = self.inner();
-            i.open = Some(Open { end_ms: self.world.running_ms() + seconds * 1000 });
+            i.open = Some(Open { end_ms: seconds.map(|s| self.world.running_ms() + s * 1000) });
             i.opening += 1;
             i.notice = None;
             i.dynu = i.dynu.opened(self.world.home());
             i.opening
         };
-        step("open", why, seconds);
+        step("open", why, seconds.unwrap_or(0));
         let (time, name) = (self.clone(), self.clone());
         thread::spawn(move || time.keep_time(opening));
         thread::spawn(move || name.keep_name(opening));
@@ -421,15 +523,20 @@ impl Away {
         if let Some(way) = self.way.get() { way.close(); }
         self.changed.notify_all();
         let saved = self.save_closed(&mut self.inner()).is_ok();
-        step("closed", if why == Why::Time { "time" } else { "by_hand" }, 0);
+        step("closed", match why {
+            Why::Time => "time",
+            Why::ByHand => "by_hand",
+            Why::Door(no) => { self.inner().notice = Some(Notice::DidNotOpen(no)); Notice::DidNotOpen(no).word() }
+        }, 0);
         Some(saved)
     }
 
-    /// The seconds that are left. 0: closed, also when its time is over and nobody has looked yet.
+    /// The seconds that are left. 0: closed, also when its time is over and nobody has looked yet. Always open, it is the longest time that
+    /// an older app knows: 7 days, each time it is asked.
     pub fn left(&self) -> u64 { self.left_ms(&self.inner()).div_ceil(1000) }
 
     fn left_ms(&self, i: &Inner) -> u64 {
-        i.open.as_ref().map_or(0, |o| o.end_ms.saturating_sub(self.world.running_ms()))
+        i.open.as_ref().map_or(0, |o| o.end_ms.map_or(HOURS[1] * HOUR * 1000, |end| end.saturating_sub(self.world.running_ms())))
     }
 
     /// The thread of one opening: the end, the present time in the file, and a PC that doesn't fall asleep.
@@ -455,12 +562,14 @@ impl Away {
             return None;
         }
         // The end as a date follows the running clock, whatever happened to the date meanwhile.
-        let now = self.world.date();
+        let (now, always) = (self.world.date(), i.always());
         if now.abs_diff(i.saved.seen) >= SAVE_EVERY {
-            (i.saved.end, i.saved.seen) = (Some(now + left.div_ceil(1000)), now);
+            (i.saved.end, i.saved.seen) = (Some(if always { NO_END } else { now + left.div_ceil(1000) }), now);
             let _ = self.save(&mut i);
         }
         if i.dynu.network(home) { self.changed.notify_all(); }
+        drop(i);
+        if always && self.look_at_the_door() { self.change_the_door(opening); }
         Some(LOOK_EVERY.min(Duration::from_millis(left)))
     }
 
@@ -593,7 +702,7 @@ impl Away {
         let s = &i.saved;
         let moved = s.home.parse::<Ipv4Addr>().is_ok_and(|ip| home_now.is_some() && !self.world.has(ip));
         json!({
-            "built": true, "open": left > 0, "left": left, "port": s.port, "address": s.address, "name": s.name,
+            "built": true, "open": left > 0, "left": left, "always": i.always(), "port": s.port, "address": s.address, "name": s.name,
             "dynu": if s.name.is_empty() || left == 0 { "" } else { i.dynu.word() },
             "home": home_now.map(|ip| ip.to_string()), "home_changed": moved, "rule": !s.home.is_empty(),
             "router": self.world.router().map(|ip| ip.to_string()),
@@ -605,7 +714,8 @@ impl Away {
 
     /// For one iPhone, in what this PC tells about itself. Seconds and not a time, so two clocks that differ do no harm. One
     /// that isn't allowed hears only that. `key`: this PC has a key of this iPhone. `door`: the door's own certificate, which the
-    /// iPhone compares. None: this version has no Away.
+    /// iPhone compares; `door_next`: the one that it takes later. Always open, `left` stands there too, for an older app. None: this version has
+    /// no Away.
     pub fn for_phone(&self, allowed: bool, key: bool) -> Option<Value> {
         if !self.built() { return None; }
         if !allowed { return Some(json!({ "allowed": false })); }
@@ -613,16 +723,19 @@ impl Away {
         let i = self.inner();
         let address = if i.saved.name.is_empty() { &i.saved.address } else { &i.saved.name };
         let mut out = json!({ "allowed": true, "key": key, "open": left > 0, "left": left, "port": i.saved.port });
+        if i.always() { out["always"] = json!(true); }
         if let Some(pin) = pin { out["door"] = json!(pin); }
+        if let Some(next) = &i.next { out["door_next"] = json!(next.pin()); }
         if !address.is_empty() { out["address"] = json!(address); }
         Some(out)
     }
 }
 
+/// Open with nothing left: always.
 fn step(state: &'static str, reason: &'static str, left: u64) {
     #[cfg(test)]
     tests::STEPS.with_borrow_mut(|s| s.push((state, reason)));
-    crate::nxlog::event("away", "", json!({ "state": state, "reason": reason, "left": left }));
+    crate::nxlog::event("away", "", json!({ "state": state, "reason": reason, "left": left, "always": state == "open" && left == 0 }));
 }
 
 /// A new file that takes the place of the old one, so there is never half a file.

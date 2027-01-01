@@ -215,6 +215,7 @@ final class NXDiagnostics: @unchecked Sendable {
         if Self.validID(id) { fields["run"] = id.lowercased() }
         if let peer = t.facts.peerBuild { fields["peer_build"] = peer }
         if let maxWait = t.maxWaitMs { fields["max_wait_ms"] = maxWait }
+        if t.answerMs > 0 { fields["answer_ms"] = t.answerMs }
         write("transfer_timing", id: id, fields: fields)
     }
 
@@ -417,6 +418,8 @@ struct NXTransferTiming: Equatable {
     var thermalEnd: Int
     /// Build 83 (section 5, rule 4): longest wait without new confirmed bytes in milliseconds.
     var maxWaitMs: Int64? = nil
+    /// Build 86: how long the questions of this copy were open. It isn't part of the total.
+    var answerMs: Int64 = 0
     /// Build 76 (NX076-01): what the transfer did, collected while it ran.
     var facts: NXRunFacts.Facts = .init()
 

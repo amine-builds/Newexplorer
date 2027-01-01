@@ -49,7 +49,7 @@ const words=(b,...all)=>{ const t=text(b.innerHTML); for(const w of all) assert.
  // 2. Closed: 12 hours are chosen, 7 days can be. Open asks the engine for exactly that.
  {
   context.DV.devs=[phone()]; state(closed);
-  words(awTop,'Away is closed','Nobody gets in from outside.','Router help','12 hours|7 days','Open'); words(awHome,'Away is closed','Nobody gets in from outside.');
+  words(awTop,'Away is closed','Nobody gets in from outside.','Router help','12 hours|7 days|Always','Open'); words(awHome,'Away is closed','Nobody gets in from outside.');
   assert.ok(/data-h="12" aria-pressed="true"/.test(awTop.innerHTML)); await press(awTop,'hours',{h:'168'}); assert.ok(/data-h="168" aria-pressed="true"/.test(awTop.innerHTML));
   engine=()=>({...open,left:7*24*3600}); await press(awTop,'open'); assert.deepEqual(asked,[{action:'open',hours:168}]); words(awTop,'Away is open until ','Close now');
   await press(awHome,'close'); assert.deepEqual(asked.at(-1),{action:'close'});
@@ -68,6 +68,13 @@ const words=(b,...all)=>{ const t=text(b.innerHTML); for(const w of all) assert.
   context.DV.devs=[phone({away_key:false})]; state({...open,left:open.left-120}); words(awTop,'Nobody yet'); words(awHome,'No phone is set up to come in yet.'); context.DV.devs=[phone()];
   // An answer that comes a second later doesn't draw the card again. Another end does.
   state(open); const n=awTop.drawn, was=awTop.innerHTML; state({...open,left:open.left-1}); assert.equal(awTop.drawn,n); state({...open,left:open.left-3600}); assert.notEqual(awTop.innerHTML,was);
+ }
+ // 3b. Always: the third choice. Open without an end, on both pages, and the engine hears the word.
+ {
+  context.DV.devs=[phone()]; state(closed); await press(awTop,'hours',{h:'always'}); assert.ok(/data-h="always" aria-pressed="true"/.test(awTop.innerHTML) && /data-h="12" aria-pressed="false"/.test(awTop.innerHTML));
+  engine=()=>({...open,always:true,left:7*24*3600}); await press(awTop,'open'); assert.deepEqual(asked.at(-1),{action:'open',hours:'always'});
+  const t=words(awTop,'Away is open|','It stays open until you close it, also after a restart.','Close now'); assert.ok(!t.includes('Away is open until') && !t.includes('closes by itself')); assert.ok(!words(awHome,'Away is open|').includes('Away is open until'));
+  state(closed); await press(awTop,'hours',{h:'12'}); assert.ok(/data-h="12" aria-pressed="true"/.test(awTop.innerHTML)); context.DV.devs=[phone()];
  }
  // 4. The end in words: today, tomorrow, or with its date.
  {
@@ -142,5 +149,5 @@ const words=(b,...all)=>{ const t=text(b.innerHTML); for(const w of all) assert.
   // Two phones with one name are told apart, and a name can't become a part of the page.
   context.DV.devs=[phone(),phone({pairing_id:'p2'})]; state({...closed,ask}); words(awAsk,'Let My phone (ID AB34) in from outside?'); state(closed); state({...closed,ask:{...ask,name:'<img src=x>'}}); assert.ok(!awAsk.innerHTML.includes('<img'));
  }
- console.log('Away in the window: 11 of 11.');
+ console.log('Away in the window: 12 of 12.');
 })().catch(e=>{ console.error(e); process.exit(1); });

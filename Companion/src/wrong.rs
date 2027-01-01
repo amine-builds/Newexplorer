@@ -121,7 +121,7 @@ pub fn way_words(word: &str) -> &'static str {
     match word {
         "usb" | "cable" => "over the cable",
         "wifi" => "over Wi-Fi",
-        "away" => "from away",
+        "away" => "from outside",
         "smb" => "over SMB",
         "sftp" => "over SFTP",
         "webdav" => "over WebDAV",
@@ -480,20 +480,21 @@ fn sent_words(word: &str) -> &'static str {
 }
 
 fn route_words(word: &str) -> &str {
-    match word { "usb" => "the cable", "companion_wifi" => "Wi-Fi to the PC", "smb" => "SMB", "sftp" => "SFTP", w => w }
+    match word { "usb" => "the cable", "companion_wifi" => "Wi-Fi to the PC", "smb" => "SMB", "sftp" => "SFTP", "away" => "Away", w => w }
 }
 
 fn icon_words(word: &str) -> String {
     match word {
         "usb" => "the cable's sign".into(),
         "wifi" | "companion_wifi" => "the Wi-Fi sign".into(),
+        "away" => "the sign of Away".into(),
         "off" | "disconnected" => "the sign for no connection".into(),
         "none" | "" => "no sign".into(),
         w => format!("the sign {}", w.replace('_', " ")),
     }
 }
 
-/// With "Looks wrong": what the screen showed at the tap. The report can have been sent much later.
+/// What the screen showed at the tap. Since Build 86 every report has it. The report can have been sent much later.
 fn panes(input: &Input) -> Option<String> {
     let s = &input.phone?.summary;
     let t = |k: &str| s.get(k).and_then(Value::as_str);
@@ -762,6 +763,15 @@ mod tests {
         let (md, part) = report(json!({ "sent_for": "looks_wrong", "screen_missing": true, "screen_routes": ["192.168.1.20"], "screen_utc_ms": "Holiday" }), &[], &[]);
         assert!(md.contains("What the screen showed at the tap isn't known."), "{md}");
         assert!(!part.summary.contains_key("screen_routes") && !part.summary.contains_key("screen_utc_ms"));
+    }
+
+    /// Every report of Build 86 has the screen, without a question before it.
+    #[test]
+    fn b86_the_screen_stands_in_every_report_also_from_outside() {
+        let (md, _) = report(json!({ "screen_utc_ms": BASE, "screen_routes": ["away"], "pane_a_place": "pc", "pane_a_way": "away", "pane_a_icon": "away", "running_copies": 1 }), &[], &[]);
+        assert!(!md.contains("Sent because"), "{md}");
+        assert!(md.contains(&format!("The screen at the tap, {}:\n\n- **Upper pane:** on the PC, from outside, with the sign of Away.", date_time(BASE, 60))), "{md}");
+        assert!(md.contains("- **Connected then:** Away.\n- **Copies running:** 1."), "{md}");
     }
 
     /// The 20 errors on purpose, with the rows that both apps write for them (`Tests/errors85.json`). The app's tests make the same

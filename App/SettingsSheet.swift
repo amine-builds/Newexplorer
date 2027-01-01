@@ -111,18 +111,6 @@ struct SettingsView: View {
     @AppStorage(Motion.key) private var motion = Motion.standard
     @State private var choosingBackground = false
     @State private var clearing = false
-    @State private var reportFile: SharedFile?
-
-    /// Build 80 (NX080-05): "Share…" when no PC is in reach: the diagnostics report, as the share button makes it.
-    private func shareReport() {
-        Task {
-            do { reportFile = SharedFile(url: try await makeReport()) }
-            catch {
-                NXProblem.note(error, doing: .exportLog, at: .iphone)
-                logs.notice = "Could not make the diagnostics report. Check storage and try again."
-            }
-        }
-    }
 
     static var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "" }
     /// The version with the first 7 characters of the commit the app was built from, for the row in Settings only.
@@ -183,7 +171,7 @@ struct SettingsView: View {
                     }
                     .accessibilityIdentifier("logs-screen")
                     // Build 80 (NX080-05): above the share button.
-                    SendReportButton(sender: NXReportSender.shared, place: .settings) { shareReport() }
+                    SendReportButton(sender: NXReportSender.shared, place: .settings)
                         .accessibilityIdentifier("send-report")
                     DiagnosticsReportButton(makeReport: makeReport, model: logs)
                         .accessibilityIdentifier("export-diagnostics")
@@ -196,7 +184,6 @@ struct SettingsView: View {
             }
             .greyWhileOff()
             .modifier(SendReportNotice(sender: NXReportSender.shared) { $0 == .settings })
-            .sheet(item: $reportFile) { ActivityView(items: [$0.url]) }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -255,21 +242,12 @@ struct NXLogsView: View {
     @State private var confirmResults = false
     @State private var confirmRecords = false
     @State private var scrollCapture = ScrollSample.shared.armed
-    @State private var reportFile: SharedFile?
 
     var body: some View {
         Form {
             Section {
                 // Build 80 (NX080-05): above the share button.
-                SendReportButton(sender: NXReportSender.shared, place: .logs) {
-                    Task {
-                        do { reportFile = SharedFile(url: try await makeReport()) }
-                        catch {
-                            NXProblem.note(error, doing: .exportLog, at: .iphone)
-                            model.notice = "Could not make the diagnostics report. Check storage and try again."
-                        }
-                    }
-                }
+                SendReportButton(sender: NXReportSender.shared, place: .logs)
                     .accessibilityIdentifier("logs-send-report")
                 DiagnosticsReportButton(makeReport: makeReport, model: model)
                     .accessibilityIdentifier("testing-share-diagnostics")
@@ -323,7 +301,6 @@ struct NXLogsView: View {
         }
         .greyWhileOff()
         .modifier(SendReportNotice(sender: NXReportSender.shared) { $0 == .logs })
-        .sheet(item: $reportFile) { ActivityView(items: [$0.url]) }
         .navigationTitle("Logs")
         .navigationBarTitleDisplayMode(.inline)
         .task { await model.refresh() }

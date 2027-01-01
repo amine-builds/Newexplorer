@@ -6,6 +6,8 @@ import Foundation
 enum Away {
     /// The switch for all of it in the app. False: the page of a PC says "Comes with Build 86", no copy asks, and nothing is tried from outside.
     static let isBuilt = true
+    /// Open without an end.
+    static let always = Date.distantFuture
 
     /// "today, 18:40", "tomorrow, 06:40", "6 Jan, 18:40", with the clock and the order that the iPhone uses.
     static func time(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
@@ -27,6 +29,7 @@ struct PCAway: Codable, Equatable, Sendable {
     /// The PC lets this iPhone in from outside.
     var allowed: Bool
     /// Open until then, by this iPhone's clock. Nil: closed. The PC says how many seconds are left, so two clocks that differ do no harm.
+    /// `Away.always`: until somebody closes it at the PC.
     var until: Date?
     var address: String?
     var port: Int?
@@ -39,6 +42,8 @@ struct PCAway: Codable, Equatable, Sendable {
     var key: Bool?
     /// The door's own certificate: SHA-256, 64 upper-case hex digits. The iPhone gives its key to no other door.
     var door: String?
+    /// The one that the door takes later, while Away is always open. Until then `door` is right.
+    var doorNext: String?
 
     /// The field `away` of the PC's answer. Nil: a Companion that has no Away. What doesn't fit is left out.
     init?(_ field: Any?, now: Date = Date()) {
@@ -46,10 +51,14 @@ struct PCAway: Codable, Equatable, Sendable {
         self.allowed = allowed
         heard = now
         guard allowed else { return }
-        if o["open"] as? Bool == true, let left = Self.number(o["left"], 1...7 * 24 * 3600) { until = now.addingTimeInterval(TimeInterval(left)) }
+        if o["open"] as? Bool == true {
+            if o["always"] as? Bool == true { until = Away.always }
+            else if let left = Self.number(o["left"], 1...7 * 24 * 3600) { until = now.addingTimeInterval(TimeInterval(left)) }
+        }
         port = Self.number(o["port"], 1024...65535)
         key = o["key"] as? Bool
         door = CompanionPeer.normalized(o["door"] as? String)
+        doorNext = CompanionPeer.normalized(o["door_next"] as? String)
         if let text = o["address"] as? String, (1...253).contains(text.utf8.count),
            text.utf8.allSatisfy({ (48...57).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 46 }) { address = text }
     }
@@ -64,7 +73,7 @@ struct PCAway: Codable, Equatable, Sendable {
 
     /// The same as `old`, only heard again: it isn't written down each time.
     func isOldNews(after old: PCAway?) -> Bool {
-        guard let old, allowed == old.allowed, address == old.address, port == old.port, key == old.key, door == old.door,
+        guard let old, allowed == old.allowed, address == old.address, port == old.port, key == old.key, door == old.door, doorNext == old.doorNext,
               old.unanswered == nil, old.turnedAway == nil, heard.timeIntervalSince(old.heard) < 60 else { return false }
         switch (until, old.until) {
         case (nil, nil): return true
@@ -96,7 +105,7 @@ enum AwayRow: Equatable {
         case .older: return "Update NewExplorer Companion on this PC"
         case .notSetUp: return atHome ? "Reach this PC from outside" : "Not set up. You need to be at home."
         case .closed: return "You open it on the PC"
-        case let .open(until), let .inUse(until): return "Until " + Away.time(until, now: now)
+        case let .open(until), let .inUse(until): return until == Away.always ? "Until you close it on the PC" : "Until " + Away.time(until, now: now)
         case .unanswered: return "The PC may be off or asleep, or Away is closed"
         }
     }
@@ -111,6 +120,9 @@ enum AwayRow: Equatable {
         case .unanswered: return "Didn’t answer"
         }
     }
+
+    /// A tap on the word opens the PC.
+    var opens: Bool { if case .open = self { return true } else { return false } }
 
     var isGreen: Bool {
         switch self {
@@ -200,7 +212,7 @@ final class AwayChoice: @unchecked Sendable {
 enum AwayWords {
     /// The PC says the same (`ONLY_COPIES` in server.rs).
     static let onlyLooks = "From outside, NewExplorer only looks and copies. At home it can do this too."
-    static let noAnswer = "Your PC doesn’t answer. It may be off, asleep, Away is closed, or your internet address at home has changed."
+    static let noAnswer = "Your PC doesn’t answer over Away. It may be off, asleep, Away is closed, or your internet address at home has changed."
     static let notLetIn = "This PC doesn’t let this iPhone in any more. Set up Away again at home."
     static let isOff = "This PC can’t be opened from outside now. Look at its page in My devices."
     static let locked = "Face ID or the code of this iPhone is needed to open this PC from outside. Open it again on its page in My devices."
@@ -208,8 +220,12 @@ enum AwayWords {
     static let noAddress = "The PC hasn’t said where it can be reached from outside. Type its address in NewExplorer on the PC, under Away, and connect once at home."
 
     static let open = "Open it away from home", again = "Try again away from home", connecting = "Connecting away from home…", seconds = "This can take some seconds."
+    /// A pane, when the last folder was one of a PC and this iPhone isn't on Wi-Fi. `opens`: the button for the way from outside is under it.
+    static func notHere(_ pc: String, opens: Bool) -> String {
+        "\(pc) isn’t here. This iPhone isn’t on Wi-Fi." + (opens ? "" : " At home, choose it again from the location menu.")
+    }
     static let mayBeOpen = "Nothing answers at home. As far as this iPhone knows, Away is closed. If you have opened it on the PC since, you can try."
-    static func nothingAtHome(until: Date, now: Date = Date()) -> String { "Nothing answers at home. Away is open until \(Away.time(until, now: now))." }
+    static func nothingAtHome(until: Date, now: Date = Date()) -> String { "Nothing answers at home. Away is open\(until == Away.always ? "" : " until " + Away.time(until, now: now))." }
 
     static let setUp = "Set up", waiting = "Waiting for the PC…", chooseAllow = "Choose Allow in NewExplorer on the PC."
     static let saidYes = "The PC said yes. Waiting until it’s done…"

@@ -5,27 +5,12 @@ import SwiftUI
 /// usually one that Google Drive syncs, so that any AI model that can read the Drive can read it. The iPhone sends its
 /// summary and records to the PC, and the PC adds its own; neither app signs in to Google or holds a key.
 /// The body holds only what the diagnostics report already allows: numbers, fixed words, versions and the hardware model,
-/// and the iPhone's own event records. Nothing is sent without a tap: either "Send report to PC" now, or "Send when the
-/// PC connects", which only keeps a dated mark.
+/// and the iPhone's own event records. Nothing is sent without a tap. Build 86: one tap sends it, without a question. When the
+/// PC isn't at hand, or the iPhone is outside, a dated mark is kept, and the report goes at home by itself.
 
-// MARK: - What it is about
+// MARK: - What the screen shows
 
-/// Build 85: the one question before a report is sent, because what is only slow, stuck or looks wrong gives no message.
-enum NXReportAbout: String, CaseIterable, Identifiable {
-    case error, slow, stuck, looksWrong = "looks_wrong", nothing = "just_send"
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .error: return "Error"
-        case .slow: return "Slow"
-        case .stuck: return "Stuck"
-        case .looksWrong: return "Looks wrong"
-        case .nothing: return "Just send"
-        }
-    }
-}
-
-/// What one pane shows, for "Looks wrong": the kind of place, the way to it and its sign. Never which folder or which PC.
+/// What one pane shows: the kind of place, the way to it and its sign. Never which folder or which PC.
 struct NXPaneFacts {
     let place: NXPlace
     let icon: String
@@ -45,8 +30,8 @@ struct NXPaneFacts {
     }
 }
 
-/// What the screen showed at the tap on "Looks wrong", with its time. The report can go much later, and the screen shows something else
-/// then. Fixed words and numbers only, so it can be kept until then.
+/// What the screen showed at the tap, with its time. Build 86: it is in every report. The report can go much later, and the screen shows
+/// something else then. Fixed words and numbers only, so it can be kept until then.
 struct NXReportScreen: Codable, Equatable {
     struct Shown: Codable, Equatable {
         let place: String
@@ -95,7 +80,7 @@ extension NXDiagnosticsReport {
     /// The summary on the first line of a report body, field by field from `NXDeviceFacts`, `NXConnectionFacts` and the
     /// Advanced switch. The PC rebuilds it with the same list and drops anything else.
     static func reportSummary(device: NXDeviceFacts, connections: NXConnectionFacts, advanced: Bool, savedSettings: Int,
-                              crashReports: Int, about: NXReportAbout? = nil, screen: NXReportScreen? = nil,
+                              crashReports: Int, screen: NXReportScreen? = nil,
                               now: Date = Date(), offsetSeconds: Int = TimeZone.current.secondsFromGMT()) -> [String: Any] {
         var summary: [String: Any] = [
             "kind": "nx_report_summary", "schema": 80, "created_utc_ms": Int64(now.timeIntervalSince1970 * 1000),
@@ -111,9 +96,8 @@ extension NXDiagnosticsReport {
             "utc_offset_min": offsetSeconds / 60,
         ]
         if let away = connections.away { summary["away"] = away }
-        if let about, about != .nothing { summary["sent_for"] = about.rawValue }
         // Without the screen of the tap the report says so. It never takes the one of another moment.
-        if about == .looksWrong { summary.merge(screen?.fields ?? ["screen_missing": true]) { kept, _ in kept } }
+        summary.merge(screen?.fields ?? ["screen_missing": true]) { kept, _ in kept }
         return summary
     }
 
@@ -158,17 +142,23 @@ extension NXDiagnosticsReport {
 final class NXReportSource: @unchecked Sendable {
     static let shared = NXReportSource()
     private let lock = NSLock()
-    private var maker: (@MainActor (NXReportAbout?, NXReportScreen?) async -> Data)?
+    private var maker: (@MainActor (NXReportScreen?) async -> Data)?
+    private var screen: (@MainActor () -> NXReportScreen?)?
 
-    func set(_ make: @escaping @MainActor (NXReportAbout?, NXReportScreen?) async -> Data) {
-        lock.withLock { maker = make }
+    func set(screen: @escaping @MainActor () -> NXReportScreen?, _ make: @escaping @MainActor (NXReportScreen?) async -> Data) {
+        lock.withLock { (maker, self.screen) = (make, screen) }
     }
 
-    /// `about`: nil when the PC asks for it.
-    func body(about: NXReportAbout? = nil, screen: NXReportScreen? = nil) async -> Data? {
+    /// `shown`: what the screen showed at the tap. Nil: an older NewExplorer has kept this report without it.
+    func body(_ shown: NXReportScreen?) async -> Data? {
         guard let make = lock.withLock({ maker }) else { return nil }
-        return await make(about, screen)
+        return await make(shown)
     }
+
+    /// The PC asks for it: with the screen of now.
+    func body() async -> Data? { await body(await screenNow()) }
+
+    @MainActor func screenNow() -> NXReportScreen? { lock.withLock { screen }?() }
 }
 
 // MARK: - The PC's answer
@@ -206,23 +196,17 @@ enum NXSendReport {
         }
     }
 
-    // MARK: "Send when the PC connects"
+    // MARK: A report that waits
 
     static let markKey = "reportWhenConnected.v1"
     /// A mark older than this is removed without sending.
     static let markLife: TimeInterval = 7 * 24 * 3600
 
-    private static let markAboutKey = "reportWhenConnected.about", markScreenKey = "reportWhenConnected.screen"
+    private static let markScreenKey = "reportWhenConnected.screen"
 
-    static func setMark(_ defaults: UserDefaults = .standard, about: NXReportAbout = .nothing, screen: NXReportScreen? = nil, now: Date = Date()) {
+    static func setMark(_ defaults: UserDefaults = .standard, screen: NXReportScreen? = nil, now: Date = Date()) {
         defaults.set(now.timeIntervalSince1970, forKey: markKey)
-        defaults.set(about.rawValue, forKey: markAboutKey)
         defaults.set(screen.flatMap { try? JSONEncoder().encode($0) }, forKey: markScreenKey)
-    }
-
-    /// Build 85: what the waiting report is about.
-    static func markAbout(_ defaults: UserDefaults = .standard) -> NXReportAbout {
-        defaults.string(forKey: markAboutKey).flatMap(NXReportAbout.init) ?? .nothing
     }
 
     /// What the screen showed when the waiting report was asked for.
@@ -232,7 +216,8 @@ enum NXSendReport {
 
     static func clearMark(_ defaults: UserDefaults = .standard) {
         defaults.removeObject(forKey: markKey)
-        defaults.removeObject(forKey: markAboutKey)
+        // What Build 85 has asked for it.
+        defaults.removeObject(forKey: "reportWhenConnected.about")
         defaults.removeObject(forKey: markScreenKey)
     }
 
@@ -274,6 +259,19 @@ struct NXReportTarget {
                   send: { try await session.sendDiagnosticsReport($0) },
                   close: { if made { session.disconnect() } })
     }
+
+    /// Build 86: the open panes that a report may go through, the cable first. Never over Away: from outside the PC takes no report. And only
+    /// to a PC that is trusted on both sides and not disconnected.
+    @MainActor
+    static func panes<S>(_ open: [S], way: (S) -> CompanionLink, pc: (S) -> String?, trust: TrustedPCs) -> [S] {
+        let may = open.filter { way($0) != .away && mayGo(to: pc($0), trust) }
+        return may.filter { way($0) == .usb } + may.filter { way($0) != .usb }
+    }
+    @MainActor
+    static func mayGo(to pc: String?, _ trust: TrustedPCs) -> Bool {
+        guard let r = CompanionPeer.normalized(pc).flatMap({ trust.records[$0] }) else { return false }
+        return r.state == .trusted && !r.disconnected && !r.pcPaused
+    }
 }
 
 /// Sends the report and says what happened. The app gives it how to find the paired PC (the way
@@ -288,23 +286,20 @@ final class NXReportSender: ObservableObject {
 
     @Published private(set) var sending = false
     @Published var notice: String?
-    /// No PC in reach: offer "Send when the PC connects" or "Share…".
-    @Published var offerLater = false
     @Published private(set) var place: Place = .menu
-    /// Build 85: "What is it about?" is asked at the button that was tapped.
-    @Published var asking = false
-    private var about = NXReportAbout.nothing
-    /// With "Looks wrong": the screen at the tap.
+    /// The screen at the tap.
     private var shown: NXReportScreen?
     /// One line of status while a mark waits.
     @Published private(set) var waiting = false
 
-    /// `true`: a new session only, the cable first, then the Wi-Fi link (R1-06).
+    /// A PC of this iPhone that is at hand now, at home. `true`: a new session only, the cable first, then the Wi-Fi link (R1-06).
     private var findPC: (@MainActor (Bool) async -> NXReportTarget?)?
     /// How the report's body is made; the app's by default, replaced in tests.
-    var makeBody: @MainActor (NXReportAbout, NXReportScreen?) async -> Data? = { await NXReportSource.shared.body(about: $0, screen: $1) }
-    /// What the screen shows now; set by the app.
-    var screen: @MainActor () -> NXReportScreen? = { nil }
+    var makeBody: @MainActor (NXReportScreen?) async -> Data? = { await NXReportSource.shared.body($0) }
+    /// What the screen shows now.
+    var screen: @MainActor () -> NXReportScreen? = { NXReportSource.shared.screenNow() }
+    /// Without one a report that is kept would never go.
+    var hasTrustedPC: @MainActor () -> Bool = { TrustedPCs.shared.records.values.contains { $0.state == .trusted } }
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
@@ -316,33 +311,27 @@ final class NXReportSender: ObservableObject {
         self.findPC = findPC
     }
 
-    var statusLine: String? {
-        waiting ? "The report will be sent when the PC connects." : nil
-    }
+    nonisolated static let kept = "The report is kept. It goes to your PC by itself when this iPhone is at home."
+    nonisolated static let nobody = "No PC is trusted yet. Pair yours in My devices first, then send the report."
 
-    /// "Send report to PC": first the question what it is about.
-    func ask(from place: Place) {
-        guard !sending else { return }
-        self.place = place
-        asking = true
-    }
+    var statusLine: String? { waiting ? "A report goes to your PC by itself when this iPhone is at home." : nil }
 
-    /// An answer to that question.
-    func send(from place: Place, about: NXReportAbout = .nothing) {
+    /// "Send report to PC": this tap sends it.
+    func send(from place: Place) {
         guard !sending else { return }
         // Build 80 (R1-06): set before the task starts, so a second tap right after can't start another.
         sending = true
         self.place = place
-        self.about = about
-        shown = about == .looksWrong ? screen() : nil
+        shown = screen()
         Task { await run(marked: false) }
     }
 
-    /// "Send when the PC connects": a dated mark, and with "Looks wrong" what the screen showed.
-    func sendLater() {
-        NXSendReport.setMark(defaults, about: about, screen: shown)
+    /// The PC isn't at hand: a dated mark, and what the screen showed.
+    private func keep() {
+        guard hasTrustedPC() else { notice = Self.nobody; return }
+        NXSendReport.setMark(defaults, screen: shown)
         waiting = true
-        notice = "The report will be sent once when the PC connects."
+        notice = Self.kept
     }
 
     /// The cable or Wi-Fi link to the PC is ready and the app is in front: a waiting mark sends once.
@@ -351,7 +340,6 @@ final class NXReportSender: ObservableObject {
         guard NXSendReport.markWaits(defaults) else { waiting = false; return }
         sending = true
         place = .menu
-        about = NXSendReport.markAbout(defaults)
         shown = NXSendReport.markScreen(defaults)
         Task { await run(marked: true) }
     }
@@ -361,7 +349,7 @@ final class NXReportSender: ObservableObject {
         sending = true
         defer { sending = false }
         guard let found = await findPC?(false) else {
-            if !marked { offerLater = true }
+            if !marked { keep() }
             return
         }
         defer { found.close() }
@@ -369,7 +357,7 @@ final class NXReportSender: ObservableObject {
             if !marked { notice = NXSendReport.Outcome.olderCompanion.text }
             return
         }
-        guard let body = await makeBody(about, shown) else { return }
+        guard let body = await makeBody(shown) else { return }
         let outcome: NXSendReport.Outcome
         do {
             outcome = try await found.send(body)
@@ -384,16 +372,20 @@ final class NXReportSender: ObservableObject {
             }
         }
         NXDiagnostics.shared.event("report_sent", item: marked ? 1 : 0, code: outcome == .sent ? 1 : 0)
+        // No answer: the PC isn't there any more, so the report waits for it.
+        if outcome == .failed(0) {
+            if !marked { keep() }
+            return
+        }
         if case let .failed(status) = outcome {
-            NXProblem.note(ExplorerError(outcome.text, status: status == 0 ? nil : status, why: status == 0 ? .noAnswer : nil),
-                           doing: .sendReport, at: .pc(nil))
+            NXProblem.note(ExplorerError(outcome.text, status: status), doing: .sendReport, at: .pc(nil))
         }
         if outcome == .sent, marked || NXSendReport.markWaits(defaults) {
             NXSendReport.clearMark(defaults)
             waiting = false
         }
         // A waiting mark that didn't go through stays until it does, or until 7 days have passed.
-        if !marked || outcome == .sent { notice = outcome == .failed(0) ? "The report couldn't reach the PC. You can share it instead." : outcome.text }
+        if !marked || outcome == .sent { notice = outcome.text }
     }
 }
 
@@ -401,11 +393,10 @@ final class NXReportSender: ObservableObject {
 struct SendReportButton: View {
     @ObservedObject var sender: NXReportSender
     let place: NXReportSender.Place
-    let share: @MainActor () -> Void
 
     var body: some View {
         Button {
-            sender.ask(from: place)
+            sender.send(from: place)
         } label: {
             HStack {
                 Label("Send report to PC", systemImage: "paperplane")
@@ -416,7 +407,6 @@ struct SendReportButton: View {
             }
         }
         .disabled(sender.sending)
-        .modifier(SendReportQuestion(sender: sender, place: place, share: share))
         if let line = sender.statusLine {
             Text(line).font(.footnote).foregroundStyle(.secondary)
         }
@@ -435,40 +425,6 @@ struct SendReportNotice: ViewModifier {
                                                        set: { if !$0 { sender.notice = nil } })) {
                 Button("OK", role: .cancel) {}
             } message: { Text(sender.notice ?? "") }
-            .questionWords()
-    }
-}
-
-/// Build 85: "What is it about?", then the choice when no PC is in reach. Build 81: at the button or the menu that was tapped, because since iOS 26 a
-/// question points to the view it belongs to.
-struct SendReportQuestion: ViewModifier {
-    @ObservedObject var sender: NXReportSender
-    let place: NXReportSender.Place
-    /// "Share…": the diagnostics report through the share sheet, as it is today.
-    let share: @MainActor () -> Void
-
-    func body(content: Content) -> some View {
-        content
-            .accentOnEveryPage()
-            .confirmationDialog("What is the report about?", isPresented: Binding(get: { sender.asking && sender.place == place },
-                                                                                 set: { if !$0 { sender.asking = false } }),
-                                titleVisibility: .visible) {
-                ForEach(NXReportAbout.allCases) { about in
-                    Button(about.title) { sender.asking = false; sender.send(from: place, about: about) }
-                }
-                Button("Cancel", role: .cancel) { sender.asking = false }
-            } message: {
-                Text("Errors, slow steps and crashes are in the report either way. No names and no addresses.")
-            }
-            .confirmationDialog("No PC in reach", isPresented: Binding(get: { sender.offerLater && sender.place == place },
-                                                                     set: { if !$0 { sender.offerLater = false } }),
-                                titleVisibility: .visible) {
-                Button("Send when the PC connects") { sender.offerLater = false; sender.sendLater() }
-                Button("Share…") { sender.offerLater = false; share() }
-                Button("Cancel", role: .cancel) { sender.offerLater = false }
-            } message: {
-                Text("Connect the PC by cable or Wi-Fi with NewExplorer Companion open, or share the report another way.")
-            }
             .questionWords()
     }
 }

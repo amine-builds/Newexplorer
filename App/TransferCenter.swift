@@ -331,6 +331,8 @@ final class TransferCenter: ObservableObject {
     private var promptStartedAt: TimeInterval?
     /// Questions and a paused batch, from when to when. They count for no speed.
     private var pauses: [ClosedRange<TimeInterval>] = []
+    /// Build 86: of these the ones in which a question of this copy was open.
+    private var answerTime: TimeInterval = 0
     private var pausedDuration: TimeInterval { pauses.reduce(0) { $0 + $1.upperBound - $1.lowerBound } }
 
     /// Build 79 (NX079-06): a batch can stand still between two items, never in the middle of one: the item before is
@@ -436,6 +438,7 @@ final class TransferCenter: ObservableObject {
         baselineMemo = ReplaceBaselineMemo()
         promptStartedAt = nil
         pauses = []
+        answerTime = 0
         batchPause = .none
         meter = TransferMeter()
         meter.away = AwayChoice(began: WiFiStatus.shared.network)
@@ -647,7 +650,7 @@ final class TransferCenter: ObservableObject {
                 transport: route.transport, prepMs: parts.prep, xferMs: parts.xfer, finalMs: parts.final,
                 totalMs: parts.total, bytes: report.bytes, waits: marks.waits, thermalStart: thermalStart,
                 thermalEnd: ProcessInfo.processInfo.thermalState.rawValue,
-                maxWaitMs: endSnap.maxWaitMs,
+                maxWaitMs: endSnap.maxWaitMs, answerMs: Int64((answerTime * 1000).rounded()),
                 facts: runFacts), id: operation)
             companionProgress = nil
             AwayLock.shared.uses(self, false)
@@ -767,6 +770,12 @@ final class TransferCenter: ObservableObject {
         }
         pendingBaseline = nil
         pendingList = nil
+        // Build 86: without this record the time of the answer looks like a slow start of the copy.
+        if answer != nil, let since = promptStartedAt {
+            let time = max(ProcessInfo.processInfo.systemUptime - since, 0)
+            answerTime += time
+            NXDiagnostics.shared.event("question_answered", id: diagnosticID, bytes: meter.bytes, total: total ?? -1, item: position + 1, elapsed: time)
+        }
         endPromptPause()
         meter.pauseWaitClock()
         prompt = nil

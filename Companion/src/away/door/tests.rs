@@ -961,6 +961,36 @@ fn b86_the_doors_certificate_changes_only_while_it_is_closed() {
     for no in ["", "04", &"05".repeat(65), &format!("04{}", "g".repeat(128)), &"04".repeat(66)] { assert_eq!(super::super::keys::clean_public_key(no), None, "{no}"); }
 }
 
+/// Always open: near its end the real door takes its next certificate at the same port. The iPhone's own key goes on, and it finds the door by
+/// the certificate that the PC told it at home.
+#[test]
+fn b86_always_open_the_real_door_changes_its_certificate() {
+    let mut h = Home::new("next");
+    h.port = free_port();
+    h.away.set_port(h.port as u64).unwrap();
+    h.away.open_always().unwrap();
+    let (grant, id) = h.let_in(A);
+    let (first, end) = (h.pin(), h.away.own().unwrap().until);
+    let on = |date: u64| {
+        h.pc.pass(date - h.away.date());
+        let opening = h.away.inner().opening;
+        h.away.look(opening);
+    };
+    on(end - 99 * 24 * 3600);
+    let told = h.away.for_phone(true, true).unwrap();
+    let next = told["door_next"].as_str().unwrap().to_string();
+    assert_eq!(told["door"], json!(first));
+    let mut inside = h.visit(&id).unwrap();
+    assert_eq!(ask(&mut inside, "GET", "/a.txt", &grant, &[], b"").unwrap().0, 200);
+    on(end - 24 * 3600);
+    until("another certificate", || h.pin() == next);
+    assert!(dies(&mut inside) < SOON, "who was in comes again");
+    let with = |pin: &str| h.dial(client(pin, NEW, Some(&id))).and_then(|mut line| ask(&mut line, "GET", "/a.txt", &grant, &[], b"")).map(|a| a.0);
+    until("the next one answers", || with(&next).is_ok_and(|code| code == 200));
+    assert!(with(&first).is_err(), "the old one is gone");
+    assert_eq!(h.away.window()["always"], json!(true));
+}
+
 /// The port is taken by another program: nothing opens, and the reason is said.
 #[test]
 fn b86_a_port_that_is_taken_stays_closed() {

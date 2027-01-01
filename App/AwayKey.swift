@@ -83,6 +83,8 @@ final class AwayDoors: @unchecked Sendable {
         var port: Int?
         /// The door's own certificate, 64 upper-case hex digits.
         var pin: String?
+        /// The one that it takes later (`PCAway.doorNext`).
+        var nextPin: String?
         /// The last try from outside went wrong, and the PC hasn't answered since.
         var isSilent = false
     }

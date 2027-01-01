@@ -10,12 +10,16 @@ The published version is [2.0.81](https://github.com/amine-builds/Newexplorer/re
 
 Development build. Paired device testing is pending. Both the iPhone app and the Windows Companion have changes.
 
-- **Away** is new: it opens the files of your PC when you aren't at home. You open it on the PC for 12 hours or 7 days, and it closes by itself. **Close now** ends it at once.
+- **Away** is new: it opens the files of your PC when you aren't at home. You open it on the PC for 12 hours, for 7 days or always. With a time it closes by itself. With **Always** it stays open until you close it, also after a restart. **Close now** ends it at once.
 - Each iPhone needs its own key. **Set up** on the page of the PC makes it, at home, and the PC asks you before it lets the iPhone in. Face ID is asked before a PC is opened from outside.
 - From outside, the app looks and copies. It doesn't delete, move, rename or replace anything on the PC.
 - Away needs one rule in your router, and a line that lets calls in from outside. The Companion shows how, and says when the address of your line is one that many homes share.
 - A copy that began at home and lost the PC asks once whether it may go on from outside.
 - Addresses with **http://** work only in your home network. For a server in the internet the app asks for **https://**, before anything is sent.
+- **Send report to PC** sends with one tap. Away from home the app keeps the report and sends it by itself when the iPhone is at home again.
+- Without Wi-Fi the app says at once that your PC isn't here, and offers **Open it away from home**.
+- **Connect** on the page of a PC finds the best way by itself: the cable, then your Wi-Fi at home, then Away with Face ID.
+- In the Companion, hold and drag over files to select them, from everywhere in a row. Drag a file by its icon or its name. At the edge the list scrolls.
 
 ### 2.0.85 (build 85)
 

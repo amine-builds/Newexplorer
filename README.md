@@ -339,7 +339,7 @@ For a full Windows update, run the matching installer over the installed version
 
 ### Diagnostic reports and logs
 
-- On the iPhone, the **☰** menu at the top right has **Send report to PC** and **Share diagnostics report…**. Open **Settings → Logs** from there to inspect recent transfers, send a combined report to the PC, share a local diagnostics report, clear the displayed list, or delete saved diagnostic records.
+- On the iPhone, the **☰** menu at the top right has **Send report to PC** and **Share diagnostics report…**. One tap sends the report. When your PC isn't there, or you aren't at home, the app keeps it and sends it by itself when the iPhone is at home. Open **Settings → Logs** from there to inspect recent transfers, send a combined report to the PC, share a local diagnostics report, clear the displayed list, or delete saved diagnostic records.
 - On the PC, choose **Report folder** and **Send report** under **Settings → About** in Companion. The first page of the report summarizes the latest troubled or newest transfer using sanitized numbers and never includes file names, folder paths, IP addresses, or credentials.
 - Copies between two folders on the same PC stay directly on the PC (**On the PC**), and copies or moves from Companion to the iPhone verify the file's SHA-256 checksum against the original before publishing.
 

@@ -333,6 +333,7 @@ pub fn schedule_restart(target: SelfUpdateTarget) {
         if start_after_deletions(&crate::window_delete::DELETIONS, crate::window_delete::REST, || spawn_new_companion(&target)).is_ok() {
             crate::windows_tray::request_exit();
             thread::sleep(Duration::from_secs(4));
+            crate::ending::says(crate::ending::Why::Update);
             std::process::exit(0);
         }
     });

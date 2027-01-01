@@ -15,7 +15,7 @@ use crate::phone_tunnel::PhoneTunnels;
 /// A question waits this long for an answer in the window.
 const WAITS: u64 = 10 * 60 * 1000;
 const DAY: u64 = 24 * 3600;
-/// How long the door's own certificate holds at most, and how long before its end a new one is made, always while Away is closed.
+/// How long the door's own certificate holds at most, and how long before its end a new one is made.
 const DOOR_HOLDS: u64 = 800 * DAY;
 const DOOR_NEW_BEFORE: u64 = 100 * DAY;
 

@@ -2086,6 +2086,7 @@ fn away_route(v: &serde_json::Value, away: &crate::away::SharedAway, phones: &cr
     let text = |k: &str| v[k].as_str().unwrap_or("");
     if !away.built() { return Reply::err(409, AwayError::NotBuilt.message()); }
     let done = match text("action") {
+        "open" if v["hours"] == "always" => away.open_always(),
         "open" => away.open(v["hours"].as_u64().unwrap_or(0)),
         "close" => away.close(),
         "port" => away.set_port(v["port"].as_u64().unwrap_or(0)),
@@ -6988,6 +6989,10 @@ mod tests {
         assert_eq!((code, &now["built"], &now["open"]), (200, &serde_json::json!(true), &serde_json::json!(true)));
         assert!((604_790..=604_800).contains(&now["left"].as_u64().unwrap()));
         assert_eq!(go(&away, serde_json::json!({ "action": "port", "port": 23456 })).2, AwayError::IsOpen.message());
+        assert_eq!(now["always"], serde_json::json!(false));
+        go(&away, serde_json::json!({ "action": "close" }));
+        let (code, now, _) = go(&away, serde_json::json!({ "action": "open", "hours": "always" }));
+        assert_eq!((code, &now["open"], &now["always"]), (200, &serde_json::json!(true), &serde_json::json!(true)));
         let (_, now, _) = go(&away, serde_json::json!({ "action": "close" }));
         assert_eq!((&now["open"], &now["left"]), (&serde_json::json!(false), &serde_json::json!(0)));
         assert_eq!(go(&away, serde_json::json!({ "action": "address", "address": "100.64.1.1" })).2, AwayError::Shared.message());

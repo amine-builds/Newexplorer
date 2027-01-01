@@ -951,7 +951,7 @@ function rowHTML(it, i) {
   let ic = typeIcon(it.name, it.dir, 36);
   if (it.path && thumbable(it)) ic = `<span class="rthumb ph${ext(it.name) === "pdf" ? " tpdf" : ""}" data-i="${i}">${ic}</span>`;
   const st = i < 30 ? `animation-delay: ${(i * 0.025).toFixed(3)}s` : "animation: none";
-  return `<div class="row" draggable="true" data-i="${i}" style="${st}"><div style="width: 36px; display: flex; justify-content: center; flex-shrink: 0">${ic}</div><div style="min-width: 0; flex-grow: 1"><div style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500">${esc(it.name)}</div><div class="meta">${esc(metaOf(it))}</div></div>${rowCols(it)}</div>`;
+  return `<div class="row" draggable="true" data-i="${i}" style="${st}"><div style="width: 36px; display: flex; justify-content: center; flex-shrink: 0">${ic}</div><div style="min-width: 0; flex-grow: 1"><div class="nm" style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500">${esc(it.name)}</div><div class="meta">${esc(metaOf(it))}</div></div>${rowCols(it)}</div>`;
 }
 // Build 70: the columns that Compact shows in place of the second line (hidden in Normal).
 const RHEAD = `<div class="rhead" aria-hidden="true"><span>Name</span><span class="rc rdate">Date modified</span><span class="rc rtype">Type</span><span class="rc rsize">Size</span></div>`;
@@ -2798,6 +2798,7 @@ function awClock(ms, now = new Date()) {
 }
 /* The engine says how long, and each answer takes a moment. So the time that is shown moves only when it is another one. */
 function awUntil(s) { const at = Date.now() + s.left * 1000; if (Math.abs(at - AW.until) > 4000) AW.until = at; return awClock(AW.until); }
+const awOpen = s => s.always ? "Away is open" : "Away is open until " + esc(awUntil(s));
 const awGlobe = n => `<svg width="${n}" height="${n}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${DV_SVG.away}</svg>`;
 const awTile = open => `<span class="awic${open ? " open" : ""}">${awGlobe(24)}</span>`;
 const awLink = (act, label) => `<button type="button" class="dvlink awl" data-aw="${act}">${label}</button>`;
@@ -2814,16 +2815,16 @@ function awNotes(s) {
 function awCard(s, devs) {
   if (!s.built) return "";
   const notes = awNotes(s);
-  if (!s.open) return `<section class="card aw"><div class="awline">${awTile()}<div class="dvgrow"><b class="awh">Away is closed</b><small>Nobody gets in from outside. ${awLink("help", "Router help")}</small></div><div class="awseg" role="group" aria-label="How long">${[[12, "12 hours"], [168, "7 days"]].map(([h, t]) => `<button type="button" data-aw="hours" data-h="${h}" aria-pressed="${AW.hours === h}">${t}</button>`).join("")}</div>${awBtn("open", "Open")}</div>${notes}</section>`;
+  if (!s.open) return `<section class="card aw"><div class="awline">${awTile()}<div class="dvgrow"><b class="awh">Away is closed</b><small>Nobody gets in from outside. ${awLink("help", "Router help")}</small></div><div class="awseg" role="group" aria-label="How long">${[[12, "12 hours"], [168, "7 days"], ["always", "Always"]].map(([h, t]) => `<button type="button" data-aw="hours" data-h="${h}" aria-pressed="${AW.hours === h}">${t}</button>`).join("")}</div>${awBtn("open", "Open")}</div>${notes}</section>`;
   const may = devs.filter(awComes).map(d => esc(dvName(d))), last = s.last_use, who = last && devs.find(d => d.pairing_id === last.pairing), when = last && dvWhen(last.at);
   const good = (AW_DYNU[s.dynu] || [""])[0], where = s.name || s.address;
-  return `<section class="card aw open"><div class="awline">${awTile(true)}<div class="dvgrow"><b class="awh">Away is open until ${esc(awUntil(s))}</b><small>Then it closes by itself.</small></div>${awBtn("close", "Close now")}</div>${notes}
+  return `<section class="card aw open"><div class="awline">${awTile(true)}<div class="dvgrow"><b class="awh">${awOpen(s)}</b><small>${s.always ? "It stays open until you close it, also after a restart." : "Then it closes by itself."}</small></div>${awBtn("close", "Close now")}</div>${notes}
     <div class="dvfacts awfacts">${awFact("May come in", may.length ? dvAnd(may) : "Nobody yet", may.length ? "" : "You allow a phone on its page.")}${awFact("Last use", last ? when[0].toUpperCase() + when.slice(1) : "Not yet", who ? esc(dvName(who)) : "")}${awFact(s.name ? "Name and port" : "Address and port", where ? esc(where) : "Not typed yet", `Port ${+s.port} · ${awLink("name", where ? "Change" : "Type it")}${good ? `<br>${good}` : ""}`)}${awFact("Kept out today", String(+s.kept_out || 0))}</div></section>`;
 }
 function awHomeCard(s, devs) {
   if (!s.built) return "";
   const may = devs.filter(awComes).map(d => esc(dvName(d)));
-  return `<section class="card aw${s.open ? " open" : ""}"><div class="awline">${awTile(s.open)}<div class="dvgrow"><b class="awh">${s.open ? "Away is open until " + esc(awUntil(s)) : "Away is closed"}</b><small>${!s.open ? "Nobody gets in from outside." : may.length ? dvAnd(may) + " may come in from outside." : "No phone is set up to come in yet."}</small></div>${s.open ? awBtn("close", "Close now") : awLink("devices", "Open ›")}</div></section>`;
+  return `<section class="card aw${s.open ? " open" : ""}"><div class="awline">${awTile(s.open)}<div class="dvgrow"><b class="awh">${s.open ? awOpen(s) : "Away is closed"}</b><small>${!s.open ? "Nobody gets in from outside." : may.length ? dvAnd(may) + " may come in from outside." : "No phone is set up to come in yet."}</small></div>${s.open ? awBtn("close", "Close now") : awLink("devices", "Open ›")}</div></section>`;
 }
 /* The window for the address: a name at Dynu, or the address as the router shows it. */
 function awNameDlg(s, by) {
@@ -2901,7 +2902,7 @@ async function awDo(json) {
 async function awClick(e) {
   const b = e.target.closest("[data-aw]"); if (!b) return;
   const act = b.dataset.aw, val = id => ($("#" + id, awScrim)?.value || "").trim();
-  if (act === "hours") { AW.hours = +b.dataset.h; awDraw(); return; }
+  if (act === "hours") { AW.hours = +b.dataset.h || "always"; awDraw(); return; }
   if (act === "devices") { go("devices"); return; }
   if (act === "open") { b.disabled = true; if (!(await awDo({ action: "open", hours: AW.hours }))) { b.disabled = false; pollStatus(); } return; }
   if (act === "close") { b.disabled = true; if (!(await awDo({ action: "close" }))) { b.disabled = false; pollStatus(); } return; }
@@ -3429,7 +3430,7 @@ function showDuplicates(p, r) {
 
 /* ===== Build 63: selecting several items =====
    Shift + click selects a range, Ctrl + click adds or removes one, Ctrl + A selects all, and
-   dragging a box from empty space selects what it touches (with Ctrl, adds to the selection).
+   dragging a box selects what it touches (with Ctrl, adds to the selection).
    Works in This PC, iPhone Files and Photos. */
 function selectRange(root, itemSel, from, to, keep) {
   const [a, b] = [Math.min(from, to), Math.max(from, to)];
@@ -3437,38 +3438,60 @@ function selectRange(root, itemSel, from, to, keep) {
 }
 let boxEnded = 0;
 function boxJustEnded() { if (Date.now() - boxEnded < 250) { boxEnded = 0; return true; } return false; }
+/* Build 86: as in Windows Explorer a box begins anywhere in a row that isn't the icon or the name. There the file is dragged. iPhone Files has
+   nothing to drag, so there a box begins on them too. Tiles are dragged as before. At the edge the list scrolls, and the box stays where it began
+   in the list. */
+function boxMay(e, item) {
+  if (!item) return true;
+  if (e.pointerType === "touch" || !item.matches(".row")) return false;
+  return !item.draggable || !e.target.closest(".row>div:first-child,.row .nm");
+}
+const BOX_EDGE = 26;
+/* How far the list moves in one picture: faster the further out the mouse is. 0 inside. */
+function boxStep(y, top, bottom) {
+  const out = y < top + BOX_EDGE ? y - top - BOX_EDGE : y > bottom - BOX_EDGE ? y - bottom + BOX_EDGE : 0;
+  return Math.sign(out) * Math.min(28, Math.ceil(Math.abs(out) / 4));
+}
 function boxSelect(area, itemSel, rootOf, done) {
   area.addEventListener("pointerdown", e => {
-    if (e.button !== 0 || e.target.closest(itemSel + ",input,button,select,textarea,a,.crumb")) return;
+    if (e.button !== 0 || e.target.closest("input,button,select,textarea,a,.crumb")) return;
+    const item = e.target.closest(itemSel); if (!boxMay(e, item)) return;
     const root = rootOf(e); if (!root || !(root === e.target || root.contains(e.target) || e.target.contains(root))) return;
-    const sx = e.clientX, sy = e.clientY, add = e.ctrlKey || e.metaKey;
+    const list = root.closest(".scroll-y") || root;
+    const sx = e.clientX + list.scrollLeft, sy = e.clientY + list.scrollTop, add = e.ctrlKey || e.metaKey;
     const base = new Set($$(itemSel, root).filter(n => n.classList.contains("sel")));
-    let box = null, raf = 0, ex = sx, ey = sy;
+    let box = null, raf = 0, ex = e.clientX, ey = e.clientY;
+    // Otherwise Chromium takes the movement for a drag of the file.
+    const dragged = item && item.draggable; if (dragged) item.draggable = false;
     const paint = () => {
       raf = 0;
-      const l = Math.min(sx, ex), t = Math.min(sy, ey), r = Math.max(sx, ex), b = Math.max(sy, ey);
-      Object.assign(box.style, { left: l + "px", top: t + "px", width: r - l + "px", height: b - t + "px" });
-      $$(itemSel, root).forEach(n => {
-        const q = n.getBoundingClientRect(), hit = q.left < r && q.right > l && q.top < b && q.bottom > t;
-        n.classList.toggle("sel", add ? base.has(n) !== hit : hit);
-      });
+      const see = list.getBoundingClientRect(), step = boxStep(ey, see.top, see.bottom), was = list.scrollTop;
+      if (step) list.scrollTop = was + step;
+      const x = sx - list.scrollLeft, y = sy - list.scrollTop;
+      const l = Math.min(x, ex), t = Math.min(y, ey), r = Math.max(x, ex), b = Math.max(y, ey), top = Math.max(t, see.top), low = Math.min(b, see.bottom);
+      Object.assign(box.style, { left: l + "px", top: top + "px", width: r - l + "px", height: Math.max(0, low - top) + "px" });
+      const all = $$(itemSel, root), hits = all.map(n => { const q = n.getBoundingClientRect(); return q.left < r && q.right > l && q.top < b && q.bottom > t; });
+      all.forEach((n, i) => n.classList.toggle("sel", add ? base.has(n) !== hits[i] : hits[i]));
+      if (step && list.scrollTop !== was) again();
     };
+    const again = () => { if (box && !raf) raf = requestAnimationFrame(paint); };
     const mv = ev => {
-      ex = ev.clientX; ey = ev.clientY;
+      const x = ex, y = ey; ex = ev.clientX; ey = ev.clientY;
       if (!box) {
-        if (Math.hypot(ex - sx, ey - sy) < 5) return;
+        if (Math.hypot(ex + list.scrollLeft - sx, ey + list.scrollTop - sy) < 5) { ex = x; ey = y; return; }
         box = document.createElement("div"); box.className = "selbox"; document.body.appendChild(box);
         try { area.setPointerCapture(e.pointerId); } catch (_) {}
       }
-      if (!raf) raf = requestAnimationFrame(paint);
+      again();
     };
     const end = () => {
-      area.removeEventListener("pointermove", mv); area.removeEventListener("pointerup", end); area.removeEventListener("pointercancel", end);
+      area.removeEventListener("pointermove", mv); area.removeEventListener("pointerup", end); area.removeEventListener("pointercancel", end); list.removeEventListener("scroll", again);
+      if (dragged) item.draggable = true;
       if (!box) return;
-      if (raf) { cancelAnimationFrame(raf); paint(); }
-      box.parentNode && box.parentNode.removeChild(box); boxEnded = Date.now(); done(root);
+      if (raf) { cancelAnimationFrame(raf); paint(); cancelAnimationFrame(raf); raf = 0; }
+      box.parentNode && box.parentNode.removeChild(box); box = null; boxEnded = Date.now(); done(root);
     };
-    area.addEventListener("pointermove", mv); area.addEventListener("pointerup", end); area.addEventListener("pointercancel", end);
+    area.addEventListener("pointermove", mv); area.addEventListener("pointerup", end); area.addEventListener("pointercancel", end); list.addEventListener("scroll", again);
   });
 }
 boxSelect(panesEl, ".row,.thumb", e => { const pane = e.target.closest(".pane"); if (!pane || !pane._p || !e.target.closest(".list,.grid")) return null; lastPane = pane._p; return pane._p.body; }, () => sfx("sel"));

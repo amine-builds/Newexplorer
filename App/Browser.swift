@@ -140,6 +140,11 @@ final class Pane: ObservableObject {
     @Published private(set) var savedFolderName: String?
     @Published var bookmarkWarning: String?
     @Published var info: String?
+    /// Build 86: the last folder was one of this PC (by certificate), and it isn't here because this iPhone isn't on Wi-Fi.
+    @Published private(set) var notHere: String?
+    private var missing: String?
+    /// Tests say it themselves.
+    var isOffWiFi: @MainActor () async -> Bool = { await WiFiStatus.shared.isOff() }
     private var newFolderAliases: [FolderAliasRequest] = []
     func takeFolderAliases() -> [FolderAliasRequest] {
         defer { newFolderAliases = [] }
@@ -424,7 +429,7 @@ final class Pane: ObservableObject {
             await open(.place(.onMyIPhone), recordHistory: false)
         }
         else { await refresh() }
-        if let note { info = note }
+        if let note { info = note; notHere = missing }
     }
     private var spotKey: String { savedFolderKey + ".spot" }
     // Saves where the pane is, so it reopens in the same folder after a relaunch.
@@ -452,7 +457,10 @@ final class Pane: ObservableObject {
                 await open(.folder(grant, url))
             } else {
                 var note: String?
-                if !(await restore(favorite.spot, note: &note, recordHistory: true)) { info = NXProblem.hint(note ?? "This favorite is unavailable.", doing: .restore) }
+                if !(await restore(favorite.spot, note: &note, recordHistory: true)) {
+                    info = NXProblem.hint(note ?? "This favorite is unavailable.", doing: .restore)
+                    notHere = missing
+                }
             }
         } catch { info = NXProblem.text(error, doing: .restore) }
     }
@@ -539,11 +547,21 @@ final class Pane: ObservableObject {
         case .webdav:
             guard let id = spot.id, let saved = SavedWebDAVServers.shared.entry(forID: id) else { return false }
             let ticket = generation
-            if saved.isCompanion, let pairing = TrustedPCs.shared.record(for: saved) {
-                guard pairing.state == .trusted, !pairing.disconnected, !pairing.pcPaused else {
-                    note = Self.restoreRefusal(pairing)
-                    return false
-                }
+            missing = nil
+            let pairing = saved.isCompanion ? TrustedPCs.shared.record(for: saved) : nil
+            if let pairing, pairing.state != .trusted || pairing.disconnected || pairing.pcPaused {
+                note = Self.restoreRefusal(pairing)
+                return false
+            }
+            // Build 86: off Wi-Fi a PC at home can't answer. It was tried for 15 seconds.
+            if saved.isCompanion, !USBBridgeService.shared.hasOnCable(PCRow.fingerprint(of: saved)), await isOffWiFi() {
+                guard generation == ticket else { return true }
+                NXDiagnostics.shared.event("restore_off_wifi")
+                missing = PCRow.fingerprint(of: saved)
+                note = AwayWords.notHere(saved.title, opens: PCRow.outside(of: missing).button != nil)
+                return false
+            }
+            if let pairing {
                 // Listing used to start before startup sync published this phone's grant.
                 // Join its readiness, never substitute the saved pairing password.
                 if TrustedPCGrants.shared.grant(for: pairing.fingerprint) == nil {
@@ -614,9 +632,10 @@ final class Pane: ObservableObject {
         defer { if generation == ticket { busy = false } }
         let session: WebDAVSession
         // Build 85: a PC that is here only on the cable is opened over the cable. In this Wi-Fi it is opened there, as before, and
-        // moves to the cable at once: a folder that was opened over Wi-Fi can be opened again at the next start.
+        // moves to the cable at once: a folder that was opened over Wi-Fi can be opened again at the next start. Build 86: off Wi-Fi the
+        // cable is the only way.
         let bridge = USBBridgeService.shared
-        let overCable = saved.isCompanion && !restoring && !(bridge.wifiOutboundReady && bridge.linkedServerID == saved.id)
+        let overCable = saved.isCompanion && (!restoring || !WiFiStatus.shared.isOnWiFi) && !(bridge.wifiOutboundReady && bridge.linkedServerID == saved.id)
             ? await bridge.cableSession(to: PCRow.fingerprint(of: saved)) : nil
         do {
             // Build 85: a PC is looked for on this Wi-Fi at the same time, because it may have a new address. An old address can now
@@ -851,6 +870,7 @@ final class Pane: ObservableObject {
         }
         bookmarkWarning = nil
         info = nil
+        notHere = nil
         query = ""
         location = next
         saveSpot()
@@ -1082,7 +1102,8 @@ struct ExplorerView: View {
 
     /// Build 80 (NX080-05): the PC for Send report, found as `makeDiagnosticsReport()` finds it: a Companion pane, the
     /// cable first, else a session made over the cable or the paired Wi-Fi link (closed afterwards). Build 80 (R1-06):
-    /// `fresh` leaves the panes out, for a second try when an open pane's connection gave no answer.
+    /// `fresh` leaves the panes out, for a second try when an open pane's connection gave no answer. Build 86: only a trusted PC,
+    /// and never over Away.
     private func findReportCompanion(fresh: Bool) async -> NXReportTarget? {
         if !fresh {
             let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
@@ -1090,22 +1111,21 @@ struct ExplorerView: View {
             for pane in panes {
                 if case let .webdav(session, _) = pane.location, session.capabilities.isCompanion { sessions.append(session) }
             }
-            sessions = sessions.filter { $0.link == .usb }
-                + sessions.filter { $0.link != .usb }
-            if let session = sessions.first { return NXReportTarget(session: session, fromPane: true, made: false) }
+            let may = NXReportTarget.panes(sessions, way: { $0.activeLink }, pc: { $0.capabilities.peerID }, trust: .shared)
+            if let session = may.first { return NXReportTarget(session: session, fromPane: true, made: false) }
         }
-        if usbBridge.usbOutboundReady, let made = try? await usbBridge.makeUSBWebDAVSession() {
+        func target(_ made: WebDAVSession) -> NXReportTarget? {
+            guard NXReportTarget.mayGo(to: made.capabilities.peerID, .shared) else { made.disconnect(); return nil }
             return NXReportTarget(session: made, fromPane: false, made: true)
         }
-        if usbBridge.wifiOutboundReady, let made = try? await usbBridge.makeWiFiLinkWebDAVSession() {
-            return NXReportTarget(session: made, fromPane: false, made: true)
-        }
+        if usbBridge.usbOutboundReady, let made = try? await usbBridge.makeUSBWebDAVSession(), let found = target(made) { return found }
+        if usbBridge.wifiOutboundReady, let made = try? await usbBridge.makeWiFiLinkWebDAVSession(), let found = target(made) { return found }
         return nil
     }
 
     /// Build 80 (NX080-05): the body that Send report sends and `GET /_nx_usb/diagnostics` gives: the summary, then the
-    /// newest records that fit in 900,000 bytes. Crash reports only as a count. Build 85: `screen` is from the tap on "Looks wrong".
-    private func makeReportBody(about: NXReportAbout?, screen: NXReportScreen?) async -> Data {
+    /// newest records that fit in 900,000 bytes. Crash reports only as a count. Build 85: `screen` is from the tap.
+    private func makeReportBody(screen: NXReportScreen?) async -> Data {
         let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
         let versions: [String?] = panes.compactMap { pane in
             if case let .webdav(session, _) = pane.location, session.capabilities.isCompanion { return session.capabilities.companionName }
@@ -1119,11 +1139,11 @@ struct ExplorerView: View {
         let crashes = NXMetricCollector.shared.saved().count
         let records = (try? await NXDiagnostics.shared.records()) ?? Data()
         let summary = NXDiagnosticsReport.reportSummary(device: device, connections: connections, advanced: false,
-                                                        savedSettings: 0, crashReports: crashes, about: about, screen: screen)
+                                                        savedSettings: 0, crashReports: crashes, screen: screen)
         return NXDiagnosticsReport.body(summary: summary, records: records)
     }
 
-    /// Build 85: what the screen shows now, for "Looks wrong".
+    /// Build 85: what the screen shows now, for the report.
     private func reportScreen() -> NXReportScreen {
         NXReportScreen(panes: visiblePanes().map { NXPaneFacts($0.location, usbConnected: usbBridge.usbOutboundReady) },
                        routes: connectionRoutes(),
@@ -1382,7 +1402,7 @@ struct ExplorerView: View {
                         Button("Settings", systemImage: "gearshape") { showingSettings = true }
                             .disabled(working)
                             .accessibilityIdentifier("settings-button")
-                        Button("Send report to PC", systemImage: "paperplane") { NXReportSender.shared.ask(from: .menu) }
+                        Button("Send report to PC", systemImage: "paperplane") { NXReportSender.shared.send(from: .menu) }
                             .accessibilityIdentifier("menu-send-report")
                         Button("Share diagnostics report…", systemImage: "stethoscope") { shareDiagnosticsReport() }
                             .accessibilityIdentifier("menu-export-diagnostics")
@@ -1394,7 +1414,6 @@ struct ExplorerView: View {
                     .accessibilityIdentifier("app-menu")
                     .fixedSize(horizontal: true, vertical: false)
                     .layoutPriority(2)
-                    .modifier(SendReportQuestion(sender: NXReportSender.shared, place: .menu, share: { shareDiagnosticsReport() }))
                 }
                 .padding(.horizontal, 4)
                 .seaglassSurface()
@@ -1521,7 +1540,7 @@ struct ExplorerView: View {
             usbBridge.startTrustedLinkIfPossible()
         }
         // Build 80 (NX080-05): Send report's hooks, in one modifier so that the compiler can still check this body.
-        .modifier(SendReportHooks(bridge: usbBridge, scenePhase: scenePhase, makeBody: { await makeReportBody(about: $0, screen: $1) },
+        .modifier(SendReportHooks(bridge: usbBridge, scenePhase: scenePhase, makeBody: { await makeReportBody(screen: $0) },
                                   screen: { reportScreen() },
                                   findPC: { await findReportCompanion(fresh: $0) }))
         .modifier(StepHooks(scenePhase: scenePhase, tab: activeTab, pages: openPages))
@@ -2448,16 +2467,15 @@ private struct RouteSyncHooks: ViewModifier {
 private struct SendReportHooks: ViewModifier {
     @ObservedObject var bridge: USBBridgeService
     let scenePhase: ScenePhase
-    let makeBody: @MainActor (NXReportAbout?, NXReportScreen?) async -> Data
+    let makeBody: @MainActor (NXReportScreen?) async -> Data
     let screen: @MainActor () -> NXReportScreen
     let findPC: @MainActor (Bool) async -> NXReportTarget?
 
     func body(content: Content) -> some View {
         content
             .onAppear {
-                NXReportSource.shared.set(makeBody)
+                NXReportSource.shared.set(screen: { screen() }, makeBody)
                 NXReportSender.shared.configure(findPC: findPC)
-                NXReportSender.shared.screen = { screen() }
             }
             .onChange(of: bridge.usbLinkReady) { _, ready in if ready, scenePhase == .active { NXReportSender.shared.linkReady() } }
             .onChange(of: bridge.wifiLinkReady) { _, ready in if ready, scenePhase == .active { NXReportSender.shared.linkReady() } }
@@ -3136,6 +3154,7 @@ struct PaneView: View {
                         Group {
                             if let warning = pane.bookmarkWarning { Text(warning).font(.footnote) }
                             if let info = pane.info { Text(info).font(.footnote) }
+                            if let pc = pane.notHere { OpenOutsideButton(pc: pc, pane: label) { pane.info = $0 } }
                             if let place = currentPlace, pane.found == nil { placeHeader(place) }
                             if pane.searching {
                                 HStack {

@@ -150,6 +150,9 @@ pub fn event(stage: &'static str, id: &str, fields: Value) {
     send(entry(stage, id, fields), false);
 }
 
+/// The same, written before this returns: for the last word before the end.
+pub fn event_now(stage: &'static str, fields: Value) { save(&entry(stage, "", fields), false); }
+
 fn send(row: Vec<u8>, problem: bool) {
     if writer().try_send(Line::Row { row, problem }).is_err() { LOST.fetch_add(1,Ordering::Relaxed); }
 }
@@ -634,34 +637,30 @@ pub fn clean_incident_line(line: &str) -> Option<String> {
 /// Build 83 (section 5, rule 7): PC network kind ("wifi", "cable", "usb", "other") and link speed in Mbit/s,
 /// queried on Windows via GetBestInterfaceEx + GetIfEntry2 (NEVER Wlan*, NEVER WinRT Wi-Fi, NEVER writes IP).
 /// Build 84: the cable is known from the connection itself. Windows is asked only about a connection from the network.
+/// Build 86: from outside it is asked too: it says how the PC itself hangs on its router.
 pub fn pc_network_info(road: Road, local_addr: Option<std::net::SocketAddr>) -> (&'static str, Option<u64>) {
+    #[cfg(windows)]
+    let ask = query_windows_interface;
+    #[cfg(not(windows))]
+    let ask = |_| None;
+    network_of(road, local_addr, ask)
+}
+
+/// `ask`: the kind of the connection that has this address, and its speed out and in.
+fn network_of(road: Road, local_addr: Option<std::net::SocketAddr>, ask: impl Fn(std::net::IpAddr) -> Option<(u32, u64, u64)>) -> (&'static str, Option<u64>) {
     match road {
         Road::Cable => return ("usb", None),
-        Road::Network => {}
-        Road::ThisPc | Road::Away => return ("other", None),
+        Road::Network | Road::Away => {}
+        Road::ThisPc => return ("other", None),
     }
-    #[cfg(not(windows))]
-    let _ = local_addr;
-    #[cfg(windows)]
-    {
-        if let Some((if_type, tx_bps, rx_bps)) = local_addr.and_then(|a| query_windows_interface(a.ip())) {
-            let kind = match if_type {
-                71 => "wifi",   // IF_TYPE_IEEE80211
-                6 => "cable",   // IF_TYPE_ETHERNET_CSMACD
-                _ => "other",
-            };
-            let bps = if tx_bps > 0 && tx_bps < u64::MAX {
-                Some(tx_bps)
-            } else if rx_bps > 0 && rx_bps < u64::MAX {
-                Some(rx_bps)
-            } else {
-                None
-            };
-            let mbps = bps.map(|b| b / 1_000_000).filter(|&m| m > 0);
-            return (kind, mbps);
-        }
-    }
-    ("other", None)
+    let Some((if_type, tx_bps, rx_bps)) = local_addr.and_then(|a| ask(a.ip().to_canonical())) else { return ("other", None) };
+    let kind = match if_type {
+        71 => "wifi",   // IF_TYPE_IEEE80211
+        6 => "cable",   // IF_TYPE_ETHERNET_CSMACD
+        _ => "other",
+    };
+    let bps = [tx_bps, rx_bps].into_iter().find(|b| *b > 0 && *b < u64::MAX);
+    (kind, bps.map(|b| b / 1_000_000).filter(|&m| m > 0))
 }
 
 #[cfg(windows)]
@@ -1051,6 +1050,22 @@ mod tests {
                         "forbidden Wlan/WinRT Wi-Fi call in {p:?}");
             }
         }
+    }
+
+    /// Build 86: a copy from outside has the PC's own network in its records too, as one at home.
+    #[test]
+    fn b86_a_copy_from_outside_knows_the_pcs_network() {
+        use crate::road::Road;
+        let wifi = |ip: std::net::IpAddr| (ip == std::net::Ipv4Addr::new(192, 168, 1, 50)).then_some((71, 144_000_000, 72_000_000));
+        let here = Some("192.168.1.50:8446".parse().unwrap());
+        for road in [Road::Network, Road::Away] {
+            assert_eq!(super::network_of(road, here, wifi), ("wifi", Some(144)), "{road:?}");
+            assert_eq!(super::network_of(road, Some("[::ffff:192.168.1.50]:8446".parse().unwrap()), wifi), ("wifi", Some(144)));
+            assert_eq!(super::network_of(road, Some("[2001:db8::5]:8446".parse().unwrap()), |_| Some((6, u64::MAX, 1_000_000_000))), ("cable", Some(1000)));
+            assert_eq!(super::network_of(road, None, wifi), ("other", None));
+        }
+        assert_eq!(super::network_of(Road::ThisPc, here, wifi), ("other", None));
+        assert_eq!(super::network_of(Road::Cable, here, wifi), ("usb", None));
     }
 
     /// Build 83 (repair 2.3): four failures of the same copy within 60 s produce one incident (the first);

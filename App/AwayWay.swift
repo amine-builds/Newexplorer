@@ -145,14 +145,15 @@ enum AwayWay {
         guard let identity = AwayKeychain.shared.identity(door.certificate) else { throw Refused(no: .notLetIn, isSure: true) }
         guard let ip = await ipv4(of: address) else { throw Refused(no: .noAnswer, isSure: false) }
         let path = URL(string: server.urlString).map { WebDAVSession.normalizePath($0.path) } ?? "/"
-        var turnedAway = false
+        var turnedAway = false, pins = [pin] + (door.nextPin.map { [$0] } ?? [])
         while true {
-            let pass = AwayPass(pin: pin, identity: identity)
+            let pass = AwayPass(pin: pins[0], identity: identity)
             do {
                 return try await WebDAVSession.connect(url: url(ip, port, path: path), link: .away, auth: .token(grant), pinnedCertSHA256: server.pinnedCertSHA256,
                                                        displayName: server.title, pass: pass)
             } catch {
                 if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+                if takesNext(&pins, after: error) { continue }
                 guard let (no, isSure) = meaning(of: error, wasShown: pass.wasShown) else { throw error }
                 // The door's no can get lost on the way. Then the line just breaks after the key was shown, so it is asked once more.
                 if no == .notLetIn, !isSure, !turnedAway {
@@ -163,6 +164,14 @@ enum AwayWay {
                 throw Refused(no: no, isSure: isSure)
             }
         }
+    }
+
+    /// The door has shown another certificate than the one it had. Always open, it can be the next one, which the PC has named at home too.
+    /// Any other certificate stays a stranger's.
+    static func takesNext(_ pins: inout [String], after error: Error) -> Bool {
+        guard error is WebDAVCertificateChallenge, pins.count > 1 else { return false }
+        pins.removeFirst()
+        return true
     }
 
     /// Why it didn't work, in the words of the app.

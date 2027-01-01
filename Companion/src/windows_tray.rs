@@ -15,6 +15,7 @@ mod win {
     use std::sync::OnceLock;
 
     use crate::config::{is_autostart_enabled, set_autostart_enabled};
+    use crate::ending::{says, Why};
 
     type Hwnd = isize;
     type Hinstance = isize;
@@ -26,6 +27,9 @@ mod win {
 
     const WM_DESTROY: u32 = 0x0002;
     const WM_CLOSE: u32 = 0x0010;
+    const WM_ENDSESSION: u32 = 0x0016;
+    /// Windows closes this program for a setup, and the session goes on.
+    const ENDSESSION_CLOSEAPP: isize = 1;
     const WM_COMMAND: u32 = 0x0111;
     const WM_APP: u32 = 0x8000;
     const WM_TRAYICON: u32 = WM_APP + 1;
@@ -365,6 +369,7 @@ mod win {
                             let _ = set_autostart_enabled(next);
                         }
                         CMD_QUIT | CMD_UPDATED => {
+                            says(if cmd == CMD_QUIT { Why::Quit } else { Why::Update });
                             if cmd == CMD_QUIT {
                                 close_native_window();
                             }
@@ -379,6 +384,15 @@ mod win {
             WM_DESTROY => {
                 PostQuitMessage(0);
                 0
+            }
+            // Windows ends this process right after the answer.
+            WM_ENDSESSION => {
+                if wp != 0 { says(if lp & ENDSESSION_CLOSEAPP != 0 { Why::ForSetup } else { Why::SignOut }); }
+                0
+            }
+            WM_CLOSE => {
+                says(Why::Closed);
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
@@ -533,6 +547,30 @@ mod win {
             assert!(!still_open(window), "Quit must close the window");
             assert!(still_open(other));
             unsafe { DestroyWindow(other) };
+            APP_FOR_TESTS.with(|a| *a.borrow_mut() = None);
+        }
+
+        /// Build 86: nothing said why the engine was gone. Each way to its end says it once, and a sign-out that somebody stopped says nothing.
+        #[test]
+        fn b86_each_end_of_the_engine_says_why() {
+            let _ = TRAY_CTX.set(TrayContext { ui_url: String::new(), shutdown: Arc::new(AtomicBool::new(false)) });
+            APP_FOR_TESTS.with(|a| *a.borrow_mut() = Some(PathBuf::from("C:\\nobody\\has\\this.exe")));
+            let said = |msg: u32, wp: Wparam, lp: Lparam| {
+                crate::ending::tests::SAID.with(|s| s.borrow_mut().clear());
+                let tray = hidden("tray");
+                unsafe { wnd_proc(tray, msg, wp, lp) };
+                if unsafe { IsWindow(tray) } != 0 { unsafe { DestroyWindow(tray) }; }
+                while next(0, 0, 0).is_some() {}
+                crate::ending::tests::SAID.with(|s| s.borrow().clone())
+            };
+            assert_eq!(said(WM_COMMAND, CMD_QUIT, 0), [Why::Quit]);
+            assert_eq!(said(WM_COMMAND, CMD_UPDATED, 0), [Why::Update]);
+            assert_eq!(said(WM_ENDSESSION, 1, 0), [Why::SignOut]);
+            assert_eq!(said(WM_ENDSESSION, 1, 0x8000_0000), [Why::SignOut], "signs out");
+            assert_eq!(said(WM_ENDSESSION, 1, ENDSESSION_CLOSEAPP), [Why::ForSetup]);
+            assert_eq!(said(WM_ENDSESSION, 0, 0), [], "another program has stopped the sign-out");
+            assert_eq!(said(WM_CLOSE, 0, 0), [Why::Closed]);
+            assert_eq!(said(WM_TRAYICON, 0, 0), []);
             APP_FOR_TESTS.with(|a| *a.borrow_mut() = None);
         }
     }

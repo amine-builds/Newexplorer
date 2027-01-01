@@ -105,16 +105,13 @@ final class LocationChoiceTests: XCTestCase {
         for words in ["Settings", "Send report to PC", "Share diagnostics report…"] {
             XCTAssertTrue(app.menuItem(words).waitForExistence(timeout: 5), words + app.debugDescription)
         }
+        // Build 86: one tap, no question before it. Nobody has paired a PC here, and the answer says so.
         app.menuItem("Send report to PC").tap()
-        let question = app.staticTexts["What is the report about?"]
-        XCTAssertTrue(question.waitForExistence(timeout: 5), app.debugDescription)
-        // Since iOS 26 the question points to its button and has no Cancel. A tap beside it closes it.
-        if let cancel = app.buttons.matching(NSPredicate(format: "label == %@", "Cancel")).allElementsBoundByIndex.last(where: { $0.isHittable }) {
-            cancel.tap()
-        } else {
-            besideAMenu(in: app).tap()
-        }
-        XCTAssertTrue(question.waitForNonExistence(timeout: 5), app.debugDescription)
+        let answer = app.alerts["Send report"]
+        XCTAssertTrue(answer.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(app.staticTexts["What is the report about?"].exists, app.debugDescription)
+        answer.buttons["OK"].tap()
+        XCTAssertTrue(answer.waitForNonExistence(timeout: 5), app.debugDescription)
         let options = app.buttons["pane-options-A"]
         XCTAssertTrue(options.waitForExistence(timeout: 15), app.debugDescription)
         app.tapMiddle(of: options)

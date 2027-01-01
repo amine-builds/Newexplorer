@@ -426,7 +426,7 @@ struct DevicePage: View {
             if !row.open { Section { trustState(row) } }
             Group {
                 if row.outside() != .nothing || isOpening(row) {
-                    Section { buttonsOutside(row) } footer: { footerOutside(row) }
+                    Section { connectButton(row) } footer: { footerOutside(row) }
                 } else if isMissing(row) {
                     // Build 85: the note stands under its row, not in it. The round corner of the row cut off a letter of its second line.
                     Section { buttons(row) } footer: { notFound(row) }
@@ -505,31 +505,15 @@ struct DevicePage: View {
 
     private func isOpening(_ row: PCRow) -> Bool { outside.opening != nil && outside.opening == row.fingerprint }
 
-    /// Nothing answers at home, and this iPhone has its key for this PC. The big one goes in from outside, the small one looks at home.
-    @ViewBuilder private func buttonsOutside(_ row: PCRow) -> some View {
-        let now = row.outside(), connects = Button { connect(row) } label: {
-            BigButton(title: connecting ? "Connecting…" : "Connect", symbol: "power", filled: now == .turnedAway || now == .mayBeOpen)
-        }
-        .disabled(connecting || ways.trying != nil)
-        .accessibilityIdentifier("pc-trust-disconnect")
-        HStack(spacing: 10) {
-            if isOpening(row) {
-                BigButton(title: "Connecting…", symbol: nil, filled: true).disabled(true)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityIdentifier("device-away-connecting")
-            } else {
-                if now != .turnedAway {
-                    Button { Task { await outside.open(row) } } label: {
-                        BigButton(title: now == .didntAnswer ? AwayWords.again : AwayWords.open, symbol: "globe", filled: now != .mayBeOpen)
-                    }
-                    .disabled(connecting)
-                    .layoutPriority(1)
-                    .accessibilityIdentifier("device-away-open")
-                }
-                connects.frame(maxWidth: now == .turnedAway ? .infinity : 110)
-            }
+    /// One button for every way: the cable, Wi-Fi at home, and Away with Face ID (`BestWay`).
+    private func connectButton(_ row: PCRow) -> some View {
+        let opens = isOpening(row)
+        return Button { connect(row) } label: {
+            BigButton(title: connecting || opens ? "Connecting…" : "Connect", symbol: opens ? nil : "power", filled: true)
         }
         .buttonStyle(.plain)
+        .disabled(connecting || ways.trying != nil || outside.opening != nil)
+        .accessibilityIdentifier("pc-trust-disconnect")
     }
 
     private func footerOutside(_ row: PCRow) -> some View {
@@ -544,8 +528,8 @@ struct DevicePage: View {
     private func wordsOutside(_ row: PCRow) -> (String, isRed: Bool) {
         if isOpening(row) { return (AwayWords.seconds, false) }
         if let problem = outside.problem, problem.shows(on: row) { return (problem.words, true) }
-        // "Connect" has just looked at home.
-        if ways.no?.of.pc == row.fingerprint { return (WaySwitch.isItOn, true) }
+        // "Connect" found no other way.
+        if let no = ways.no, no.of.pc == row.fingerprint { return (no.words, true) }
         switch row.outside() {
         case .nothing: return ("", false)
         case let .shows(until): return (AwayWords.nothingAtHome(until: until), false)
@@ -577,12 +561,7 @@ struct DevicePage: View {
             }
             .buttonStyle(.plain)
         } else if row.canConnect {
-            Button { connect(row) } label: {
-                BigButton(title: connecting ? "Connecting…" : "Connect", symbol: "power", filled: true)
-            }
-            .buttonStyle(.plain)
-            .disabled(connecting || ways.trying != nil)
-            .accessibilityIdentifier("pc-trust-disconnect")
+            connectButton(row)
         }
     }
 
@@ -590,7 +569,7 @@ struct DevicePage: View {
     private func isMissing(_ row: PCRow) -> Bool { !row.here && row.server != nil && row.open }
 
     private func notFound(_ row: PCRow) -> some View {
-        Text(row.waits ? LinkTurn.words(busy: bridge.wifiLinkPCName) : WaySwitch.isItOn)
+        Text(row.waits ? LinkTurn.words(busy: bridge.wifiLinkPCName) : ways.no.flatMap { $0.of.pc == row.fingerprint ? $0.words : nil } ?? WaySwitch.notFound(onWiFi: WiFiStatus.shared.isOnWiFi))
             .font(.footnote)
             .foregroundStyle(ways.no?.of.pc == row.fingerprint ? Seaglass.red : .secondary)
             .accessibilityIdentifier("device-not-found")
@@ -680,8 +659,10 @@ struct DevicePage: View {
         let begins: (() -> Void)? = row.open && row.atHome ? {
             if let pc = row.fingerprint { setUp.begin(pc, talk: bridge.awayTalk(with: pc)) }
         } : nil
+        // The word "Open" does the same as Connect, while the PC isn't here.
+        let connects: (() -> Void)? = row.canConnect && !connecting && ways.trying == nil && outside.opening == nil ? { connect(row) } : nil
         return AwayLine(away: row.record?.away, hasKey: row.record?.awayKey != nil, inUse: row.inUse == .away, atHome: row.atHome,
-                        waits: state?.isRunning == true, setUp: begins)
+                        waits: state?.isRunning == true, setUp: begins, connect: connects)
     }
 
     /// Below the rows, as on the drawing: what to do on the PC, and then what came of it.
@@ -708,7 +689,7 @@ struct DevicePage: View {
 
     /// Why the Wi-Fi link to this PC doesn't come about, when the app knows it.
     private func linkProblem(_ row: PCRow) -> String? {
-        guard row.open, !row.wifi, let server = row.server, bridge.linkedServerID == server.id, case let .failed(words) = bridge.wifiLinkState else { return nil }
+        guard row.saysWhyNoWiFi(), let server = row.server, bridge.linkedServerID == server.id, case let .failed(words) = bridge.wifiLinkState else { return nil }
         return words
     }
 
@@ -883,6 +864,8 @@ private struct AwayLine: View {
     let waits: Bool
     /// Nil: not now.
     let setUp: (() -> Void)?
+    /// For the word "Open". Nil: the PC is here, or it is being connected already.
+    let connect: (() -> Void)?
 
     var body: some View {
         TimelineView(.everyMinute) { time in
@@ -896,16 +879,17 @@ private struct AwayLine: View {
                         Text(waits ? AwayWords.waiting : row.words(atHome: atHome, now: time.date)).font(.subheadline).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 4)
-                    if !waits, let word = row.word {
-                        Text(word).font(.subheadline.weight(.semibold)).foregroundStyle(color)
-                            .fixedSize()
-                            .padding(.horizontal, 12).padding(.vertical, 5)
-                            .background(color.opacity(0.14), in: Capsule())
-                    }
+                    if !waits, !row.opens || connect == nil, let word = row.word { sign(word, color) }
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("device-away")
                 if waits { ProgressView() }
+                else if row.opens, let connect, let word = row.word {
+                    Button(action: connect) { sign(word, color) }
+                        .buttonStyle(.borderless)
+                        .accessibilityHint("Connects to this PC")
+                        .accessibilityIdentifier("device-away-open")
+                }
                 else if row == .notSetUp, let setUp {
                     Button(AwayWords.setUp, action: setUp)
                         .buttonStyle(.bordered)
@@ -916,6 +900,13 @@ private struct AwayLine: View {
                 }
             }
         }
+    }
+
+    private func sign(_ word: String, _ color: Color) -> some View {
+        Text(word).font(.subheadline.weight(.semibold)).foregroundStyle(color)
+            .fixedSize()
+            .padding(.horizontal, 12).padding(.vertical, 5)
+            .background(color.opacity(0.14), in: Capsule())
     }
 }
 

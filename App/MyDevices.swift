@@ -68,7 +68,17 @@ struct PCRow: Identifiable, Equatable {
     /// The buttons and the words below them while the PC can't be reached at home (pictures 3 and 4). `shows`: open until then. `mayBeOpen`:
     /// closed when the PC was heard last, or its time is over. Somebody can have opened it since, so it can be tried, and the PC decides.
     /// `didntAnswer`: the last try had no answer. `turnedAway`: the PC doesn't let this iPhone in, so only Connect is left.
-    enum Outside: Equatable { case nothing, shows(Date), mayBeOpen, didntAnswer, turnedAway }
+    enum Outside: Equatable {
+        case nothing, shows(Date), mayBeOpen, didntAnswer, turnedAway
+        /// The words of the button that opens it from outside.
+        var button: String? {
+            switch self {
+            case .shows, .mayBeOpen: return AwayWords.open
+            case .didntAnswer: return AwayWords.again
+            case .nothing, .turnedAway: return nil
+            }
+        }
+    }
     func outside(built: Bool = Away.isBuilt, now: Date = Date()) -> Outside {
         guard built, open, !here, server != nil, let away = record?.away, away.allowed else { return .nothing }
         if away.turnedAway != nil { return .turnedAway }
@@ -76,6 +86,10 @@ struct PCRow: Identifiable, Equatable {
         if away.unanswered != nil { return .didntAnswer }
         return away.isOpen(now: now) ? away.until.map(Outside.shows) ?? .mayBeOpen : .mayBeOpen
     }
+
+    /// Why the Wi-Fi link doesn't come about is said on the page. Not while Away is open and the PC isn't at hand: then its way is Away, and
+    /// "Check that both are on the same network" leads nowhere.
+    func saysWhyNoWiFi(now: Date = Date()) -> Bool { open && !wifi && (atHome || record?.awayKey == nil || record?.away?.isOpen(now: now) != true) }
 
     /// Build 86: what the app says to this PC while it is at home, also when nobody opens My devices: how does your Away stand, or that Away
     /// was turned off on this iPhone outside.
@@ -244,7 +258,7 @@ extension USBBridgeService {
         if one.link == .usb { return await cableSession(to: one.pc).map { $0.disconnect(); return true } ?? false }
         guard WiFiStatus.shared.isOnWiFi, let server = wifiLinkCandidates.first(where: { PCRow.fingerprint(of: $0) == one.pc }),
               let auth = SavedWebDAVServers.shared.auth(for: server),
-              let session = await Self.connectWithin(10, { try await PCRefinder.open(server, auth: auth) }) else { return false }
+              let session = await Self.connectWithin(UInt64(one.seconds ?? 10), { try await PCRefinder.open(server, auth: auth) }) else { return false }
         session.disconnect()
         guard CompanionPeer.same(session.capabilities.peerID, pinned: one.pc) else { return false }
         // The link for the PC goes there too. The search may have given it a new address.
@@ -256,9 +270,12 @@ extension USBBridgeService {
         return true
     }
 
+    /// The cable goes to the PC with this certificate.
+    func hasOnCable(_ pc: String?) -> Bool { usbOutboundReady && pc != nil && CompanionPeer.same(connectedPeer?.fingerprint, pinned: pc) }
+
     /// A session over the cable, when the cable goes to the PC with this certificate. Nil otherwise.
     func cableSession(to pc: String?) async -> WebDAVSession? {
-        guard usbOutboundReady, let pc, CompanionPeer.same(connectedPeer?.fingerprint, pinned: pc),
+        guard hasOnCable(pc), let pc,
               let session = await Self.connectWithin(8, { try await self.makeUSBWebDAVSession() }) else { return nil }
         guard CompanionPeer.same(session.capabilities.peerID, pinned: pc) else { session.disconnect(); return nil }
         return session
@@ -275,15 +292,17 @@ extension USBBridgeService {
         }
     }
 
-    /// "Connect" on the page of a PC that isn't here, or that was disconnected here.
-    @discardableResult
-    func connect(_ row: PCRow) async -> Bool {
-        guard let server = row.server, let pc = row.fingerprint else { return false }
+    /// "Connect" on the page of a PC that isn't here, or that was disconnected here. Build 86: it finds the best way by itself (`BestWay`).
+    /// From outside it opens the PC's folders in a pane, because nothing else holds that way.
+    func connect(_ row: PCRow) async {
+        guard let server = row.server, let pc = row.fingerprint, WaySwitch.shared.trying == nil, AwayOpening.shared.opening == nil else { return }
+        AwayOpening.shared.seen()
         if row.record?.disconnected == true { setTrustDisconnected(false, for: server) }
         reconcileUSB(settings: .shared)
-        // A cable that is in needs no choice: it counts first.
-        let way: CompanionLink = usbOutboundReady && CompanionPeer.same(connectedPeer?.fingerprint, pinned: pc) ? .usb : .wifi
-        return await WaySwitch.shared.choose(.init(pc: pc, link: way))
+        // While it was disconnected, the row didn't know a way from outside.
+        let now = MyDevices.shared.rows(bridge: self).first { $0.fingerprint == pc } ?? row
+        let ways = BestWay.ways(to: pc, cable: hasOnCable(pc), onWiFi: WiFiStatus.shared.isOnWiFi, away: now.outside().button != nil)
+        await BestWay.connect(ways, home: { await WaySwitch.shared.choose($0) }, away: { await AwayOpening.shared.open(now) })
     }
 }
 
@@ -364,9 +383,10 @@ final class AwayOpening: ObservableObject {
     /// The pane of a try that went wrong, by certificate. "Try again" opens it there.
     private var panes: [String: String] = [:]
 
-    /// Without a `pane`: pane A, or the one of the last try.
-    func open(_ row: PCRow, pane: String? = nil) async {
-        guard opening == nil, let server = row.server, let pc = row.fingerprint else { return }
+    /// Without a `pane`: pane A, or the one of the last try. Build 86: the words when it didn't work, for a pane that offers it itself.
+    @discardableResult
+    func open(_ row: PCRow, pane: String? = nil) async -> String? {
+        guard opening == nil, let server = row.server, let pc = row.fingerprint else { return nil }
         let pane = pane ?? panes[pc] ?? "A"
         panes[pc] = pane
         problem = nil
@@ -386,6 +406,7 @@ final class AwayOpening: ObservableObject {
             }
             self.session = session
             MyDevices.shared.open(.away(server), in: pane)
+            return nil
         } catch {
             let words = NXProblem.text(error, doing: .connect, at: .pc(.away))
             if let no = error as? AwayWay.Refused {
@@ -393,6 +414,7 @@ final class AwayOpening: ObservableObject {
                 // The row says that it didn't answer, and that isn't the whole truth here.
                 if no.no == .notLetIn, !no.isSure { problem = AwayProblem(pc: pc, words: words, isFromThePC: true) }
             } else if !NXProblem.isStop(error) { problem = AwayProblem(pc: pc, words: words) }
+            return NXProblem.isStop(error) ? nil : words
         }
     }
 
@@ -402,6 +424,39 @@ final class AwayOpening: ObservableObject {
         return session
     }
     func seen() { problem = nil }
+}
+
+extension PCRow {
+    /// How the PC with this certificate can be opened from outside now.
+    @MainActor static func outside(of pc: String?) -> Outside { MyDevices.shared.rows().first { pc != nil && $0.fingerprint == pc }?.outside() ?? .nothing }
+}
+
+/// Build 86: in a pane whose last folder was one of a PC that isn't here. Nothing, when Away isn't set up for it.
+struct OpenOutsideButton: View {
+    let pc: String
+    /// The name of the pane, "A" for example.
+    let pane: String
+    let didntWork: (String) -> Void
+    @ObservedObject private var outside = AwayOpening.shared
+    @ObservedObject private var trust = TrustedPCs.shared
+    @ObservedObject private var devices = MyDevices.shared
+
+    var body: some View {
+        if outside.opening == pc {
+            HStack {
+                Text(AwayWords.connecting)
+                Spacer()
+                ProgressView()
+            }
+            .font(.footnote).foregroundStyle(.secondary)
+        } else if let row = devices.rows().first(where: { $0.fingerprint == pc }), let words = row.outside().button {
+            Button(words, systemImage: "globe") {
+                Task { if let no = await outside.open(row, pane: pane) { didntWork(no) } }
+            }
+            .disabled(outside.opening != nil)
+            .accessibilityIdentifier("pane-away-open-" + pane)
+        }
+    }
 }
 
 extension USBBridgeService {
